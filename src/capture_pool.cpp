@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 namespace WGC   = winrt::Windows::Graphics::Capture;
 namespace WGD   = winrt::Windows::Graphics::DirectX;
@@ -23,6 +24,9 @@ namespace {
 
 constexpr auto kPixelFormat = WGD::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 constexpr int  kPoolBuffers = 2;
+// 帧池在 kPoolBuffers 张纹理之间轮转，所以 SRV 不能只记“上一张”，要按纹理指针缓存；
+// 缓存只对同一个帧池有效，Recreate 后必须清空（换了新纹理）。
+constexpr double kResizeSettleMs = 300.0;   // 尺寸稳定这么久才重建帧池（拖拽去抖）
 
 struct Entry {
     HWND          hwnd = nullptr;
@@ -40,12 +44,16 @@ struct Entry {
 
     // 以下由 mtx 保护
     mutable std::mutex               mtx;
-    ComPtr<ID3D11Texture2D>          srvTex;   // SRV 对应的纹理（判断帧池是否换了缓冲）
+    ComPtr<ID3D11Texture2D>          srvTex;   // 当前展示帧对应的纹理（持引用，保证指针有效）
     ComPtr<ID3D11ShaderResourceView> srv;
+    std::unordered_map<ID3D11Texture2D*, ComPtr<ID3D11ShaderResourceView>> srvCache;   // 按帧池纹理缓存 SRV
+    winrt::Windows::Graphics::SizeInt32 pendingSize{0, 0};   // 待重建的新内容尺寸（去抖用）
+    uint64_t                         pendingSinceQpc = 0;
     UINT                             width = 0;
     UINT                             height = 0;
     uint64_t                         frames = 0;
     uint64_t                         lastFrameQpc = 0;
+    uint64_t                         srvCreates = 0;   // 累计 CreateShaderResourceView 次数（验证缓存生效）
 };
 
 void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11CaptureFramePool& sender) {
@@ -54,16 +62,24 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
         if (!frame) return;
 
         const winrt::Windows::Graphics::SizeInt32 contentSize = frame.ContentSize();
-        if (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height) {
-            // 帧池尺寸必须等于内容尺寸，否则重建
-            if (contentSize.Width > 0 && contentSize.Height > 0) {
-                Logf(L"[capture] hwnd=%p resize %dx%d -> %dx%d, recreate pool",
-                     e->hwnd, e->poolSize.Width, e->poolSize.Height, contentSize.Width, contentSize.Height);
-                e->pool.Recreate(e->device, kPixelFormat, kPoolBuffers, contentSize);
-                e->poolSize = contentSize;
+
+        // 尺寸和帧池不一致：说明窗口正在拖拽/缩放。只记 pending，尺寸变化就重新计时；
+        // 稳定满 kResizeSettleMs 后由 Tick() 统一 Recreate，期间继续展示最后一帧好帧（不再每帧重建丢帧）。
+        {
+            std::lock_guard<std::mutex> lock(e->mtx);
+            if (contentSize.Width > 0 && contentSize.Height > 0 &&
+                (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height)) {
+                LARGE_INTEGER qpc;
+                QueryPerformanceCounter(&qpc);
+                if (e->pendingSize.Width != contentSize.Width || e->pendingSize.Height != contentSize.Height) {
+                    e->pendingSize = contentSize;
+                    e->pendingSinceQpc = static_cast<uint64_t>(qpc.QuadPart);
+                }
+                frame.Close();
+                return;
             }
-            frame.Close();
-            return;
+            e->pendingSize = {0, 0};
+            e->pendingSinceQpc = 0;
         }
 
         ComPtr<ID3D11Texture2D> tex;
@@ -76,7 +92,11 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
         if (!tex) return;
 
         std::lock_guard<std::mutex> lock(e->mtx);
-        if (e->srvTex.Get() != tex.Get() || !e->srv) {
+        if (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height) return;  // 期间 Tick 已重建
+
+        auto it = e->srvCache.find(tex.Get());
+        if (it == e->srvCache.end()) {
+            if (e->srvCache.size() >= 8) e->srvCache.clear();   // 兜底：正常情况下只有 2 张（kPoolBuffers）
             D3D11_TEXTURE2D_DESC d{};
             tex->GetDesc(&d);
             ComPtr<ID3D11ShaderResourceView> srv;
@@ -85,11 +105,13 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
                 LogHr(L"CreateShaderResourceView(frame)", hr);
                 return;
             }
-            e->srv = srv;
-            e->srvTex = tex;
+            it = e->srvCache.emplace(tex.Get(), std::move(srv)).first;
+            e->srvCreates++;
             e->width = d.Width;
             e->height = d.Height;
         }
+        e->srv = it->second;
+        e->srvTex = tex;
         LARGE_INTEGER qpc;
         QueryPerformanceCounter(&qpc);
         e->lastFrameQpc = static_cast<uint64_t>(qpc.QuadPart);
@@ -174,6 +196,9 @@ void StopEntry(const std::shared_ptr<Entry>& e) {
     std::lock_guard<std::mutex> lock(e->mtx);
     e->srv.Reset();
     e->srvTex.Reset();
+    e->srvCache.clear();
+    e->pendingSize = {0, 0};
+    e->pendingSinceQpc = 0;
     e->session = nullptr;
     e->pool = nullptr;
     e->item = nullptr;
@@ -239,6 +264,41 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
     }
 }
 
+void CapturePool::Tick() {
+    if (impl_->entries.empty()) return;
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    for (auto& [hwnd, e] : impl_->entries) {
+        // pendingSize 只在主线程（本函数）和回调线程里改，回调里改的时候持 mtx；这里先无锁粗读，再锁内复核
+        std::lock_guard<std::mutex> lock(e->mtx);
+        if (e->pendingSize.Width <= 0 || e->pendingSize.Height <= 0) continue;
+        const double settledMs =
+            double(static_cast<int64_t>(now.QuadPart) - static_cast<int64_t>(e->pendingSinceQpc)) * 1000.0 /
+            double(freq.QuadPart);
+        if (settledMs < kResizeSettleMs) continue;
+        if (!e->session || !e->pool) { e->pendingSize = {0, 0}; continue; }
+        const auto ps = e->pendingSize;
+        const auto old = e->poolSize;
+        e->pendingSize = {0, 0};
+        e->pendingSinceQpc = 0;
+        try {
+            e->pool.Recreate(e->device, kPixelFormat, kPoolBuffers, ps);
+            e->poolSize = ps;
+            // 帧池换了一批纹理：旧 SRV 作废
+            e->srv.Reset();
+            e->srvTex.Reset();
+            e->srvCache.clear();
+            Logf(L"[capture] hwnd=%p resize settled (%dx%d -> %dx%d), recreate pool", hwnd, old.Width,
+                 old.Height, ps.Width, ps.Height);
+        } catch (const winrt::hresult_error& ex) {
+            Logf(L"[capture] hwnd=%p Recreate hresult=0x%08X", hwnd, static_cast<unsigned>(ex.code().value));
+        } catch (...) {
+            Logf(L"[capture] hwnd=%p Recreate unknown exception", hwnd);
+        }
+    }
+}
+
 ID3D11ShaderResourceView* CapturePool::Latest(HWND hwnd, UINT* outW, UINT* outH) {
     auto it = impl_->entries.find(hwnd);
     if (it == impl_->entries.end()) return nullptr;
@@ -261,9 +321,9 @@ void CapturePool::LogStats() const {
         const double sinceMs = e->lastFrameQpc
             ? double(static_cast<int64_t>(qpc.QuadPart - e->lastFrameQpc)) * 1000.0 / double(freq.QuadPart)
             : -1.0;
-        Logf(L"[stats]   hwnd=%p %ux%u frames=%llu last=%.0fms ago failed=%d \"%s\"", hwnd, e->width,
-             e->height, static_cast<unsigned long long>(e->frames), sinceMs, e->failed ? 1 : 0,
-             e->title.c_str());
+        Logf(L"[stats]   hwnd=%p %ux%u frames=%llu srv=%llu cache=%zu last=%.0fms ago failed=%d \"%s\"", hwnd, e->width,
+             e->height, static_cast<unsigned long long>(e->frames), static_cast<unsigned long long>(e->srvCreates),
+             e->srvCache.size(), sinceMs, e->failed ? 1 : 0, e->title.c_str());
     }
 }
 

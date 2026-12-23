@@ -755,6 +755,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 else ++it;
             }
         }
+        pool.Tick();   // resize 去抖：尺寸稳定 300ms 才 Recreate 帧池
         if (now - lastStats >= freq.QuadPart * 3) {
             lastStats = now;
             pool.LogStats();

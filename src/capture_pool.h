@@ -22,6 +22,9 @@ public:
 
     bool Init(ID3D11Device* device, ID3D11DeviceContext* context);
     void Sync(const std::vector<WindowInfo>& windows);
+    // 每帧调用（渲染线程）：窗口拖拽/缩放结束后内容尺寸稳定满 kResizeSettleMs 才重建帧池，
+    // 避免拖动期间每帧 Recreate 丢帧定格。
+    void Tick();
     // 返回 AddRef 过的 SRV；无帧/无会话返回 nullptr。调用方负责 Release。
     ID3D11ShaderResourceView* Latest(HWND hwnd, UINT* outW, UINT* outH);
     void LogStats() const;

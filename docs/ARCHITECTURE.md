@@ -415,3 +415,15 @@ Shell   ──(ESC)──────────────────▶ Des
 **根因**：Chromium 的 Native Window Occlusion。壳是全屏不透明 popup，盖在所有窗口上面 → Chromium 枚举 z 序窗口算遮挡，Edge 全被判 occluded → 合成器停产、`visibilityState=hidden`、抖音播放器暂停 → WGC 只能反复拿到最后一帧。
 **验证**：运行时给壳 `SetWindowLongPtr(GWL_EXSTYLE, ex|WS_EX_TOOLWINDOW)` 后，3 个抖音窗口**同时**恢复输出：10 s 内 +283 / +274 / +276 帧（≈28 fps 各）；同一时刻两张没在播视频的 Edge 页仍 `frames=2`（正常）。注意撤掉 flag 的那轮 Edge 未立即重算遮挡（Chromium 靠窗口事件触发重算，SetWindowLongPtr 不发 WM_WINDOWPOSCHANGED），所以这是“加 flag 前 vs 加 flag 后”的对照，不是对称 A/B。
 **修法**：`CreateWindowExW(WS_EX_TOOLWINDOW, …)`——Chromium 的遮挡计算过滤名单里有 “floating windows (WS_EX_TOOLBAR/TOOLWINDOW)”，直接跳过壳。副作用：壳不出现在任务栏 / Alt-Tab（对 3D 壳无影响）。已编入 exe；当前正在跑的旧实例是通过运行时打补丁的方式先顶着。
+
+---
+
+## 22. Step 2.18：捕获池两处真 bug（SRV 每帧重建 / resize 每帧 Recreate）
+
+**① SRV 每帧新建**（`capture_pool.cpp` OnFrameArrived）：帧池 `kPoolBuffers=2` 在两张纹理间轮转，旧代码 `if (srvTex.Get() != tex.Get()) CreateShaderResourceView(...)` 每帧都成立 → 每张活跃卡每帧 Create+Release 一个 SRV。改为 `unordered_map<ID3D11Texture2D*, ComPtr<ID3D11ShaderResourceView>> srvCache` 按纹理指针缓存（兜底 size>=8 清空）；`Tick()` 里 `pool.Recreate` 后清空（换了新纹理）。`LogStats` 加 `srv=<CreateSRV 累计> cache=<缓存数>`。
+实测：`frames=214 srv=2 cache=2`（214 帧只建了 2 个 SRV，旧逻辑是 214 个）。
+
+**② resize 无去抖**：旧代码内容尺寸一变就 `pool.Recreate` 并丢帧，拖动窗口期间每帧重建一次 → 画面定格。改为：
+- 回调里只记 `pendingSize / pendingSinceQpc`（尺寸再变就重新计时），尺寸不匹配的帧丢弃不换 SRV（继续显示最后一帧好帧）；
+- 主循环每帧 `pool.Tick()`（新增）：`now - pendingSinceQpc >= 300 ms` 才在 mtx 内 `pool.Recreate` + 更新 `poolSize` + 清 `srv/srvTex/srvCache`，日志 `[capture] hwnd=%p resize settled (%dx%d -> %dx%d), recreate pool`。
+实测：cmd 窗口 30 次 SetWindowPos（间隔 16 ms、总 480 ms 连续改变尺寸）→ 日志只有 **1 条** `resize settled (2350x1225 -> 1290x861)`（旧逻辑会是 30 次 Recreate + 30 帧丢弃）。
