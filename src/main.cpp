@@ -107,6 +107,7 @@ HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽�
 HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
 int       g_ptrLastX = -1, g_ptrLastY = -1;   // 最近一次发给目标窗口的客户区坐标
 int       g_ptrDragOffX = 0, g_ptrDragOffY = 0;   // 锁定的子窗口客户区原点 相对 顶层客户区原点 的偏移
+bool      g_prevEscPtr = false;      // 指针模式下 ESC 边沿（壳不在前台时收不到 WM_KEYDOWN，改用轮询）
 
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -300,8 +301,16 @@ void EnterPointerMode(Card* c) {
     g_prevRButton = KeyDown(VK_RBUTTON);
     g_wheelAccum = 0;
     g_input.Release();
-    Logf(L"[pointer] enter card hwnd=%p \"%s\" (shell stays; system cursor = desktop pointer on card; ESC = back to 3D)",
-         c->hwnd, c->title.substr(0, 24).c_str());
+    // 键盘：PostMessage 伪造 WM_KEYDOWN 对 Chromium/Electron（Edge、QQ、元宝等）无效（它们校验真实按键状态），
+    // 改为把卡片对应的真实窗口设为前台：真实键盘（含输入法/组合键/退格/方向键）由系统直接送给它。
+    // 鼠标不受影响：壳是全屏顶层窗口，光标下永远是壳，仍由帧循环转发给卡片。
+    // 壳 WndProc 对 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE，点鼠标不会把前台从目标窗口抢回壳。
+    const BOOL fgOk = SetForegroundWindow(c->hwnd);
+    g_prevEscPtr = KeyDown(VK_ESCAPE);
+    Logf(L"[pointer] enter card hwnd=%p \"%s\" (shell stays; system cursor = desktop pointer on card; ESC = back to 3D); "
+         L"keyboard -> foreground target SetForegroundWindow=%d fg=%p ok=%d",
+         c->hwnd, c->title.substr(0, 24).c_str(), fgOk ? 1 : 0, GetForegroundWindow(),
+         GetForegroundWindow() == c->hwnd ? 1 : 0);
 }
 
 void ExitPointerMode() {
@@ -312,11 +321,14 @@ void ExitPointerMode() {
     }
     g_mode = InputMode::Scene;
     g_ptrLastX = g_ptrLastY = -1;
+    // 指针模式把前台给了真实窗口：退出时把前台和焦点抢回壳，3D 里的键盘（WASD/R/V 轮询 + ESC 消息）才有意义
+    if (GetForegroundWindow() != g_shell) BringShellFront();
     g_input.Capture(g_shell);
     g_prevLButton = true;
     g_prevRButton = false;
     g_wheelAccum = 0;
-    Logf(L"[pointer] ESC -> back to 3D crosshair");
+    g_prevEscPtr = KeyDown(VK_ESCAPE);
+    Logf(L"[pointer] ESC -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -324,6 +336,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (wp == kHotkeyToggle) ToggleShell();
         return 0;
+    case WM_MOUSEACTIVATE:
+        // 指针模式下真实键盘已经交给前台的目标窗口：鼠标点壳时不要激活壳，否则前台被抢回来键盘就断了
+        if (g_mode == InputMode::CardPointer) return MA_NOACTIVATE;
+        break;
     case kMsgShowShell:
         // 已有实例在“桌面逻辑”（壳隐藏）或后台时，再次双击 exe：把它拉回 3D 壳并抢回前台
         if (!g_shellShown) {
@@ -866,6 +882,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
 
         // ---------------- 指针模式：光标 = 桌面指针，事件转发给卡片对应真实窗口 ----------------
+        // 指针模式下前台是真实窗口（键盘原生送过去），壳收不到 WM_KEYDOWN → ESC 用轮询边沿判定
+        if (g_mode == InputMode::CardPointer) {
+            const bool escNow = KeyDown(VK_ESCAPE);
+            const bool escEdge = escNow && !g_prevEscPtr;
+            g_prevEscPtr = escNow;
+            if (escEdge) ExitPointerMode();
+        }
         if (g_mode == InputMode::CardPointer) {
             POINT sp{};
             GetCursorPos(&sp);

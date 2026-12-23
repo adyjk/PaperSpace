@@ -427,3 +427,18 @@ Shell   ──(ESC)──────────────────▶ Des
 - 回调里只记 `pendingSize / pendingSinceQpc`（尺寸再变就重新计时），尺寸不匹配的帧丢弃不换 SRV（继续显示最后一帧好帧）；
 - 主循环每帧 `pool.Tick()`（新增）：`now - pendingSinceQpc >= 300 ms` 才在 mtx 内 `pool.Recreate` + 更新 `poolSize` + 清 `srv/srvTex/srvCache`，日志 `[capture] hwnd=%p resize settled (%dx%d -> %dx%d), recreate pool`。
 实测：cmd 窗口 30 次 SetWindowPos（间隔 16 ms、总 480 ms 连续改变尺寸）→ 日志只有 **1 条** `resize settled (2350x1225 -> 1290x861)`（旧逻辑会是 30 次 Recreate + 30 帧丢弃）。
+
+---
+
+## 23. Step 2.19：指针模式键盘无效——改为“真窗口当前台，键盘原生直送”
+
+**现象**：进卡片后（指针模式）打字/快捷键无效，只有鼠标点击/滚轮有反应。
+**原因**：键盘走的是 `PostMessageW(g_ptrKeyHwnd, WM_KEYDOWN/WM_KEYUP/WM_CHAR)`。Chromium/Electron（Edge、QQ、元宝、抖音页）不信任合成键消息（校验窗口激活态与真实按键状态），消息进去等于石沉大海；`WM_CHAR` 也绕不开 IME。
+**改法**（鼠标不动，只换键盘通路）：
+- `EnterPointerMode`：`SetForegroundWindow(c->hwnd)` —— 把卡片对应的真实顶层窗口设为前台。真实键盘（含输入法、组合键、退格、方向键、Ctrl+C 等）由系统直接送给它，不经过 PaperSpace 伪造。日志 `keyboard -> foreground target SetForegroundWindow=1 fg=… ok=1`。
+- 鼠标仍全归壳：壳是全屏顶层窗口，光标下永远是壳，帧循环照旧把鼠标转发给卡片；壳 WndProc 新增 `WM_MOUSEACTIVATE → MA_NOACTIVATE`（仅指针模式），点鼠标不会把前台从目标窗口抢回壳。
+- 壳不再收到 `WM_KEYDOWN` 后 ESC 退出靠帧循环轮询边沿：`KeyDown(VK_ESCAPE) && !g_prevEscPtr → ExitPointerMode()`。
+- `ExitPointerMode`：`BringShellFront()` 把前台和焦点抢回壳，再 `g_input.Capture(g_shell)`，3D 模式键盘（WASD 轮询 + ESC 消息）恢复。日志 `ESC -> back to 3D crosshair (foreground -> shell ok=1)`。
+- 旧的 `WM_KEYDOWN/WM_CHAR` PostMessage 分支保留，作为 `SetForegroundWindow` 失败时的兜底。
+**实测**：3D 中心单击 RMX5080 卡 → 日志 `SetForegroundWindow=1 fg=1614EE ok=1`，`GetForegroundWindow()` 确为该窗口；发 ESC → 帧循环轮询捕获 → 日志 `ESC -> back to 3D crosshair (foreground -> shell ok=1)`，前台回到壳。
+**已知限制**：指针模式下“滚动非活动窗口”系统设置若关闭，滚轮会被系统发给前台目标窗口原生滚动（Ctrl+滚轮缩放卡片在该设置下就不灵），默认（Win11 开）不受影响。
