@@ -1,0 +1,20 @@
+# build output
+build/
+out/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.log
+
+# test screenshots / captures
+*.png
+*.jpg
+*.bmp
+
+# editor / os
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

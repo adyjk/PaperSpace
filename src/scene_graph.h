@@ -1,0 +1,73 @@
+#pragma once
+
+#include <windows.h>
+#include <DirectXMath.h>
+
+#include <string>
+#include <vector>
+
+#include "window_watcher.h"
+
+namespace ps {
+
+struct Card {
+    HWND               hwnd{};
+    std::wstring       title;
+    WindowKind         kind = WindowKind::Normal;
+    bool               capturable = false;
+    int                slot = 0;
+
+    // 世界坐标（1 unit = 1 m），中心 + 卡片朝向基 × 半宽/半高（scale=1 时的米数）
+    DirectX::XMFLOAT3  center{};
+    DirectX::XMFLOAT3  right{};
+    DirectX::XMFLOAT3  up{};
+    DirectX::XMFLOAT3  normal{};      // 指向相机一侧：-(right × up)
+    float              halfW = 0.0f;
+    float              halfH = 0.0f;
+    float              aspect = 16.0f / 9.0f;   // 真实窗口 宽/高，卡片尺寸按它算，不强制拉伸成 16:9
+    RECT               frame{};                // 最近一次快照的窗口 frame 矩形（物理像素），把卡片 uv 映射回窗口客户区用
+
+    float              scale = 1.0f;  // 用户缩放（滚轮）
+    float              hover = 0.0f;  // 0..1 悬停放大动画
+    bool               dragging = false;
+    bool               pinned = false; // 被用户拖离槽位（重排时不回槽位；R 重置清除）
+};
+
+struct PickResult {
+    int                index = -1;
+    float              t = 0.0f;
+    DirectX::XMFLOAT3  point{};
+};
+
+// 卡片集合 + 初始槽位布局 + 射线求交。拖动改 center，缩放改 scale，槽位号保持不变。
+// 初始槽位：平墙布局。卡片是平的 16:9 quad，全部平行贴在 z=2.40 m 的竖直平面上：
+// 5 列（列距 0.64 m，x 对称），第 0 行中心 y=0.52 m，往下行距 0.3775 m。无弯曲。
+class SceneGraph {
+public:
+    SceneGraph();
+    void Sync(const std::vector<WindowInfo>& windows);  // 增删卡（新卡占最小空槽位）
+    void ResetLayout();                                 // R 键：全部回到槽位、scale=1
+    void RelayoutSlots();                               // 按每行最高卡片重排行中心（未拖动过的卡）
+    void Update(float dt, int hoveredIndex);            // 悬停动画
+    PickResult Pick(const DirectX::XMFLOAT3& origin, const DirectX::XMFLOAT3& dir) const;
+
+    // 卡片四角：左上、右上、右下、左下。extraScale 叠加在 card.scale 上（悬停放大/描边）
+    static void Corners(const Card& c, float extraScale, DirectX::XMFLOAT3 out[4]);
+
+    std::vector<Card>&       Cards()       { return cards_; }
+    const std::vector<Card>& Cards() const { return cards_; }
+    Card* Find(HWND hwnd);
+    Card* At(int i) { return (i >= 0 && i < static_cast<int>(cards_.size())) ? &cards_[i] : nullptr; }
+
+    static float SlotPitchY();    // 行距（米），日志用
+    static float CardWidthM();
+    static float CardHeightM();
+
+private:
+    void PlaceAtSlot(Card& c, int slot);
+    void ApplySize(Card& c);
+    std::vector<Card> cards_;
+    float layoutScale_ = 1.0f;   // 整墙自适应缩放：初始视野内放不下所有行时按比例缩小卡片与间距
+};
+
+}  // namespace ps

@@ -1,0 +1,1223 @@
+// PaperSpace Step 2.10: 3D 游戏式操控 + 场景内“卡片鼠标”模式
+//   - 主体：一个可操作的“点” Player{pos, yaw, pitch}，第三称画成一个自动逐层扭动的 3 阶魔方
+//   - 鼠标 = 转头（准星锁定）；方向键/WASD = 前后左右；Ctrl 上升 / Alt 下降；Shift ×3
+//   - V = 切换第一/第三人称（第一人称不画魔方）
+//   - 准星射线悬停卡片：放大 1.1× + 描边；左键按住 + 转头 = 以主体为原点拖着卡片绕自己转（卡片始终面向你）
+//   - 左键单击可抓卡片 或 Enter：进入“场景内指针模式”——壳保持显示、鼠标释放为系统箭头，直接在 3D 卡片上
+//     做桌面式鼠标操作（移动/左键点击/右键/拖拽/滚轮/键盘），事件按卡片 UV→客户区坐标 PostMessage 给真实窗口
+//   - ESC 分段：指针模式 → 3D 准星 → 桌面逻辑（壳隐藏）→ 退出程序
+//   - R：卡片回槽位；Ctrl+Alt+Space：显隐壳
+
+#include <windows.h>
+#include <imm.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+
+#include <cmath>
+#include <unordered_map>
+#include <vector>
+
+#include "capture_pool.h"
+#include "common.h"
+#include "crosshair_input.h"
+#include "renderer.h"
+#include "scene_graph.h"
+#include "window_watcher.h"
+
+using namespace ps;
+using namespace DirectX;
+using DirectX::XMFLOAT3;
+using DirectX::XMMATRIX;
+using DirectX::XMVECTOR;
+
+namespace {
+
+constexpr wchar_t kClassName[]  = L"PaperSpaceShell";
+constexpr UINT    kHotkeyToggle = 1;   // Ctrl+Alt+Space
+constexpr UINT    kMsgShowShell = WM_APP + 1;   // 第二次启动 exe 时通知已在跑的实例把 3D 壳叫回来
+
+constexpr float kDeg            = 3.14159265358979f / 180.0f;
+constexpr float kBaseTanHalfX   = 0.50f;    // 4K 27" @ 0.60 m 的等效焦距（f = 3840 px）
+constexpr float kMouseSensDeg   = 0.06f;    // 度 / 物理像素
+constexpr float kPitchLimit     = 75.0f * kDeg;
+constexpr float kMoveSpeed      = 1.00f;    // m/s
+constexpr float kBoostMul       = 3.0f;     // Shift
+constexpr float kDragThreshold  = 0.01f;    // 10 mm 以内算单击
+constexpr float kHoverGrow      = 0.0f;     // 悬停不再放大：一碰边框卡片就长大，边框被顶开，指针永远够不着边缘
+constexpr float kBorderGrow     = 0.035f;   // 描边外扩
+constexpr float kMinCardScale   = 0.30f, kMaxCardScale = 6.0f;
+constexpr float kMinTanHalfX    = 0.28f, kMaxTanHalfX  = 0.90f;
+
+// 第三人称相机：在主体后上方跟随
+constexpr float kCamDist        = 0.90f;    // 相机在主体后方沿视线反方向 0.90 m
+constexpr float kCamUp          = 0.10f;    // 再抬高 0.10 m
+constexpr float kCubeSide       = 0.065f;   // 主体魔方：3x3x3，总边长 6.5 cm
+
+// 初始位置：主体站在 (0, 0.42, 0)，相机在 z=-0.90、y=0.52，正对墙上第 0 行中心（y=0.52）
+constexpr float kPlayerStartY   = 0.42f;
+
+struct Player {
+    XMFLOAT3 pos{0.0f, kPlayerStartY, 0.0f};
+    float    yaw = 0.0f;      // 绕世界 Y，正 = 向右转
+    float    pitch = 0.0f;    // 正 = 向上看
+};
+
+// 相机（由 Player 派生）
+struct Camera {
+    XMFLOAT3 pos{};
+    float    yaw = 0.0f;
+    float    pitch = 0.0f;
+};
+
+// 拖动：以主体为原点的球面环绕。按下瞬间记录卡片相对主体的向量和主体朝向，
+// 之后指针往哪移，这个向量就绕主体转同样的角度 —— 以我为原点，指哪拖哪。
+struct DragState {
+    bool     active = false;
+    HWND     hwnd = nullptr;
+    XMFLOAT3 startCenter{};
+    XMFLOAT3 offset{};
+    float    startYaw = 0.0f;
+    float    startPitch = 0.0f;
+    bool     moved = false;
+};
+
+HWND           g_shell = nullptr;
+Renderer       g_renderer;
+CrosshairInput g_input;
+SceneGraph     g_scene;
+DragState      g_drag;
+bool           g_running = true;
+bool           g_shellShown = true;
+bool           g_prevLButton = true;
+bool           g_prevRButton = false;
+bool           g_enterKey = false;
+bool           g_resetKey = false;
+bool           g_toggleView = false;
+bool           g_firstPerson = false;   // false = 第三人称（默认）
+int            g_wheelAccum = 0;
+bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
+bool           g_prevEscInApp = false;
+bool           g_prevEscDesktop = false; // 桌面逻辑状态下 ESC 边沿（再按一次才退出程序）
+ULONGLONG      g_suppressAltUntil = 0;   // BringShellFront 轻敲 Alt / 热键后 250ms 内屏蔽 Ctrl、Alt
+
+// 场景内指针模式：壳保持显示，光标作为桌面指针直接落在卡片上，鼠标/键盘事件转发给卡片对应的真实窗口
+enum class InputMode { Scene, CardPointer };
+InputMode g_mode = InputMode::Scene;
+HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽锁定）
+HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
+int       g_ptrLastX = -1, g_ptrLastY = -1;   // 最近一次发给目标窗口的客户区坐标
+int       g_ptrDragOffX = 0, g_ptrDragOffY = 0;   // 锁定的子窗口客户区原点 相对 顶层客户区原点 的偏移
+
+inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// 向目标窗口投递消息并检查返回值：UIPI（目标窗口以管理员/更高完整性级别运行，而 PaperSpace 不是）
+// 会让 PostMessage 静默失败返回 FALSE + ERROR_ACCESS_DENIED；每个 hwnd 只记一次日志。
+bool PostTo(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, const wchar_t* what) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (PostMessageW(hwnd, msg, wp, lp)) return true;
+    const DWORD err = GetLastError();
+    static HWND lastHwnd = nullptr;
+    static DWORD lastErr = 0;
+    if (hwnd != lastHwnd || err != lastErr) {
+        lastHwnd = hwnd;
+        lastErr = err;
+        Logf(L"[pointer] PostMessage(%s) hwnd=%p FAILED err=%lu%s", what, hwnd, err,
+             err == ERROR_ACCESS_DENIED ? L" (UIPI: 目标窗口提权，需以管理员身份运行 PaperSpace)" : L"");
+    }
+    return false;
+}
+
+// 顶层客户区坐标 → 光标处最深层子窗口及其客户区坐标（最多下钻 8 层）
+struct PointerTarget { HWND hwnd = nullptr; int x = 0; int y = 0; };
+PointerTarget ResolvePointerTarget(HWND top, int x, int y) {
+    PointerTarget t{top, x, y};
+    for (int depth = 0; depth < 8 && t.hwnd; ++depth) {
+        POINT cp{t.x, t.y};
+        POINT sp{t.x, t.y};
+        if (!ClientToScreen(t.hwnd, &sp)) break;
+        HWND child = RealChildWindowFromPoint(t.hwnd, cp);
+        if (!child || child == t.hwnd) break;
+        POINT origin{0, 0};
+        if (!ClientToScreen(child, &origin)) break;
+        t.x = sp.x - origin.x;
+        t.y = sp.y - origin.y;
+        t.hwnd = child;
+    }
+    return t;
+}
+
+// 视线方向：local(0,0,1) * Rx(-pitch) * Ry(yaw)（先绕相机自身右轴俯仰，再绕世界 Y 偏航）。
+// 顺序不能反：写成 Ry(yaw)*Rx(-pitch) 时 pitch 是绕世界 X 轴转，yaw≠0 就像素级耦合到水平方向，
+// 鼠标纯上下滑 → 画面右上/左下斜着飘。
+XMVECTOR LookDir(float yaw, float pitch) {
+    const XMMATRIX w = XMMatrixRotationX(-pitch) * XMMatrixRotationY(yaw);
+    return XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), w));
+}
+
+// view = T(-pos) * Ry(-yaw) * Rx(pitch)；clip = v * view * proj
+// Ry(-yaw)*Rx(pitch) 是 LookDir 的逆：right 始终水平（不滚转），pitch 只绕相机右轴。
+XMMATRIX CamViewProj(const Camera& c, float tanHalfX, float tanHalfY) {
+    const XMMATRIX view = XMMatrixTranslation(-c.pos.x, -c.pos.y, -c.pos.z) *
+                          XMMatrixRotationY(-c.yaw) *
+                          XMMatrixRotationX(c.pitch);
+    const float vfovY  = 2.0f * atanf(tanHalfY);
+    const float aspect = tanHalfX / tanHalfY;
+    const XMMATRIX proj = XMMatrixPerspectiveFovLH(vfovY, aspect, 0.03f, 500.0f);
+    return view * proj;
+}
+
+// 由主体位置/朝向求相机位姿：第一人称相机=主体；第三人称相机=主体 - fwd*0.90 + (0,0.10,0)
+Camera MakeCamera(const Player& pl) {
+    Camera c;
+    c.yaw = pl.yaw;
+    c.pitch = pl.pitch;
+    if (g_firstPerson) {
+        c.pos = pl.pos;
+    } else {
+        XMFLOAT3 f;
+        XMStoreFloat3(&f, LookDir(pl.yaw, pl.pitch));
+        c.pos = {pl.pos.x - f.x * kCamDist, pl.pos.y - f.y * kCamDist + kCamUp, pl.pos.z - f.z * kCamDist};
+    }
+    return c;
+}
+
+// 把壳推到 z 序顶并抢前台。后台进程（终端/Trae 启动）的新窗口会被系统压到底层，且
+// SetForegroundWindow 受前台锁限制；三步依次尝试：
+//   ① 临时 TOPMOST→NOTOPMOST 推到 z 序顶；
+//   ② SendInput 轻敲一次 Alt，让系统认为本进程“刚收到输入”，解除前台锁后再 SetForegroundWindow；
+//   ③ 仍不行就 AttachThreadInput 附着到当前前台线程再抢。
+// 抢到前台才能收到 WM_MOUSEWHEEL（滚轮消息按前台/光标下窗口路由）。
+void BringShellFront() {
+    ShowWindow(g_shell, SW_SHOW);
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+    if (GetForegroundWindow() != g_shell) {
+        INPUT in[2]{};
+        in[0].type = INPUT_KEYBOARD;
+        in[0].ki.wVk = VK_MENU;
+        in[1].type = INPUT_KEYBOARD;
+        in[1].ki.wVk = VK_MENU;
+        in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof(INPUT));
+        g_suppressAltUntil = GetTickCount64() + 250;
+        SetForegroundWindow(g_shell);
+    }
+    if (GetForegroundWindow() != g_shell) {
+        const HWND fg = GetForegroundWindow();
+        const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD myTid = GetCurrentThreadId();
+        if (fgTid && fgTid != myTid) {
+            AttachThreadInput(myTid, fgTid, TRUE);
+            BringWindowToTop(g_shell);
+            SetForegroundWindow(g_shell);
+            SetFocus(g_shell);
+            AttachThreadInput(myTid, fgTid, FALSE);
+        }
+    }
+    Logf(L"[front] fg=%p shell=%p ok=%d", GetForegroundWindow(), g_shell, GetForegroundWindow() == g_shell ? 1 : 0);
+}
+
+void ToggleShell() {
+    g_shellShown = !g_shellShown;
+    g_mode = InputMode::Scene;
+    g_ptrDragHwnd = nullptr;
+    if (g_shellShown) {
+        g_appActive = false;
+        g_prevEscInApp = false;
+        BringShellFront();
+        g_input.Capture(g_shell);
+        g_prevLButton = true;   // 避免拉起瞬间的残留按键被当成点击
+    } else {
+        g_input.Release();
+        ShowWindow(g_shell, SW_HIDE);
+        g_prevEscDesktop = KeyDown(VK_ESCAPE);   // 隐藏后处于桌面逻辑：ESC 需重新按一次才退出程序
+    }
+    Logf(L"shell toggled -> %s", g_shellShown ? L"shown" : L"hidden");
+}
+
+// 退出 3D 十字键控制 → 回到普通桌面鼠标逻辑：壳隐藏、光标恢复正常，程序仍在后台
+// （桌面逻辑下：再按一次 ESC 才退出程序；Ctrl+Alt+Space 随时回到 3D）
+void EnterDesktopLogic(const wchar_t* why) {
+    g_drag.active = false;
+    g_mode = InputMode::Scene;
+    g_ptrDragHwnd = nullptr;
+    g_input.Release();
+    ShowWindow(g_shell, SW_HIDE);
+    g_shellShown = false;
+    g_appActive = false;
+    g_prevEscDesktop = true;   // 当前这次 ESC 不算“第二次”，必须松开再按
+    g_prevLButton = true;
+    Logf(L"[exit] %s -> desktop logic (still running; ESC again = quit, Ctrl+Alt+Space = back to 3D)", why);
+}
+
+// 激活真实窗口：Release 光标（剪切解除、系统鼠标恢复显示）→ SetForegroundWindow(目标)
+// （此刻本进程仍在前台，不会被前台锁拒）→ 隐藏壳。之后用户在真实窗口里用原版鼠标/键盘操作
+// （桌面逻辑）；按 ESC 退出十字键/操作状态，回到普通桌面逻辑，再按一次 ESC 才退出程序。
+void ActivateWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    g_drag.active = false;
+    g_mode = InputMode::Scene;
+    g_ptrDragHwnd = nullptr;
+    g_input.Release();
+    const BOOL ok = SetForegroundWindow(hwnd);
+    ShowWindow(g_shell, SW_HIDE);
+    g_shellShown = false;
+    g_appActive = true;
+    g_prevEscInApp = KeyDown(VK_ESCAPE);   // 需要重新按一次 ESC 才退出
+    const HWND fg = GetForegroundWindow();
+    Logf(L"[activate] target=%p SetForegroundWindow=%d fg=%p ok=%d (desktop logic; ESC=leave crosshair)", hwnd,
+         ok ? 1 : 0, fg, fg == hwnd ? 1 : 0);
+}
+
+// 在真实窗口里按了 ESC：退出十字键逻辑 → 普通桌面鼠标逻辑（壳保持隐藏、程序不退出；
+// 再按一次 ESC 才退出程序）
+void ExitAppToDesktop() {
+    g_appActive = false;
+    g_prevEscDesktop = true;   // 这次按键还按着，等松开后再按才算“第二轮”
+    Logf(L"[exit] ESC in activated window -> desktop logic (still running; ESC again = quit)");
+}
+
+// 进入“场景内指针模式”：壳不隐藏、3D 场景不动，只解除鼠标锁定并显示系统箭头光标。
+// 之后帧循环用光标在屏幕上的位置射线拾取卡片，把鼠标/键盘事件按坐标转发给卡片对应的真实窗口。
+void EnterPointerMode(Card* c) {
+    if (!c) return;
+    // UIPI 探测：目标窗口以管理员/更高完整性级别运行时，非提权的 PaperSpace 发的消息会被系统静默丢弃。
+    // 这种情况场景内操作不可能生效，直接回退到“还原真实窗口”，并写日志说明原因。
+    if (!PostMessageW(c->hwnd, WM_NULL, 0, 0)) {
+        Logf(L"[pointer] UIPI blocked hwnd=%p err=%lu -> fallback activate real window (以管理员身份运行 PaperSpace 才能在场景内操作)",
+             c->hwnd, GetLastError());
+        ActivateWindow(c->hwnd);
+        return;
+    }
+    g_mode = InputMode::CardPointer;
+    g_ptrDragHwnd = nullptr;
+    g_ptrKeyHwnd = c->hwnd;
+    g_ptrLastX = g_ptrLastY = -1;
+    g_prevLButton = true;   // 这次点击的左键还按着，等松开后的下一次按下才算对卡片点击
+    g_prevRButton = KeyDown(VK_RBUTTON);
+    g_wheelAccum = 0;
+    g_input.Release();
+    Logf(L"[pointer] enter card hwnd=%p \"%s\" (shell stays; system cursor = desktop pointer on card; ESC = back to 3D)",
+         c->hwnd, c->title.substr(0, 24).c_str());
+}
+
+void ExitPointerMode() {
+    if (g_ptrDragHwnd) {
+        int tx = (g_ptrLastX < 0 ? 0 : g_ptrLastX) - g_ptrDragOffX, ty = (g_ptrLastY < 0 ? 0 : g_ptrLastY) - g_ptrDragOffY;
+        PostTo(g_ptrDragHwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_LBUTTONUP(exit)");
+        g_ptrDragHwnd = nullptr;
+    }
+    g_mode = InputMode::Scene;
+    g_ptrLastX = g_ptrLastY = -1;
+    g_input.Capture(g_shell);
+    g_prevLButton = true;
+    g_prevRButton = false;
+    g_wheelAccum = 0;
+    Logf(L"[pointer] ESC -> back to 3D crosshair");
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_HOTKEY:
+        if (wp == kHotkeyToggle) ToggleShell();
+        return 0;
+    case kMsgShowShell:
+        // 已有实例在“桌面逻辑”（壳隐藏）或后台时，再次双击 exe：把它拉回 3D 壳并抢回前台
+        if (!g_shellShown) {
+            ToggleShell();
+        } else {
+            g_mode = InputMode::Scene;
+            g_ptrDragHwnd = nullptr;
+            BringShellFront();
+            g_input.Capture(g_shell);
+            g_prevLButton = true;
+        }
+        Logf(L"[init] re-show request from 2nd launch -> shell shown=%d", g_shellShown ? 1 : 0);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        const int d = GET_WHEEL_DELTA_WPARAM(wp);
+        g_wheelAccum += d;
+        return 0;
+    }
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+        return 0;   // 吞掉 Alt 触发的系统菜单/提示音；Alt 升降在帧循环里轮询
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+        if (wp == VK_ESCAPE) {
+            if (msg == WM_KEYDOWN) {
+                if (g_mode == InputMode::CardPointer) {
+                    ExitPointerMode();   // 指针模式下第一下 ESC：退回 3D 准星（不隐藏壳、不退出）
+                } else {
+                    EnterDesktopLogic(L"ESC in 3D");   // 3D 第一下：桌面逻辑；桌面逻辑下再按才退出程序
+                }
+            }
+            return 0;
+        }
+        if (g_mode == InputMode::CardPointer) {
+            // 指针模式：键盘原样转发给卡片对应的真实窗口（输入法/组合键由系统那套处理）
+            if (g_ptrKeyHwnd && IsWindow(g_ptrKeyHwnd))
+                PostTo(g_ptrKeyHwnd, msg, wp, lp, msg == WM_KEYDOWN ? L"WM_KEYDOWN" : L"WM_KEYUP");
+            return 0;
+        }
+        if (msg == WM_KEYUP) break;
+        break;   // Enter / R / V 改为帧循环轮询边沿：中文输入法激活时会吞掉字母/回车的 WM_KEYDOWN
+    case WM_CHAR:
+        if (g_mode == InputMode::CardPointer && g_ptrKeyHwnd && IsWindow(g_ptrKeyHwnd))
+            PostTo(g_ptrKeyHwnd, WM_CHAR, wp, lp, L"WM_CHAR");
+        return 0;
+    case WM_CLOSE:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// 主体：3 阶魔方（3×3×3 = 27 个小立方体，黑色塑料块 + 6 面彩色贴纸）。
+// 不是整块自转，而是像真魔方一样自动扭：每次随机挑一层（轴 0/1/2 × 层 ±1 × 方向 ±1）拧 90°，
+// 0.26 s 拧完（smoothstep），停 0.10 s 再拧下一层；拧完把小方块的位置/朝向按 90° 整数矩阵落位。
+struct RubikCube {
+    struct Cubie {
+        int           pos[3];   // 逻辑坐标 -1..1
+        int           rot[3][3];// 局部→逻辑 朝向（行向量：w = v * rot），初值单位阵
+        unsigned char col[6];   // 贴在局部 6 个面上的颜色编号：0:+x 1:-x 2:+y 3:-y 4:+z 5:-z；0=无贴纸
+    };
+    Cubie cubies[27];
+    int   axis = -1, layer = 0, dir = 0;   // 当前正在拧的层；axis=-1 = 停顿中
+    float t = 0.0f;                        // 当前这一拧的进度 0..1
+    float pause = 0.35f;                   // 停顿剩余秒
+    int   lastAxis = -1, lastLayer = 0;
+    unsigned rng = 0x9E3779B9u;
+
+    const float pitch = kCubeSide / 3.0f;
+    const float ch    = pitch * 0.475f;        // 小块半边（块间留 ~5% 黑缝）
+    const float sh    = pitch * 0.475f * 0.86f;// 贴纸半边
+    const float eps   = pitch * 0.475f * 0.04f;// 贴纸外移，避免与塑料面同深度闪烁
+
+    // 绕轴 ax 拧 d*90° 的整数矩阵（与 DirectXMath 同一旋转约定，保证动画末帧与落位一致）
+    static void Rot90(int ax, int d, int out[3][3]) {
+        const XMMATRIX M = XMMatrixRotationAxis(
+            XMVectorSet(ax == 0 ? 1.0f : 0.0f, ax == 1 ? 1.0f : 0.0f, ax == 2 ? 1.0f : 0.0f, 0.0f),
+            d * XM_PIDIV2);
+        XMFLOAT4X4 m;
+        XMStoreFloat4x4(&m, M);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                out[i][j] = static_cast<int>(lroundf(m.m[i][j]));
+    }
+
+    unsigned NextRand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+
+    void Init() {
+        int n = 0;
+        for (int i = -1; i <= 1; ++i) {
+            for (int j = -1; j <= 1; ++j) {
+                for (int k = -1; k <= 1; ++k) {
+                    Cubie& c = cubies[n++];
+                    c.pos[0] = i; c.pos[1] = j; c.pos[2] = k;
+                    for (int a = 0; a < 3; ++a)
+                        for (int b = 0; b < 3; ++b) c.rot[a][b] = (a == b) ? 1 : 0;
+                    for (int f = 0; f < 6; ++f) c.col[f] = 0;
+                    if (i ==  1) c.col[0] = 1;   // +X 红
+                    if (i == -1) c.col[1] = 2;   // -X 橙
+                    if (j ==  1) c.col[2] = 3;   // +Y 白
+                    if (j == -1) c.col[3] = 4;   // -Y 黄
+                    if (k ==  1) c.col[4] = 5;   // +Z 绿
+                    if (k == -1) c.col[5] = 6;   // -Z 蓝
+                }
+            }
+        }
+    }
+
+    // 把当前转动的层按 90° 落位：位置 pos = pos * R，朝向 rot = rot * R
+    void Snap() {
+        int R[3][3];
+        Rot90(axis, dir, R);
+        for (Cubie& c : cubies) {
+            if (c.pos[axis] != layer) continue;
+            int np[3] = {0, 0, 0};
+            for (int a = 0; a < 3; ++a)
+                for (int j = 0; j < 3; ++j) np[j] += c.pos[a] * R[a][j];
+            memcpy(c.pos, np, sizeof(np));
+            int nr[3][3];
+            for (int a = 0; a < 3; ++a) {
+                for (int j = 0; j < 3; ++j) {
+                    nr[a][j] = 0;
+                    for (int k = 0; k < 3; ++k) nr[a][j] += c.rot[a][k] * R[k][j];
+                }
+            }
+            memcpy(c.rot, nr, sizeof(nr));
+        }
+    }
+
+    void Update(float dt) {
+        if (axis < 0) {
+            pause -= dt;
+            if (pause <= 0.0f) {
+                do {
+                    axis  = static_cast<int>(NextRand() % 3);
+                    layer = (NextRand() & 1) ? 1 : -1;
+                } while (axis == lastAxis && layer == lastLayer);   // 不连续拧同一层
+                dir = (NextRand() & 1) ? 1 : -1;
+                lastAxis = axis; lastLayer = layer;
+                t = 0.0f;
+            }
+            return;
+        }
+        t += dt / 0.26f;
+        if (t >= 1.0f) {
+            t = 1.0f;
+            Snap();
+            axis = -1;
+            pause = 0.10f;
+        }
+    }
+
+    // 魔方本体朝向随相机（相当于挂在视野里）：固定的展示倾角再乘相机朝向 Ry(camYaw)*Rx(-camPitch)，
+    // 这样转视角时魔方始终以同样的角度对着你，不会在世界里固定着、侧着看很怪。
+    void Draw(Renderer& r, const XMFLOAT3& center, float camYaw, float camPitch) const {
+        static const float kCol[7][3] = {
+            {0.060f, 0.060f, 0.068f},   // 0 塑料
+            {0.86f, 0.10f, 0.10f},      // 1 红
+            {1.00f, 0.45f, 0.04f},      // 2 橙
+            {0.95f, 0.95f, 0.95f},      // 3 白
+            {1.00f, 0.84f, 0.05f},      // 4 黄
+            {0.06f, 0.62f, 0.24f},      // 5 绿
+            {0.08f, 0.34f, 0.86f},      // 6 蓝
+        };
+        // 固定展示角度（整体不自转）：同时能看到三个面；再乘相机世界旋转，使魔方与视野平行
+        const XMMATRIX camRot = XMMatrixRotationX(-camPitch) * XMMatrixRotationY(camYaw);
+        const XMMATRIX tilt = XMMatrixRotationX(-0.40f) * XMMatrixRotationZ(0.16f) * XMMatrixRotationY(0.62f) * camRot;
+        XMFLOAT3 L;
+        XMStoreFloat3(&L, XMVector3TransformNormal(XMVector3Normalize(XMVectorSet(-0.32f, 0.58f, -0.75f, 0.0f)), camRot));
+        XMStoreFloat3(&L, XMVector3Normalize(XMLoadFloat3(&L)));   // 光源方向跟着相机转，转视角时明暗不变
+
+        XMMATRIX anim = XMMatrixIdentity();
+        if (axis >= 0) {
+            const float s = t * t * (3.0f - 2.0f * t);
+            anim = XMMatrixRotationAxis(
+                XMVectorSet(axis == 0 ? 1.0f : 0.0f, axis == 1 ? 1.0f : 0.0f, axis == 2 ? 1.0f : 0.0f, 0.0f),
+                dir * XM_PIDIV2 * s);
+        }
+        static const float kCornerSgn[4][2] = {{-1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, -1.0f}, {-1.0f, -1.0f}};
+        const XMMATRIX toCenter = XMMatrixTranslation(center.x, center.y, center.z);
+
+        for (const Cubie& c : cubies) {
+            float of[3][3];
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) of[a][b] = static_cast<float>(c.rot[a][b]);
+            const XMMATRIX ori = XMMatrixSet(of[0][0], of[0][1], of[0][2], 0.0f,
+                                             of[1][0], of[1][1], of[1][2], 0.0f,
+                                             of[2][0], of[2][1], of[2][2], 0.0f,
+                                             0.0f, 0.0f, 0.0f, 1.0f);
+            const XMMATRIX moving = (axis >= 0 && c.pos[axis] == layer) ? anim : XMMatrixIdentity();
+            const XMMATRIX M = ori *
+                               XMMatrixTranslation(c.pos[0] * pitch, c.pos[1] * pitch, c.pos[2] * pitch) *
+                               moving * tilt * toCenter;
+            const XMMATRIX N = ori * moving * tilt;   // 法线变换（纯旋转）
+
+            for (int f = 0; f < 6; ++f) {
+                const int a = f / 2;
+                const float sg = (f % 2 == 0) ? 1.0f : -1.0f;   // f=0:+x 1:-x 2:+y 3:-y 4:+z 5:-z
+                const int t1 = (a + 1) % 3, t2 = (a + 2) % 3;
+                float nl[3] = {0.0f, 0.0f, 0.0f};
+                nl[a] = sg;
+                XMFLOAT3 nw;
+                XMStoreFloat3(&nw, XMVector3TransformNormal(XMVectorSet(nl[0], nl[1], nl[2], 0.0f), N));
+                const float diff = nw.x * L.x + nw.y * L.y + nw.z * L.z;
+                const float br = 0.55f + 0.45f * (diff > 0.0f ? diff : 0.0f);
+
+                auto drawFace = [&](float out, float half, int ci) {
+                    XMFLOAT3 q4[4];
+                    for (int q = 0; q < 4; ++q) {
+                        float l[3] = {0.0f, 0.0f, 0.0f};
+                        l[a]  = sg * out;
+                        l[t1] = kCornerSgn[q][0] * half;
+                        l[t2] = kCornerSgn[q][1] * half;
+                        XMStoreFloat3(&q4[q], XMVector3TransformCoord(XMVectorSet(l[0], l[1], l[2], 1.0f), M));
+                    }
+                    const float rgba[4] = {kCol[ci][0] * br, kCol[ci][1] * br, kCol[ci][2] * br, 1.0f};
+                    r.DrawQuad(q4, nullptr, rgba);
+                };
+                drawFace(ch, ch, 0);                             // 塑料块体
+                if (c.col[f] != 0) drawFace(ch + eps, sh, c.col[f]);   // 贴纸
+            }
+        }
+    }
+};
+
+RubikCube g_rubik;
+
+// 不能抓帧的卡片（最小化/受保护/独占全屏）：GDI 画一张“标题栏条 + 标题文字”的 BGRA 纹理，
+// 按 hwnd 缓存（标题变了才重画），贴到灰卡上——否则七八张灰卡长得一模一样，根本数不清开了几个窗口。
+struct GreyLabel {
+    std::wstring title;
+    unsigned char kind = 255;
+    ComPtr<ID3D11ShaderResourceView> srv;
+};
+std::unordered_map<HWND, GreyLabel> g_greyLabels;
+
+ID3D11ShaderResourceView* GreyLabelSrv(const Card& c) {
+    GreyLabel& e = g_greyLabels[c.hwnd];
+    const unsigned char k = static_cast<unsigned char>(c.kind);
+    if (e.srv && e.title == c.title && e.kind == k) return e.srv.Get();
+
+    float bg[3];
+    switch (c.kind) {
+    case WindowKind::Minimized:           bg[0] = 0.30f; bg[1] = 0.30f; bg[2] = 0.34f; break;
+    case WindowKind::Protected:           bg[0] = 0.45f; bg[1] = 0.16f; bg[2] = 0.16f; break;
+    case WindowKind::ExclusiveFullscreen: bg[0] = 0.16f; bg[1] = 0.24f; bg[2] = 0.45f; break;
+    default:                              bg[0] = 0.32f; bg[1] = 0.26f; bg[2] = 0.14f; break;
+    }
+    const int W = 512;
+    int H = static_cast<int>(lroundf(512.0f / (c.aspect > 0.2f ? c.aspect : 1.78f)));
+    H = H < 160 ? 160 : (H > 768 ? 768 : H);
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!dc || !bmp || !bits) {
+        if (dc) DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    auto to8 = [](float v) { return static_cast<unsigned int>(Clampf(v, 0.0f, 1.0f) * 255.0f); };
+    const unsigned int px = (255u << 24) | (to8(bg[2]) << 16) | (to8(bg[1]) << 8) | to8(bg[0]);
+    const unsigned int bar = (255u << 24) | (to8(bg[2] + 0.16f) << 16) | (to8(bg[1] + 0.16f) << 8) | to8(bg[0] + 0.16f);
+    auto* p = static_cast<unsigned int*>(bits);
+    for (int i = 0; i < W * H; ++i) p[i] = px;
+    const int barH = H / 7;
+    for (int y = 0; y < barH && y < H; ++y)
+        for (int x = 0; x < W; ++x) p[y * W + x] = bar;
+
+    HFONT font = CreateFontW(-(std::max)(18, H / 7), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                             L"Microsoft YaHei UI");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(236, 238, 244));
+    RECT tr{H / 9, barH + H / 12, W - H / 9, H - H / 12};
+    std::wstring t = c.title.empty() ? L"(无标题)" : c.title;
+    DrawTextW(dc, t.c_str(), static_cast<int>(t.size()), &tr, DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    GdiFlush();
+
+    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+
+    e.title = c.title;
+    e.kind = k;
+    e.srv.Attach(srv);
+    return e.srv.Get();
+}
+
+bool InitConsole() {
+    if (!AllocConsole()) return false;
+    FILE* dummy = nullptr;
+    freopen_s(&dummy, "CONOUT$", "w", stdout);
+    freopen_s(&dummy, "CONOUT$", "w", stderr);
+    return true;
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (wcsstr(GetCommandLineW(), L"--console")) InitConsole();
+
+    // 单实例：两个实例互抓对方 4K 全屏壳会形成递归镜像 + 双份 WGC 会话白烧 GPU
+    HANDLE instMutex = CreateMutexW(nullptr, TRUE, L"Local\\PaperSpace.SingleInstance");
+    if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 不是静默退出：找到已在跑的实例，让它把 3D 壳叫回前台（可能它正躲在“桌面逻辑”里壳隐藏）
+        HWND existing = FindWindowW(kClassName, nullptr);
+        const BOOL posted = existing ? PostMessageW(existing, kMsgShowShell, 0, 0) : FALSE;
+        Logf(L"[init] another PaperSpace instance is running (hwnd=%p posted=%d) -> ask it to re-show shell, exit this one",
+             existing, posted ? 1 : 0);
+        return 0;
+    }
+
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+
+    POINT origin{0, 0};
+    HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    const RECT rc = mi.rcMonitor;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = hInst;
+    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClassName;
+    if (!RegisterClassExW(&wc)) {
+        LogHr(L"RegisterClassExW", HRESULT_FROM_WIN32(GetLastError()));
+        return 1;
+    }
+
+    // WS_EX_TOOLWINDOW：壳是全屏不透明窗口，Chromium（Edge/元宝等）的 Native Window Occlusion
+    // 会枚举它上面的窗口来判遮挡；tool 浮窗在它的过滤名单里（"floating windows / WS_EX_TOOLBAR"），
+    // 被跳过 → 被壳盖住的浏览器窗口不会判 occluded → 视频/渲染照常出帧，WGC 才能抓到刷新后的画面。
+    // 副作用：壳不出现在任务栏和 Alt-Tab（对这种 3D 壳反而正好）。
+    g_shell = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"PaperSpace Shell", WS_POPUP | WS_VISIBLE,
+                              rc.left, rc.top, w, h, nullptr, nullptr, hInst, nullptr);
+    if (!g_shell) {
+        LogHr(L"CreateWindowExW", HRESULT_FROM_WIN32(GetLastError()));
+        return 1;
+    }
+
+    if (!g_renderer.Init(g_shell, static_cast<UINT>(w), static_cast<UINT>(h))) {
+        MessageBoxW(g_shell, L"Renderer init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
+        return 2;
+    }
+
+    // 壳不接收文本输入：解绑输入法上下文，中文输入法（微软拼音等）不会再弹 V 模式候选框/吞按键
+    ImmAssociateContext(g_shell, nullptr);
+
+    CapturePool pool;
+    if (!pool.Init(g_renderer.Device(), g_renderer.Context())) {
+        MessageBoxW(g_shell, L"CapturePool init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
+        return 3;
+    }
+
+    WindowWatcher watcher(g_shell);
+    std::vector<WindowInfo> windows = watcher.Snapshot();
+    g_scene.Sync(windows);
+    pool.Sync(windows);
+    for (const auto& c : g_scene.Cards()) {
+        Logf(L"[card] slot=%d hwnd=%p kind=%s \"%s\"", c.slot, c.hwnd, WindowKindName(c.kind), c.title.c_str());
+    }
+    Logf(L"[scene] flat wall at z=2.40 m, 5 cols, card %.1f x %.1f cm, colPitch 64.0 cm, rowPitch %.2f cm, %zu cards",
+         SceneGraph::CardWidthM() * 100.0f, SceneGraph::CardHeightM() * 100.0f,
+         SceneGraph::SlotPitchY() * 100.0f, g_scene.Cards().size());
+
+    RegisterHotKey(g_shell, kHotkeyToggle, MOD_CONTROL | MOD_ALT, VK_SPACE);
+    if (wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
+    g_input.Capture(g_shell);
+
+    Logf(L"Shell up: %dx%d at (%d,%d). ESC=quit  Ctrl+Alt+Space=toggle  V=view  R=reset", w, h, rc.left, rc.top);
+
+    Player pl;
+    g_rubik.Init();
+    float viewTanHalfX = kBaseTanHalfX;
+
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    auto nowTicks = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return static_cast<int64_t>(t.QuadPart); };
+    int64_t lastFrame = nowTicks();
+    int64_t lastSnapshot = lastFrame;
+    int64_t lastStats = lastFrame;
+    int64_t lastCamLog = lastFrame;
+
+    while (g_running) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                g_running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!g_running) break;
+
+        const int64_t now = nowTicks();
+        float dt = static_cast<float>(now - lastFrame) / static_cast<float>(freq.QuadPart);
+        lastFrame = now;
+        if (dt > 0.05f) dt = 0.05f;
+        if (dt < 0.0f) dt = 0.0f;
+
+        if (now - lastSnapshot >= freq.QuadPart / 2) {
+            lastSnapshot = now;
+            windows = watcher.Snapshot();
+            g_scene.Sync(windows);
+            pool.Sync(windows);
+            // 灰卡标题纹理缓存：卡片消失就释放对应纹理
+            for (auto it = g_greyLabels.begin(); it != g_greyLabels.end();) {
+                if (!g_scene.Find(it->first)) it = g_greyLabels.erase(it);
+                else ++it;
+            }
+        }
+        if (now - lastStats >= freq.QuadPart * 3) {
+            lastStats = now;
+            pool.LogStats();
+        }
+
+        g_rubik.Update(dt);
+
+        if (!g_shellShown) {
+            // 桌面逻辑状态（壳隐藏，系统鼠标可用）：
+            //   · 刚点了真实窗口（g_appActive）：按 ESC = 退出十字键逻辑 → 普通桌面逻辑，不退出程序
+            //   · 普通桌面逻辑：再按一次 ESC = 退出程序；Ctrl+Alt+Space 回 3D
+            const bool esc = KeyDown(VK_ESCAPE);
+            if (g_appActive) {
+                if (esc && !g_prevEscInApp) {
+                    g_prevEscInApp = true;
+                    ExitAppToDesktop();
+                } else {
+                    g_prevEscInApp = esc;
+                }
+            } else {
+                if (esc && !g_prevEscDesktop) {
+                    g_prevEscDesktop = true;
+                    Logf(L"[exit] ESC in desktop logic -> quit program");
+                    g_running = false;
+                    break;
+                }
+                g_prevEscDesktop = esc;
+            }
+            g_wheelAccum = 0;
+            g_enterKey = false;
+            g_resetKey = false;
+            g_toggleView = false;
+            g_prevLButton = true;
+            Sleep(16);
+            continue;
+        }
+
+        // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
+        if (g_mode == InputMode::Scene) {
+        // 按键边沿（轮询，不受输入法影响）：Enter 归位 / R 重置 / V 切换视角
+        {
+            static bool prevEnter = false, prevR = false, prevV = false;
+            const bool enterNow = KeyDown(VK_RETURN), rNow = KeyDown('R'), vNow = KeyDown('V');
+            if (enterNow && !prevEnter) g_enterKey = true;
+            if (rNow && !prevR) g_resetKey = true;
+            if (vNow && !prevV) g_toggleView = true;
+            prevEnter = enterNow; prevR = rNow; prevV = vNow;
+        }
+
+        // ---------------- 1. 鼠标转头（操作主体的朝向）----------------
+        float mdx = 0.0f, mdy = 0.0f;
+        g_input.Poll(mdx, mdy);
+        pl.yaw   += mdx * kMouseSensDeg * kDeg;
+        pl.pitch -= mdy * kMouseSensDeg * kDeg;
+        pl.pitch = Clampf(pl.pitch, -kPitchLimit, kPitchLimit);
+        if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
+        if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
+
+        // ---------------- 2. 移动主体：方向键/WASD，Ctrl 升 / Alt 降，Shift ×3 ----------------
+        {
+            float mf = (KeyDown(VK_UP) || KeyDown('W') ? 1.0f : 0.0f) -
+                       (KeyDown(VK_DOWN) || KeyDown('S') ? 1.0f : 0.0f);
+            float ms = (KeyDown(VK_RIGHT) || KeyDown('D') ? 1.0f : 0.0f) -
+                       (KeyDown(VK_LEFT) || KeyDown('A') ? 1.0f : 0.0f);
+            // 热键本身是 Ctrl+Alt+Space，且 BringShellFront 会轻敲 Alt：
+            // 这两个时刻的 Ctrl/Alt 必须屏蔽，否则会误触发上升/下降。
+            const bool modsSuppressed = GetTickCount64() <= g_suppressAltUntil;
+            const bool ctrlHeld = KeyDown(VK_CONTROL) && !modsSuppressed;
+            const bool altHeld  = KeyDown(VK_MENU) && !modsSuppressed;
+            const float mu = (ctrlHeld ? 1.0f : 0.0f) - (altHeld ? 1.0f : 0.0f);
+            if (mf != 0.0f || ms != 0.0f || mu != 0.0f) {
+                const float len = sqrtf(mf * mf + ms * ms);
+                if (len > 1.0f) { mf /= len; ms /= len; }
+                const float v = kMoveSpeed * (KeyDown(VK_SHIFT) ? kBoostMul : 1.0f) * dt;
+                const float sy = sinf(pl.yaw), cy = cosf(pl.yaw);
+                pl.pos.x += (sy * mf + cy * ms) * v;
+                pl.pos.z += (cy * mf - sy * ms) * v;
+                pl.pos.y += mu * v;
+            }
+        }
+
+        // ---------------- 2b. V 切换第一/第三人称 ----------------
+        if (g_toggleView) {
+            g_toggleView = false;
+            g_firstPerson = !g_firstPerson;
+            Logf(L"[view] -> %s", g_firstPerson ? L"first-person" : L"third-person");
+        }
+        }   // end if (g_mode == InputMode::Scene)
+
+        // ---------------- 3. 相机（由主体派生）& 射线拾取 & 悬停 ----------------
+        const Camera cam = MakeCamera(pl);
+        XMFLOAT3 fwd3{};
+        XMStoreFloat3(&fwd3, LookDir(cam.yaw, cam.pitch));
+        PickResult pick{};
+        Card* hoverCard = nullptr;
+        if (g_mode == InputMode::Scene) {
+            pick = g_scene.Pick(cam.pos, fwd3);   // 准星射线（屏幕正中心）
+            hoverCard = g_scene.At(pick.index);
+        }
+
+        if (now - lastCamLog >= freq.QuadPart) {
+            lastCamLog = now;
+            Logf(L"[cam] player=(%.3f, %.3f, %.3f) cam=(%.3f, %.3f, %.3f) yaw=%.1f pitch=%.1f tanHalfX=%.3f hover=%d%s view=%s",
+                 pl.pos.x, pl.pos.y, pl.pos.z, cam.pos.x, cam.pos.y, cam.pos.z, pl.yaw / kDeg, pl.pitch / kDeg,
+                 viewTanHalfX, hoverCard ? 1 : 0,
+                 hoverCard ? (L" \"" + hoverCard->title.substr(0, 12) + L"\"").c_str() : L"",
+                 g_firstPerson ? L"1st" : L"3rd");
+        }
+
+        // ---------------- 指针模式：光标 = 桌面指针，事件转发给卡片对应真实窗口 ----------------
+        if (g_mode == InputMode::CardPointer) {
+            POINT sp{};
+            GetCursorPos(&sp);
+            POINT cp = sp;
+            ScreenToClient(g_shell, &cp);
+            // 屏幕光标 → 世界射线：ndc 经当前相机投影反变换
+            const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
+            const float ndcx = 2.0f * static_cast<float>(cp.x) / static_cast<float>(w) - 1.0f;
+            const float ndcy = 1.0f - 2.0f * static_cast<float>(cp.y) / static_cast<float>(h);
+            const XMMATRIX invRot = XMMatrixRotationX(-cam.pitch) * XMMatrixRotationY(cam.yaw);
+            XMFLOAT3 rayDir{};
+            XMStoreFloat3(&rayDir, XMVector3Normalize(XMVector3TransformNormal(
+                XMVectorSet(ndcx * viewTanHalfX, ndcy * tanHalfY, 1.0f, 0.0f), invRot)));
+
+            pick = g_scene.Pick(cam.pos, rayDir);
+            hoverCard = g_scene.At(pick.index);
+
+            // 操作目标：左键拖拽中固定为起始卡（光标移出卡片也继续跟），否则是光标下的可抓卡
+            Card* opCard = nullptr;
+            XMFLOAT3 hitPt = pick.point;
+            if (g_ptrDragHwnd) {
+                opCard = g_scene.Find(g_ptrDragHwnd);
+                if (opCard) {
+                    const float den = rayDir.x * opCard->normal.x + rayDir.y * opCard->normal.y + rayDir.z * opCard->normal.z;
+                    if (fabsf(den) > 1e-6f) {
+                        const float t = ((opCard->center.x - cam.pos.x) * opCard->normal.x +
+                                         (opCard->center.y - cam.pos.y) * opCard->normal.y +
+                                         (opCard->center.z - cam.pos.z) * opCard->normal.z) / den;
+                        if (t > 0.0f) hitPt = {cam.pos.x + rayDir.x * t, cam.pos.y + rayDir.y * t, cam.pos.z + rayDir.z * t};
+                    }
+                }
+            } else if (hoverCard && hoverCard->capturable) {
+                opCard = hoverCard;
+            }
+
+            // 命中点 → 卡片 UV → 真实窗口客户区坐标
+            int clx = 0, cly = 0;
+            bool haveClient = false;
+            if (opCard) {
+                const float s = opCard->scale * (1.0f + kHoverGrow * opCard->hover);
+                const float dx = hitPt.x - opCard->center.x, dy = hitPt.y - opCard->center.y, dz = hitPt.z - opCard->center.z;
+                const float du = (dx * opCard->right.x + dy * opCard->right.y + dz * opCard->right.z) / (opCard->halfW * s);
+                const float dv = (dx * opCard->up.x + dy * opCard->up.y + dz * opCard->up.z) / (opCard->halfH * s);
+                const float u = Clampf(0.5f + 0.5f * du, 0.0f, 1.0f);
+                const float v = Clampf(0.5f - 0.5f * dv, 0.0f, 1.0f);
+                const float fw = static_cast<float>(opCard->frame.right - opCard->frame.left);
+                const float fh = static_cast<float>(opCard->frame.bottom - opCard->frame.top);
+                RECT cr{}, org{};
+                if (fw > 0.0f && fh > 0.0f && IsWindow(opCard->hwnd) &&
+                    GetClientRect(opCard->hwnd, &cr) && ClientToScreen(opCard->hwnd, reinterpret_cast<POINT*>(&org))) {
+                    // WGC 抓的是整个窗口（含标题栏/边框），frame 左上 = 抓帧像素 (0,0)
+                    const float px = u * fw - static_cast<float>(org.left - opCard->frame.left);
+                    const float py = v * fh - static_cast<float>(org.top - opCard->frame.top);
+                    clx = static_cast<int>(lroundf(px));
+                    cly = static_cast<int>(lroundf(py));
+                    const int cw = cr.right - cr.left, chh = cr.bottom - cr.top;
+                    if (clx < 0) clx = 0;
+                    if (cly < 0) cly = 0;
+                    if (cw > 0 && clx > cw - 1) clx = cw - 1;
+                    if (chh > 0 && cly > chh - 1) cly = chh - 1;
+                    haveClient = true;
+                }
+            }
+
+            // 命中顶层窗口后还要下钻到光标处的子窗口（微信 webview、Win32 编辑框、自带浏览器的应用等
+            // 都是子窗口自己处理鼠标；只给顶层窗口 PostMessage 这类页面就点不动）
+            const bool lb = KeyDown(VK_LBUTTON), rb = KeyDown(VK_RBUTTON);
+            auto clampTo = [](HWND h, int& x, int& y) {
+                RECT rc{};
+                if (h && GetClientRect(h, &rc)) {
+                    if (x < 0) x = 0;
+                    if (y < 0) y = 0;
+                    if (rc.right > 0 && x > rc.right - 1) x = rc.right - 1;
+                    if (rc.bottom > 0 && y > rc.bottom - 1) y = rc.bottom - 1;
+                }
+            };
+            if (opCard && haveClient) {
+                g_ptrKeyHwnd = opCard->hwnd;
+                if (!g_ptrDragHwnd && (clx != g_ptrLastX || cly != g_ptrLastY)) {
+                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
+                    int tx = t.x, ty = t.y;
+                    clampTo(t.hwnd, tx, ty);
+                    PostTo(t.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE");
+                    g_ptrLastX = clx;
+                    g_ptrLastY = cly;
+                }
+            }
+            if (lb && !g_prevLButton) {
+                if (opCard && haveClient) {
+                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
+                    int tx = t.x, ty = t.y;
+                    clampTo(t.hwnd, tx, ty);
+                    PostTo(t.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE");
+                    PostTo(t.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(tx, ty), L"WM_LBUTTONDOWN");
+                    // 拖拽锁定在这个子窗口上：记住它的客户区原点相对顶层客户区原点的偏移
+                    g_ptrDragHwnd = t.hwnd;
+                    POINT topOrg{clx, cly}, childOrg{tx, ty};
+                    ClientToScreen(opCard->hwnd, &topOrg);
+                    ClientToScreen(t.hwnd, &childOrg);
+                    g_ptrDragOffX = topOrg.x - childOrg.x;
+                    g_ptrDragOffY = topOrg.y - childOrg.y;
+                    g_ptrLastX = clx;
+                    g_ptrLastY = cly;
+                    Logf(L"[pointer] LMB down top=%p target=%p client=(%d,%d)", opCard->hwnd, t.hwnd, tx, ty);
+                } else if (hoverCard && !hoverCard->capturable) {
+                    // 最小化灰卡不能抓帧/不能场景内操作：还原为真实窗口
+                    g_ptrDragHwnd = nullptr;
+                    g_mode = InputMode::Scene;
+                    ActivateWindow(hoverCard->hwnd);
+                    g_prevLButton = true;
+                    g_prevRButton = false;
+                    g_wheelAccum = 0;
+                    g_scene.Update(dt, -1);
+                    continue;
+                }
+            }
+            if (g_ptrDragHwnd && lb && g_prevLButton && haveClient &&
+                (clx != g_ptrLastX || cly != g_ptrLastY)) {
+                int tx = clx - g_ptrDragOffX, ty = cly - g_ptrDragOffY;
+                clampTo(g_ptrDragHwnd, tx, ty);
+                PostTo(g_ptrDragHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE(drag)");
+                g_ptrLastX = clx;
+                g_ptrLastY = cly;
+            }
+            if (!lb && g_prevLButton && g_ptrDragHwnd) {
+                int tx = (g_ptrLastX < 0 ? 0 : g_ptrLastX) - g_ptrDragOffX;
+                int ty = (g_ptrLastY < 0 ? 0 : g_ptrLastY) - g_ptrDragOffY;
+                clampTo(g_ptrDragHwnd, tx, ty);
+                PostTo(g_ptrDragHwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_LBUTTONUP");
+                Logf(L"[pointer] LMB up target=%p client=(%d,%d)", g_ptrDragHwnd, tx, ty);
+                g_ptrDragHwnd = nullptr;
+                g_ptrLastX = g_ptrLastY = -1;
+            }
+            if (opCard && haveClient) {
+                if (rb && !g_prevRButton) {
+                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
+                    int tx = t.x, ty = t.y;
+                    clampTo(t.hwnd, tx, ty);
+                    PostTo(t.hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(tx, ty), L"WM_RBUTTONDOWN");
+                }
+                if (!rb && g_prevRButton) {
+                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
+                    int tx = t.x, ty = t.y;
+                    clampTo(t.hwnd, tx, ty);
+                    PostTo(t.hwnd, WM_RBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_RBUTTONUP");
+                }
+            }
+            if (g_wheelAccum != 0) {
+                if (KeyDown(VK_CONTROL)) {
+                    // Ctrl+滚轮：在场景里缩放光标下的卡片（普通滚轮仍转发给卡片窗口滚动页面）
+                    const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
+                    Card* zc = (opCard && opCard->capturable) ? opCard : hoverCard;
+                    if (zc) {
+                        zc->scale = Clampf(zc->scale * powf(1.1f, steps), kMinCardScale, kMaxCardScale);
+                        Logf(L"[zoom] card hwnd=%p scale=%.2f (pointer mode Ctrl+wheel)", zc->hwnd, zc->scale);
+                    } else {
+                        viewTanHalfX = Clampf(viewTanHalfX * powf(0.92f, steps), kMinTanHalfX, kMaxTanHalfX);
+                    }
+                } else if (opCard && haveClient) {
+                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
+                    PostTo(t.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(g_wheelAccum)), MAKELPARAM(sp.x, sp.y), L"WM_MOUSEWHEEL");
+                    Logf(L"[pointer] wheel delta=%d -> hwnd=%p", g_wheelAccum, t.hwnd);
+                } else {
+                    // 光标不在任何卡片上：滚轮照样缩放场景视野（与 3D 准星模式一致）
+                    const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
+                    viewTanHalfX = Clampf(viewTanHalfX * powf(0.92f, steps), kMinTanHalfX, kMaxTanHalfX);
+                    Logf(L"[zoom] view tanHalfX=%.3f (pointer mode, outside cards)", viewTanHalfX);
+                }
+                g_wheelAccum = 0;
+            }
+            g_prevLButton = lb;
+            g_prevRButton = rb;
+        } else {
+        // ---------------- 4. 滚轮：卡片缩放 / 视野缩放 ----------------
+        if (g_wheelAccum != 0) {
+            const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
+            g_wheelAccum = 0;
+            if (hoverCard) {
+                hoverCard->scale = Clampf(hoverCard->scale * powf(1.1f, steps), kMinCardScale, kMaxCardScale);
+                Logf(L"[zoom] card hwnd=%p scale=%.2f", hoverCard->hwnd, hoverCard->scale);
+            } else {
+                viewTanHalfX = Clampf(viewTanHalfX * powf(0.92f, steps), kMinTanHalfX, kMaxTanHalfX);
+                Logf(L"[zoom] view tanHalfX=%.3f", viewTanHalfX);
+            }
+        }
+
+        // ---------------- 5. R 重置布局 ----------------
+        if (g_resetKey) {
+            g_resetKey = false;
+            g_scene.ResetLayout();
+        }
+
+        // ---------------- 6. 左键：长按拖卡（绕主体转）/ 单击激活真实窗口 ----------------
+        const bool lbutton = KeyDown(VK_LBUTTON);
+        if (lbutton && !g_prevLButton) {
+            if (hoverCard) {
+                g_drag.active = true;
+                g_drag.hwnd = hoverCard->hwnd;
+                g_drag.startCenter = hoverCard->center;
+                g_drag.offset = {hoverCard->center.x - pl.pos.x,
+                                 hoverCard->center.y - pl.pos.y,
+                                 hoverCard->center.z - pl.pos.z};
+                g_drag.startYaw = pl.yaw;
+                g_drag.startPitch = pl.pitch;
+                g_drag.moved = false;
+                hoverCard->dragging = true;
+            }
+        }
+        if (lbutton && g_drag.active) {
+            Card* c = g_scene.Find(g_drag.hwnd);
+            if (!c) {
+                g_drag.active = false;
+            } else {
+                // 以主体为原点：卡片相对主体的向量随指针转同样的角度（指针往哪移，卡片往哪移）
+                const float dyaw = pl.yaw - g_drag.startYaw;
+                const float dpitch = pl.pitch - g_drag.startPitch;
+                const XMMATRIX rot = XMMatrixRotationX(-dpitch) * XMMatrixRotationY(dyaw);
+                const XMVECTOR off = XMVector3TransformNormal(XMLoadFloat3(&g_drag.offset), rot);
+                XMFLOAT3 nc;
+                XMStoreFloat3(&nc, XMVectorAdd(XMLoadFloat3(&pl.pos), off));
+                if (!g_drag.moved) {
+                    const float ddx = nc.x - g_drag.startCenter.x, ddy = nc.y - g_drag.startCenter.y,
+                                ddz = nc.z - g_drag.startCenter.z;
+                    if (ddx * ddx + ddy * ddy + ddz * ddz > kDragThreshold * kDragThreshold) g_drag.moved = true;
+                }
+                if (g_drag.moved) {
+                    c->center = nc;
+                    c->pinned = true;
+                    // 卡片保持平面不弯曲，但始终面向主体（法线指向玩家），绕到哪一侧都看得清
+                    XMFLOAT3 dir = {nc.x - pl.pos.x, nc.y - pl.pos.y, nc.z - pl.pos.z};
+                    const float hlen2 = dir.x * dir.x + dir.z * dir.z;
+                    const float dlen = sqrtf(hlen2 + dir.y * dir.y);
+                    if (hlen2 > 1e-8f && dlen > 1e-4f) {
+                        const XMFLOAT3 n = {-dir.x / dlen, -dir.y / dlen, -dir.z / dlen};   // 法线：指向玩家
+                        // right = normal × worldUp = (-n.z, 0, n.x)
+                        const float rlen = sqrtf(n.x * n.x + n.z * n.z);
+                        const XMFLOAT3 r = {-n.z / rlen, 0.0f, n.x / rlen};
+                        // up = right × normal
+                        const XMFLOAT3 u = {r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z, r.x * n.y};
+                        c->right = r;
+                        c->up = u;
+                        c->normal = n;
+                    }
+                }
+            }
+        }
+        if (!lbutton && g_prevLButton) {
+            if (g_drag.active) {
+                Card* c = g_scene.Find(g_drag.hwnd);
+                if (c) c->dragging = false;
+                const bool wasMoved = g_drag.moved;
+                const HWND target = g_drag.hwnd;
+                g_drag.active = false;
+                if (wasMoved) {
+                    if (c) Logf(L"[drag] dropped hwnd=%p center=(%.3f, %.3f, %.3f)", c->hwnd, c->center.x,
+                                c->center.y, c->center.z);
+                } else if (c) {
+                    // 单击卡片：不隐藏壳、不切真实窗口 —— 进入“场景内指针模式”在卡片上做桌面式鼠标操作
+                    if (c->capturable) {
+                        EnterPointerMode(c);
+                    } else {
+                        ActivateWindow(target);   // 最小化灰卡不能抓帧：还原真实窗口
+                    }
+                }
+            }
+        }
+        g_prevLButton = lbutton;
+
+        // ---------------- 7. Enter：对悬停卡片进入场景内指针模式（灰卡则还原窗口）----------------
+        if (g_enterKey) {
+            g_enterKey = false;
+            if (hoverCard) {
+                if (hoverCard->capturable) EnterPointerMode(hoverCard);
+                else ActivateWindow(hoverCard->hwnd);
+            }
+        }
+        }   // end else (g_mode == InputMode::Scene)
+
+        // 悬停蓝圈 + 1.1× 放大只在 3D 准星模式生效；指针模式下不做，否则光标一碰卡片边框
+        // 卡片就长大 10%（渲染比拾取范围大一圈），边框像素永远追不到、坐标还会抖。
+        g_scene.Update(dt, g_mode == InputMode::Scene ? pick.index : -1);
+
+        // ---------------- 8. 渲染 ----------------
+        if (!g_shellShown) continue;
+
+        const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
+        g_renderer.SetViewProj(CamViewProj(cam, viewTanHalfX, tanHalfY));
+        const float clear[4] = {0.10f, 0.11f, 0.14f, 1.0f};
+        g_renderer.BeginFrame(clear);
+
+        // 卡片：先画非悬停卡，最后画悬停/拖动卡（同一墙面上同深度，后画的盖住先画的，描边不会被邻卡切掉）
+        auto drawCard = [&](const Card& c) {
+            const float grow = 1.0f;   // 不再随悬停放大，卡片边界稳定，边缘也能点/拖
+            XMFLOAT3 quad[4];
+            SceneGraph::Corners(c, grow, quad);
+
+            // 描边只在 3D 准星模式（瞄准/拖动反馈）；场景内指针模式下不画蓝圈，避免干扰“碰边框”操作
+            if (g_mode == InputMode::Scene && c.hover > 0.02f) {
+                XMFLOAT3 border[4];
+                SceneGraph::Corners(c, grow + kBorderGrow * c.hover, border);
+                // 描边沿法线往后退 2 mm：深度测试下卡片本体永远压在描边上，不会被同平面深度精度切掉
+                for (int i = 0; i < 4; ++i) {
+                    border[i].x -= c.normal.x * 0.002f;
+                    border[i].y -= c.normal.y * 0.002f;
+                    border[i].z -= c.normal.z * 0.002f;
+                }
+                const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 拖动中：橙
+                const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 悬停：蓝
+                g_renderer.DrawQuad(border, nullptr, c.dragging ? hl : nb);
+            }
+
+            ID3D11ShaderResourceView* srv = nullptr;
+            UINT tw = 0, th = 0;
+            if (c.capturable) srv = pool.Latest(c.hwnd, &tw, &th);
+            if (srv) {
+                const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                g_renderer.DrawQuad(quad, srv, white);
+                srv->Release();
+            } else {
+                const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                ID3D11ShaderResourceView* lsrv = nullptr;
+                if (!c.capturable) lsrv = GreyLabelSrv(c);   // 灰卡：底色 + 标题栏条 + 标题文字
+                if (lsrv) {
+                    g_renderer.DrawQuad(quad, lsrv, white);
+                } else {
+                    float rgba[4] = {0.18f, 0.18f, 0.20f, 1.0f};
+                    if (!c.capturable) {
+                        switch (c.kind) {
+                        case WindowKind::Minimized:           rgba[0] = 0.30f; rgba[1] = 0.30f; rgba[2] = 0.34f; break;
+                        case WindowKind::Protected:           rgba[0] = 0.45f; rgba[1] = 0.16f; rgba[2] = 0.16f; break;
+                        case WindowKind::ExclusiveFullscreen: rgba[0] = 0.16f; rgba[1] = 0.24f; rgba[2] = 0.45f; break;
+                        default:                              rgba[0] = 0.32f; rgba[1] = 0.26f; rgba[2] = 0.14f; break;
+                        }
+                    }
+                    g_renderer.DrawQuad(quad, nullptr, rgba);
+                }
+            }
+        };
+        for (const Card& c : g_scene.Cards()) if (c.hover <= 0.02f) drawCard(c);
+        for (const Card& c : g_scene.Cards()) if (c.hover >  0.02f) drawCard(c);
+
+        // 主体（第三人称才画）：自动转动的 3 阶魔方，位置 = 主体位置
+        if (!g_firstPerson) {
+            g_rubik.Draw(g_renderer, pl.pos, cam.yaw, cam.pitch);
+        }
+
+        if (g_mode == InputMode::Scene) g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
+        g_renderer.EndFrame();
+    }
+
+    g_input.Release();
+    pool.Shutdown();
+    g_renderer.Shutdown();
+    winrt::uninit_apartment();
+    return 0;
+}
