@@ -23,6 +23,7 @@
 #include "common.h"
 #include "crosshair_input.h"
 #include "entity_bridge.h"
+#include "interactor.h"
 #include "renderer.h"
 #include "scene_graph.h"
 #include "window_watcher.h"
@@ -72,28 +73,11 @@ struct Camera {
     float    pitch = 0.0f;
 };
 
-// 拖动：旧行为是按住卡片拖时同时转动主体/视角（yaw/pitch，魔方也会跟着前后俯仰）；
-// 但卡片 offset 随相机同角速度旋转，相对屏幕几乎不动，所以上下拖看不出卡片位移。
-// 现在保留主体转动，同时把鼠标位移按卡片深度换算成相机右/上方向的面内位移累积到 pan，
-// 让卡片既跟手上下左右移动，又能继续转动自己实体调前后俯仰。
-struct DragState {
-    bool     active = false;
-    HWND     hwnd = nullptr;
-    XMFLOAT3 startCenter{};
-    XMFLOAT3 offset{};        // 按下瞬间：卡片中心 − 主体位置
-    XMFLOAT3 pan{};           // 面内跟随鼠标的额外位移（随相机增量旋转保持屏幕方向正确）
-    float    startYaw = 0.0f;
-    float    startPitch = 0.0f;
-    float    lastYaw = 0.0f;
-    float    lastPitch = 0.0f;
-    bool     moved = false;
-};
-
 HWND           g_shell = nullptr;
 Renderer       g_renderer;
 CrosshairInput g_input;
 SceneGraph     g_scene;
-DragState      g_drag;
+Interactor     g_interactor;   // 用户与模型共用同一套拾取/悬停/按下/拖动/松开逻辑
 bool           g_running = true;
 bool           g_shellShown = true;
 bool           g_prevLButton = true;
@@ -141,6 +125,19 @@ struct ModelEntity {
 ModelEntity   g_entity;
 EntityBridge  g_entityBridge;
 
+// 模型实体的操作意图：只描述“想指向/按住哪张卡”，真正的命中、hover、按下、拖动
+// 全部交给 Interactor 用同一条 Pick/状态机完成。
+struct ModelIntent {
+    HWND      targetHwnd = nullptr;   // 意图目标（按 HWND 存，卡片增删/重排不漂移）
+    float     u = 0.0f, v = 0.0f;     // 卡片内归一化偏移（-0.5..0.5）
+    bool      pressed = false;        // 模型按键状态
+    bool      prevDown = false;       // 上一帧按键状态（用于生成按下/抬起沿）
+    bool      aimFrozen = false;      // 按下后冻结瞄准方向：平移实体 = 拖动卡片（与用户拖卡同一 Grab 逻辑）
+    XMFLOAT3  aimWorld{};             // 未按下时的瞄准世界点
+    XMFLOAT3  frozenDir{0.0f, 0.0f, 1.0f};   // 按下瞬间的指针射线方向
+};
+ModelIntent   g_modelIntent;
+
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -164,15 +161,21 @@ void EntityStartMove(const XMFLOAT3& target, float duration) {
     Logf(L"[entity] move start -> (%.3f, %.3f, %.3f) dur=%.2f", target.x, target.y, target.z, g_entity.moveDur);
 }
 
-void EntitySetFocus(Card* c) {
-    g_entity.focusHwnd = c ? c->hwnd : nullptr;
-    g_entity.focusTitle = c ? c->title : L"";
-    g_entity.focusIndex = -1;
-    if (c) {
-        for (int i = 0; i < static_cast<int>(g_scene.Cards().size()); ++i) {
-            if (&g_scene.Cards()[static_cast<size_t>(i)] == c) { g_entity.focusIndex = i; break; }
-        }
-    }
+XMFLOAT3 CardAimPoint(const Card& c, float u, float v) {
+    const float s = c.scale;
+    const float dx = u * 2.0f * c.halfW * s;
+    const float dy = v * 2.0f * c.halfH * s;
+    return {c.center.x + c.right.x * dx + c.up.x * dy,
+            c.center.y + c.right.y * dx + c.up.y * dy,
+            c.center.z + c.right.z * dx + c.up.z * dy};
+}
+
+void SetModelTarget(Card* c, float u = 0.0f, float v = 0.0f) {
+    g_modelIntent.targetHwnd = c ? c->hwnd : nullptr;
+    g_modelIntent.u = u;
+    g_modelIntent.v = v;
+    g_modelIntent.aimFrozen = false;
+    if (c) g_modelIntent.aimWorld = CardAimPoint(*c, u, v);
     ++g_entity.seq;
 }
 
@@ -197,27 +200,62 @@ void ApplyEntityCommand(const EntityCommand& cmd) {
         target.y = Clampf(target.y, -0.35f, 0.95f);
         Logf(L"[entity] move to card=%d hwnd=%p \"%s\" standoff=%.2f", cmd.card, c->hwnd, c->title.substr(0, 24).c_str(), cmd.standoff);
         EntityStartMove(target, cmd.duration);
+        // 走到卡片前 = 指向这张卡；hover 仍由 Interactor 的 Pick 决定，不是按索引赋值。
+        SetModelTarget(c, 0.0f, 0.0f);
+        Logf(L"[entity] target card=%d hwnd=%p \"%s\" (via interactor Pick)", cmd.card, c->hwnd, c->title.substr(0, 24).c_str());
         break;
     }
     case T::AimCard: {
         if (cmd.card < 0) {
-            EntitySetFocus(nullptr);
+            g_modelIntent.targetHwnd = nullptr;
+            g_modelIntent.aimFrozen = false;
+            g_modelIntent.pressed = false;
+            ++g_entity.seq;
             Logf(L"[entity] aim cleared");
         } else {
             Card* c = g_scene.At(cmd.card);
             if (!c) { Logf(L"[entity] aim card=%d ignored (no such card)", cmd.card); break; }
-            EntitySetFocus(c);
-            Logf(L"[entity] aim card=%d hwnd=%p \"%s\"", cmd.card, c->hwnd, c->title.substr(0, 24).c_str());
+            SetModelTarget(c, 0.0f, 0.0f);
+            Logf(L"[entity] aim card=%d hwnd=%p \"%s\" (via interactor Pick)", cmd.card, c->hwnd, c->title.substr(0, 24).c_str());
         }
         break;
     }
     case T::AimHwnd: {
         Card* c = g_scene.Find(reinterpret_cast<HWND>(cmd.hwnd));
         if (!c) { Logf(L"[entity] aim hwnd=0x%llX ignored (no such card)", static_cast<unsigned long long>(cmd.hwnd)); break; }
-        EntitySetFocus(c);
-        Logf(L"[entity] aim hwnd=0x%llX \"%s\"", static_cast<unsigned long long>(cmd.hwnd), c->title.substr(0, 24).c_str());
+        SetModelTarget(c, 0.0f, 0.0f);
+        Logf(L"[entity] aim hwnd=0x%llX \"%s\" (via interactor Pick)", static_cast<unsigned long long>(cmd.hwnd), c->title.substr(0, 24).c_str());
         break;
     }
+    case T::Press: {
+        Card* c = nullptr;
+        if (cmd.card >= 0) c = g_scene.At(cmd.card);
+        else if (cmd.hwnd) c = g_scene.Find(reinterpret_cast<HWND>(cmd.hwnd));
+        else c = g_scene.Find(g_modelIntent.targetHwnd);
+        if (!c) { Logf(L"[entity] press ignored (no target card)"); break; }
+        if (cmd.card >= 0 || cmd.hwnd || c->hwnd != g_modelIntent.targetHwnd) {
+            SetModelTarget(c, 0.0f, 0.0f);
+        }
+        g_modelIntent.u = cmd.u;
+        g_modelIntent.v = cmd.v;
+        g_modelIntent.aimWorld = CardAimPoint(*c, cmd.u, cmd.v);
+        XMFLOAT3 fd{g_modelIntent.aimWorld.x - g_entity.pos.x,
+                    g_modelIntent.aimWorld.y - g_entity.pos.y,
+                    g_modelIntent.aimWorld.z - g_entity.pos.z};
+        const float fl = sqrtf(fd.x * fd.x + fd.y * fd.y + fd.z * fd.z);
+        if (fl > 1e-5f) { fd.x /= fl; fd.y /= fl; fd.z /= fl; g_modelIntent.frozenDir = fd; }
+        g_modelIntent.aimFrozen = true;
+        g_modelIntent.pressed = true;
+        ++g_entity.seq;
+        Logf(L"[entity] press card=%d hwnd=%p u=%.2f v=%.2f (interactor press path)", g_scene.IndexOf(c->hwnd), c->hwnd, cmd.u, cmd.v);
+        break;
+    }
+    case T::Release:
+        g_modelIntent.pressed = false;
+        g_modelIntent.aimFrozen = false;
+        ++g_entity.seq;
+        Logf(L"[entity] release (interactor release path)");
+        break;
     case T::SetOwner:
         g_entity.owner = cmd.owner;
         ++g_entity.seq;
@@ -233,30 +271,24 @@ void ApplyEntityCommand(const EntityCommand& cmd) {
         g_entity.pos = g_entity.startPos;
         g_entity.targetPos = g_entity.startPos;
         g_entity.moving = false;
-        EntitySetFocus(nullptr);
+        g_modelIntent = ModelIntent{};
         ++g_entity.seq;
         Logf(L"[entity] reset to start");
         break;
     }
-    g_entity.phase = g_entity.moving ? EntityPhase::Moving : (g_entity.focusHwnd ? EntityPhase::Aiming : EntityPhase::Idle);
 }
 
 void UpdateEntity(float dt) {
     g_entity.animTime += dt;
-    // 焦点卡片可能重排/关闭：按 HWND 重新校验，索引每帧刷新（新窗口插前会让旧索引漂移）
-    if (g_entity.focusHwnd) {
-        Card* c = g_scene.Find(g_entity.focusHwnd);
+    // 目标卡可能重排/关闭：按 HWND 重新校验；目标卡还在且未按下时，瞄准点跟着卡片走。
+    if (g_modelIntent.targetHwnd) {
+        Card* c = g_scene.Find(g_modelIntent.targetHwnd);
         if (!c) {
-            Logf(L"[entity] focused card closed hwnd=%p -> clear", g_entity.focusHwnd);
-            g_entity.focusHwnd = nullptr;
-            g_entity.focusTitle.clear();
-            g_entity.focusIndex = -1;
+            Logf(L"[entity] target card closed hwnd=%p -> clear", g_modelIntent.targetHwnd);
+            g_modelIntent = ModelIntent{};
             ++g_entity.seq;
-        } else {
-            g_entity.focusTitle = c->title;
-            for (int i = 0; i < static_cast<int>(g_scene.Cards().size()); ++i) {
-                if (&g_scene.Cards()[static_cast<size_t>(i)] == c) { g_entity.focusIndex = i; break; }
-            }
+        } else if (!g_modelIntent.pressed && !g_modelIntent.aimFrozen) {
+            g_modelIntent.aimWorld = CardAimPoint(*c, g_modelIntent.u, g_modelIntent.v);
         }
     }
     if (g_entity.moving) {
@@ -268,15 +300,93 @@ void UpdateEntity(float dt) {
             ++g_entity.seq;
             Logf(L"[entity] arrived at (%.3f, %.3f, %.3f)", g_entity.pos.x, g_entity.pos.y, g_entity.pos.z);
         } else {
+            // 只做平滑位移，不再画“跳一下”的弧线：实体是场景里的操作者，不是表演动画。
             const float t = g_entity.moveT;
             const float s = t * t * (3.0f - 2.0f * t);
             g_entity.pos.x = g_entity.moveFrom.x + (g_entity.targetPos.x - g_entity.moveFrom.x) * s;
-            g_entity.pos.y = g_entity.moveFrom.y + (g_entity.targetPos.y - g_entity.moveFrom.y) * s + 0.07f * sinf(3.14159265f * t);
+            g_entity.pos.y = g_entity.moveFrom.y + (g_entity.targetPos.y - g_entity.moveFrom.y) * s;
             g_entity.pos.z = g_entity.moveFrom.z + (g_entity.targetPos.z - g_entity.moveFrom.z) * s;
             ++g_entity.seq;
         }
     }
-    g_entity.phase = g_entity.moving ? EntityPhase::Moving : (g_entity.focusHwnd ? EntityPhase::Aiming : EntityPhase::Idle);
+}
+
+// 模型实体的焦点/阶段不再是独立状态机：全部由 Interactor 的 Model source 结果投影出来。
+void SyncEntityFromInteractor() {
+    const InteractorState& ms = g_interactor.State(InputSource::Model);
+    HWND fh = nullptr;
+    std::wstring title;
+    int idx = -1;
+    if (ms.valid && ms.hover >= 0) {
+        if (const Card* c = g_scene.At(ms.hover)) {
+            fh = c->hwnd;
+            title = c->title;
+            idx = ms.hover;
+        }
+    }
+    if (fh != g_entity.focusHwnd || title != g_entity.focusTitle) {
+        g_entity.focusHwnd = fh;
+        g_entity.focusTitle = title;
+        ++g_entity.seq;
+    }
+    g_entity.focusIndex = idx;
+    if (g_entity.moving) g_entity.phase = EntityPhase::Moving;
+    else if (ms.blocked) g_entity.phase = EntityPhase::Blocked;
+    else if (ms.dragging) g_entity.phase = EntityPhase::Acting;
+    else if (fh) g_entity.phase = EntityPhase::Aiming;
+    else g_entity.phase = EntityPhase::Idle;
+}
+
+FrameContext MakeFrameContext(const Player& pl, const Camera& cam, const XMFLOAT3& camFwd,
+                              float tanHalfX, int vpW, int vpH) {
+    FrameContext fc;
+    fc.userPos = pl.pos;
+    fc.camPos = cam.pos;
+    fc.camYaw = cam.yaw;
+    fc.camPitch = cam.pitch;
+    fc.camFwd = camFwd;
+    fc.modelPos = g_entity.pos;
+    fc.tanHalfX = tanHalfX;
+    fc.vpW = vpW;
+    fc.vpH = vpH;
+    return fc;
+}
+
+// 模型实体的输入采样：原点 = 实体自己的位置，方向 = 指向意图世界点。
+// 命中哪张卡由 Interactor 里的同一条 SceneGraph::Pick 决定，意图本身不能指定命中结果。
+PointerSample MakeModelSample() {
+    PointerSample s;
+    s.source = InputSource::Model;
+    const bool hadTarget = g_modelIntent.targetHwnd != nullptr;
+    const Card* c = hadTarget ? g_scene.Find(g_modelIntent.targetHwnd) : nullptr;
+    s.lmbDown = g_modelIntent.pressed;
+    s.lmbPressed = g_modelIntent.pressed && !g_modelIntent.prevDown;
+    s.lmbReleased = !g_modelIntent.pressed && g_modelIntent.prevDown;
+    g_modelIntent.prevDown = g_modelIntent.pressed;
+    if (g_entity.owner == EntityOwner::None || !hadTarget || !c) {
+        s.valid = false;
+        return s;
+    }
+    // 按下期间方向冻结：平移实体本身，指针射线随之平移，拖动平面上的命中点 1:1 跟手（= 拖动卡片）。
+    if (g_modelIntent.aimFrozen) {
+        s.valid = true;
+        s.origin = g_entity.pos;
+        s.dir = g_modelIntent.frozenDir;
+        return s;
+    }
+    if (!g_modelIntent.aimFrozen) {
+        g_modelIntent.aimWorld = CardAimPoint(*c, g_modelIntent.u, g_modelIntent.v);
+    }
+    XMFLOAT3 dir{g_modelIntent.aimWorld.x - g_entity.pos.x,
+                 g_modelIntent.aimWorld.y - g_entity.pos.y,
+                 g_modelIntent.aimWorld.z - g_entity.pos.z};
+    const float len = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (len < 1e-4f) dir = {0.0f, 0.0f, 1.0f};
+    else { dir.x /= len; dir.y /= len; dir.z /= len; }
+    s.valid = true;
+    s.origin = g_entity.pos;
+    s.dir = dir;
+    return s;
 }
 
 void PublishEntityState() {
@@ -425,7 +535,6 @@ void ToggleShell() {
 // 退出 3D 十字键控制 → 回到普通桌面鼠标逻辑：壳隐藏、光标恢复正常，程序仍在后台
 // （桌面逻辑下：再按一次 ESC 才退出程序；Ctrl+Alt+Space 随时回到 3D）
 void EnterDesktopLogic(const wchar_t* why) {
-    g_drag.active = false;
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_input.Release();
@@ -443,7 +552,6 @@ void EnterDesktopLogic(const wchar_t* why) {
 void ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-    g_drag.active = false;
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_input.Release();
@@ -923,11 +1031,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_entity.owner = EntityOwner::Local;
         Card* c = g_scene.At(0);
         if (c) {
-            EntitySetFocus(c);
+            SetModelTarget(c, 0.0f, 0.0f);
             const XMFLOAT3 t{Clampf(c->center.x + 0.18f, -1.08f, 1.08f), Clampf(c->center.y - 0.04f, -0.35f, 0.95f), c->center.z - 0.45f};
             EntityStartMove(t, 0.45f);
         }
-        Logf(L"[entity] selftest mode: fixed camera, local cyan, aiming card 0");
+        Logf(L"[entity] selftest mode: fixed camera, local cyan, aiming card 0 via interactor Pick");
     }
     PublishEntityState();
 
@@ -982,16 +1090,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         g_rubik.Update(dt);
 
-        // ---------------- 模型实体：排空控制命令 → 移动/指向更新 → 发布只读状态 ----------------
+        // ---------------- 模型实体：排空控制命令 → 移动/意图更新 ----------------
         // 即使壳隐藏（桌面逻辑）也照常处理，这样外部控制端随时可查询/排队动作。
         {
             EntityCommand ecmd;
             while (g_entityBridge.PopCommand(ecmd)) ApplyEntityCommand(ecmd);
             UpdateEntity(dt);
-            PublishEntityState();
         }
+        auto currentFrameContext = [&]() {
+            const Camera c0 = MakeCamera(pl);
+            XMFLOAT3 f0{};
+            XMStoreFloat3(&f0, LookDir(c0.yaw, c0.pitch));
+            return MakeFrameContext(pl, c0, f0, viewTanHalfX, w, h);
+        };
 
         if (!g_shellShown) {
+            // 壳隐藏也运行模型交互：用户输入源 invalid（取消用户拖动），模型仍走同一 Pick/闸门。
+            FrameContext fch = currentFrameContext();
+            g_interactor.BeginFrame(fch);
+            PointerSample uoff;
+            uoff.source = InputSource::User;
+            uoff.valid = false;
+            g_interactor.Submit(uoff, g_scene);
+            g_interactor.Submit(MakeModelSample(), g_scene);
+            g_interactor.EndFrame(g_scene, dt);
+            SyncEntityFromInteractor();
+            PublishEntityState();
+            if (const int mc = g_interactor.TakeClick(InputSource::Model); mc >= 0) {
+                Logf(L"[click] src=model card=%d (shell hidden; click logged only)", mc);
+            }
             // 桌面逻辑状态（壳隐藏，系统鼠标可用）：
             //   · 刚点了真实窗口（g_appActive）：按 ESC = 退出十字键逻辑 → 普通桌面逻辑，不退出程序
             //   · 普通桌面逻辑：再按一次 ESC = 退出程序；Ctrl+Alt+Space 回 3D
@@ -1079,21 +1206,43 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             viewTanHalfX = kBaseTanHalfX;
             g_firstPerson = false;
             g_mode = InputMode::Scene;
-            g_drag.active = false;
             g_enterKey = g_resetKey = g_toggleView = false;
             g_wheelAccum = 0;
         }
 
-        // ---------------- 3. 相机（由主体派生）& 射线拾取 & 悬停 ----------------
+        // ---------------- 3. 相机（由主体派生）→ 统一交互层（用户 + 模型同一条 Pick） ----------------
         const Camera cam = MakeCamera(pl);
         XMFLOAT3 fwd3{};
         XMStoreFloat3(&fwd3, LookDir(cam.yaw, cam.pitch));
-        PickResult pick{};
-        Card* hoverCard = nullptr;
-        if (g_mode == InputMode::Scene) {
-            pick = g_scene.Pick(cam.pos, fwd3);   // 准星射线（屏幕正中心）
-            hoverCard = g_scene.At(pick.index);
+        const FrameContext frameCtx = MakeFrameContext(pl, cam, fwd3, viewTanHalfX, w, h);
+        g_interactor.BeginFrame(frameCtx);
+
+        PointerSample userSample;
+        userSample.source = InputSource::User;
+        userSample.valid = (g_mode == InputMode::Scene);
+        userSample.origin = cam.pos;
+        userSample.dir = fwd3;
+        const bool userLmb = (g_mode == InputMode::Scene) && !g_selfTest && KeyDown(VK_LBUTTON);
+        userSample.lmbDown = userLmb;
+        userSample.lmbPressed = userLmb && !g_prevLButton;
+        userSample.lmbReleased = !userLmb && g_prevLButton;
+        userSample.dxPixels = mdx;
+        userSample.dyPixels = mdy;
+        // 顺序即仲裁：用户先写，模型后写且被 CardClaim 闸门拒绝；两套状态互不覆盖。
+        g_interactor.Submit(userSample, g_scene);
+        g_interactor.Submit(MakeModelSample(), g_scene);
+        g_interactor.EndFrame(g_scene, dt);
+        SyncEntityFromInteractor();
+        PublishEntityState();
+        const int modelClick = g_interactor.TakeClick(InputSource::Model);
+        if (modelClick >= 0) {
+            const Card* mc = g_scene.At(modelClick);
+            Logf(L"[click] src=model card=%d hwnd=%p（已进入同一 click 判定；卡内注入留给后续 CDP/PostMessage 分流）",
+                 modelClick, mc ? mc->hwnd : nullptr);
         }
+
+        PickResult pick = g_interactor.State(InputSource::User).pick;
+        Card* hoverCard = g_scene.At(g_interactor.State(InputSource::User).hover);
 
         if (now - lastCamLog >= freq.QuadPart) {
             lastCamLog = now;
@@ -1224,7 +1373,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     g_prevLButton = true;
                     g_prevRButton = false;
                     g_wheelAccum = 0;
-                    g_scene.Update(dt, -1);
                     continue;
                 }
             }
@@ -1304,118 +1452,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_scene.ResetLayout();
         }
 
-        // ---------------- 6. 左键：长按拖卡（绕主体转）/ 单击激活真实窗口 ----------------
-        const bool lbutton = !g_selfTest && KeyDown(VK_LBUTTON);
-        if (lbutton && !g_prevLButton) {
-            if (hoverCard) {
-                g_drag.active = true;
-                g_drag.hwnd = hoverCard->hwnd;
-                g_drag.startCenter = hoverCard->center;
-                g_drag.offset = {hoverCard->center.x - pl.pos.x,
-                                 hoverCard->center.y - pl.pos.y,
-                                 hoverCard->center.z - pl.pos.z};
-                g_drag.pan = {0.0f, 0.0f, 0.0f};
-                g_drag.startYaw = g_drag.lastYaw = pl.yaw;
-                g_drag.startPitch = g_drag.lastPitch = pl.pitch;
-                g_drag.moved = false;
-                hoverCard->dragging = true;
+        // ---------------- 6. 单击（松开且未拖动）→ 进入场景内指针模式 / 还原窗口 ----------------
+        // 按下/拖动/松开已在 Submit(userSample) 中与模型共用同一状态机；这里只消费单击结果。
+        const int userClick = g_interactor.TakeClick(InputSource::User);
+        if (userClick >= 0) {
+            Card* c = g_scene.At(userClick);
+            if (c) {
+                if (c->capturable) EnterPointerMode(c);   // 场景内指针模式（桌面式操作真实窗口）
+                else ActivateWindow(c->hwnd);             // 最小化灰卡：还原真实窗口
             }
         }
-        if (lbutton && g_drag.active) {
-            Card* c = g_scene.Find(g_drag.hwnd);
-            if (!c) {
-                g_drag.active = false;
-            } else {
-                // ① 绕主体旋转：保持旧行为，拖动时主体/魔方随鼠标前后俯仰+左右转头
-                float dyaw = pl.yaw - g_drag.startYaw;
-                if (dyaw > 3.14159265f) dyaw -= 6.2831853f;
-                if (dyaw < -3.14159265f) dyaw += 6.2831853f;
-                const float dpitch = pl.pitch - g_drag.startPitch;
-                const XMMATRIX rot = XMMatrixRotationX(-dpitch) * XMMatrixRotationY(dyaw);
-                const XMVECTOR off = XMVector3TransformNormal(XMLoadFloat3(&g_drag.offset), rot);
-                XMFLOAT3 base;
-                XMStoreFloat3(&base, XMVectorAdd(XMLoadFloat3(&pl.pos), off));
-
-                // ② 卡片跟手：把本帧鼠标位移换算成相机右/上方向位移；把历史 pan 随相机增量旋转
-                float idyaw = pl.yaw - g_drag.lastYaw;
-                if (idyaw > 3.14159265f) idyaw -= 6.2831853f;
-                if (idyaw < -3.14159265f) idyaw += 6.2831853f;
-                const float idpitch = pl.pitch - g_drag.lastPitch;
-                const XMMATRIX drot = XMMatrixRotationX(-idpitch) * XMMatrixRotationY(idyaw);
-                XMFLOAT3 pan{};
-                XMStoreFloat3(&pan, XMVector3TransformNormal(XMLoadFloat3(&g_drag.pan), drot));
-                XMFLOAT3 step{0.0f, 0.0f, 0.0f};
-                if (mdx != 0.0f || mdy != 0.0f) {
-                    const float depth = (base.x - cam.pos.x) * fwd3.x +
-                                        (base.y - cam.pos.y) * fwd3.y +
-                                        (base.z - cam.pos.z) * fwd3.z;
-                    const float wpp = 2.0f * fabsf(depth) * viewTanHalfX / static_cast<float>(w);
-                    if (wpp > 0.0f) {
-                        const float sy = sinf(cam.yaw), cy = cosf(cam.yaw);
-                        const float sp = sinf(cam.pitch), cp = cosf(cam.pitch);
-                        const XMFLOAT3 right{cy, 0.0f, -sy};
-                        const XMFLOAT3 up{-sy * sp, cp, -cy * sp};
-                        const float moveX = mdx * wpp;    // 鼠标右移 → 卡片右移
-                        const float moveY = -mdy * wpp;   // 鼠标下移（mdy>0）→ 卡片下移
-                        step = {right.x * moveX + up.x * moveY,
-                                right.y * moveX + up.y * moveY,
-                                right.z * moveX + up.z * moveY};
-                    }
-                }
-                g_drag.lastYaw = pl.yaw;
-                g_drag.lastPitch = pl.pitch;
-
-                const XMFLOAT3 cand{base.x + pan.x + step.x, base.y + pan.y + step.y, base.z + pan.z + step.z};
-                if (!g_drag.moved) {
-                    const float ddx = cand.x - g_drag.startCenter.x, ddy = cand.y - g_drag.startCenter.y,
-                                ddz = cand.z - g_drag.startCenter.z;
-                    if (ddx * ddx + ddy * ddy + ddz * ddz > kDragThreshold * kDragThreshold) g_drag.moved = true;
-                }
-                if (g_drag.moved) {
-                    pan = {pan.x + step.x, pan.y + step.y, pan.z + step.z};
-                    g_drag.pan = pan;
-                    const XMFLOAT3 nc{base.x + pan.x, base.y + pan.y, base.z + pan.z};
-                    c->center = nc;
-                    c->pinned = true;
-                    // 卡片保持平面不弯曲，但始终面向主体（法线指向玩家），绕到哪一侧都看得清
-                    XMFLOAT3 dir = {nc.x - pl.pos.x, nc.y - pl.pos.y, nc.z - pl.pos.z};
-                    const float hlen2 = dir.x * dir.x + dir.z * dir.z;
-                    const float dlen = sqrtf(hlen2 + dir.y * dir.y);
-                    if (hlen2 > 1e-8f && dlen > 1e-4f) {
-                        const XMFLOAT3 n = {-dir.x / dlen, -dir.y / dlen, -dir.z / dlen};   // 法线：指向玩家
-                        // right = normal × worldUp = (-n.z, 0, n.x)
-                        const float rlen = sqrtf(n.x * n.x + n.z * n.z);
-                        const XMFLOAT3 r = {-n.z / rlen, 0.0f, n.x / rlen};
-                        // up = right × normal
-                        const XMFLOAT3 u = {r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z, r.x * n.y};
-                        c->right = r;
-                        c->up = u;
-                        c->normal = n;
-                    }
-                }
-            }
-        }
-        if (!lbutton && g_prevLButton) {
-            if (g_drag.active) {
-                Card* c = g_scene.Find(g_drag.hwnd);
-                if (c) c->dragging = false;
-                const bool wasMoved = g_drag.moved;
-                const HWND target = g_drag.hwnd;
-                g_drag.active = false;
-                if (wasMoved) {
-                    if (c) Logf(L"[drag] dropped hwnd=%p center=(%.3f, %.3f, %.3f)", c->hwnd, c->center.x,
-                                c->center.y, c->center.z);
-                } else if (c) {
-                    // 单击卡片：不隐藏壳、不切真实窗口 —— 进入“场景内指针模式”在卡片上做桌面式鼠标操作
-                    if (c->capturable) {
-                        EnterPointerMode(c);
-                    } else {
-                        ActivateWindow(target);   // 最小化灰卡不能抓帧：还原真实窗口
-                    }
-                }
-            }
-        }
-        g_prevLButton = lbutton;
+        g_prevLButton = userLmb;
 
         // ---------------- 7. Enter：对悬停卡片进入场景内指针模式（灰卡则还原窗口）----------------
         if (g_enterKey) {
@@ -1427,9 +1474,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         }   // end else (g_mode == InputMode::Scene)
 
-        // 悬停蓝圈 + 1.1× 放大只在 3D 准星模式生效；指针模式下不做，否则光标一碰卡片边框
-        // 卡片就长大 10%（渲染比拾取范围大一圈），边框像素永远追不到、坐标还会抖。
-        g_scene.Update(dt, g_mode == InputMode::Scene ? pick.index : -1);
+        // 悬停动画已由 Interactor::EndFrame 统一结算（用户/模型各自 hoverBy，互不覆盖）。
 
         // ---------------- 8. 渲染 ----------------
         if (!g_shellShown) continue;
@@ -1440,7 +1485,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_renderer.BeginFrame(clear);
 
         // 卡片：先画非悬停卡，最后画悬停/拖动卡（同一墙面上同深度，后画的盖住先画的，描边不会被邻卡切掉）
-        Card* entityFocus = g_entity.focusHwnd ? g_scene.Find(g_entity.focusHwnd) : nullptr;
         float entityCol[4];
         EntityOwnerColor(g_entity.owner, entityCol);
 
@@ -1449,24 +1493,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             XMFLOAT3 quad[4];
             SceneGraph::Corners(c, grow, quad);
 
-            // 描边：用户悬停（蓝/橙）只在 3D 准星模式；模型实体指向的卡（青蓝本地/紫云端）任何模式都亮
-            const bool entityFocused = entityFocus && entityFocus->hwnd == c.hwnd;
-            if ((g_mode == InputMode::Scene && c.hover > 0.02f) || entityFocused) {
+            // 描边：用户和模型两个来源各自独立、同一形状/同一描边宽度，只按来源着色不同。
+            // 用户（蓝，拖动橙）只在 3D 准星模式；模型（青蓝本地/紫云端）任何模式都亮。
+            auto drawBorder = [&](float hv, const float col[4]) {
+                if (hv <= 0.02f) return;
                 XMFLOAT3 border[4];
-                const float growAmt = entityFocused
-                    ? (kBorderGrow + 0.010f + 0.006f * (0.5f + 0.5f * sinf(g_entity.animTime * 6.0f)))
-                    : kBorderGrow * c.hover;
-                SceneGraph::Corners(c, grow + growAmt, border);
+                SceneGraph::Corners(c, grow + kBorderGrow * hv, border);
                 // 描边沿法线往后退 2 mm：深度测试下卡片本体永远压在描边上，不会被同平面深度精度切掉
                 for (int i = 0; i < 4; ++i) {
                     border[i].x -= c.normal.x * 0.002f;
                     border[i].y -= c.normal.y * 0.002f;
                     border[i].z -= c.normal.z * 0.002f;
                 }
-                const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 拖动中：橙
-                const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 悬停：蓝
-                g_renderer.DrawQuad(border, nullptr, entityFocused ? entityCol : (c.dragging ? hl : nb));
+                g_renderer.DrawQuad(border, nullptr, col);
+            };
+            const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 用户拖动中：橙
+            const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 用户悬停：蓝
+            if (g_mode == InputMode::Scene) {
+                drawBorder(c.hoverBy[0], (c.claim == CardClaim::User && c.dragging) ? hl : nb);
             }
+            drawBorder(c.hoverBy[1], entityCol);
 
             ID3D11ShaderResourceView* srv = nullptr;
             UINT tw = 0, th = 0;
@@ -1517,13 +1563,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 g_renderer.DrawQuad(q, nullptr, rgba);
             };
 
-            // 指向目标卡的射线（先画射线，再画实体本体盖在射线上）
-            if (entityFocus) {
+            // 指向射线 = 真实拾取：终点是 Interactor 里同一条 Pick 的命中点（遮挡时自然打到前面那张卡）。
+            const InteractorState& modelState = g_interactor.State(InputSource::Model);
+            if (modelState.valid && modelState.pick.index >= 0) {
                 const XMFLOAT3 start = g_entity.pos;
-                const XMFLOAT3 end{
-                    entityFocus->center.x + entityFocus->normal.x * 0.012f,
-                    entityFocus->center.y + entityFocus->normal.y * 0.012f,
-                    entityFocus->center.z + entityFocus->normal.z * 0.012f};
+                const XMFLOAT3 end = modelState.pick.point;
                 XMVECTOR a = XMLoadFloat3(&start), b = XMLoadFloat3(&end);
                 XMVECTOR dir = XMVectorSubtract(b, a);
                 const float len = XMVectorGetX(XMVector3Length(dir));
@@ -1545,7 +1589,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
 
-            const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * (g_entity.moving ? 10.0f : 4.0f));
+            const float pulseSpeed = (g_entity.moving || modelState.dragging) ? 10.0f : (modelState.hover >= 0 ? 6.0f : 4.0f);
+            const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * pulseSpeed);
             const float halo[4] = {entityCol[0] * 0.30f, entityCol[1] * 0.30f, entityCol[2] * 0.30f, 1.0f};
             const float core[4] = {entityCol[0], entityCol[1], entityCol[2], 1.0f};
             const float inner[4] = {0.94f, 0.98f, 1.0f, 1.0f};

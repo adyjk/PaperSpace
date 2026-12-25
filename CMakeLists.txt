@@ -16,6 +16,7 @@ add_executable(PaperSpace WIN32
     src/capture_pool.cpp
     src/scene_graph.cpp
     src/crosshair_input.cpp
+    src/interactor.cpp
     src/entity_bridge.cpp
     src/app.manifest
 )

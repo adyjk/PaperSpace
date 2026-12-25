@@ -10,6 +10,9 @@
 
 namespace ps {
 
+// 卡片所有权：用户永远可抢占；模型只能在 Free 时拿卡，用户持有期间模型写入被拒。
+enum class CardClaim : unsigned char { Free = 0, User = 1, Model = 2 };
+
 struct Card {
     HWND               hwnd{};
     std::wstring       title;
@@ -28,9 +31,11 @@ struct Card {
     RECT               frame{};                // 最近一次快照的窗口 frame 矩形（物理像素），把卡片 uv 映射回窗口客户区用
 
     float              scale = 1.0f;  // 用户缩放（滚轮）
-    float              hover = 0.0f;  // 0..1 悬停放大动画
+    float              hover = 0.0f;  // 0..1 任一来源悬停（= max(hoverBy)，渲染排序用）
+    float              hoverBy[2] = {0.0f, 0.0f};   // [User, Model] 各自独立的悬停动画，互不覆盖
     bool               dragging = false;
-    bool               pinned = false; // 被用户拖离槽位（重排时不回槽位；R 重置清除）
+    bool               pinned = false; // 被拖离槽位（重排时不回槽位；R 重置清除）
+    CardClaim          claim = CardClaim::Free;    // 当前持有者（按下到松开的整个拖动期间）
 };
 
 struct PickResult {
@@ -48,8 +53,18 @@ public:
     void Sync(const std::vector<WindowInfo>& windows);  // 增删卡（新卡占最小空槽位）
     void ResetLayout();                                 // R 键：全部回到槽位、scale=1
     void RelayoutSlots();                               // 按每行最高卡片重排行中心（未拖动过的卡）
-    void Update(float dt, int hoveredIndex);            // 悬停动画
+    void Update(float dt, int hoveredUser, int hoveredModel);   // 双来源悬停动画
     PickResult Pick(const DirectX::XMFLOAT3& origin, const DirectX::XMFLOAT3& dir) const;
+
+    // 卡片写入闸门：只有持有者能写；用户可无条件抢占模型，模型不能抢用户
+    bool TryClaim(int index, CardClaim who);
+    void ReleaseClaim(int index, CardClaim who);
+    bool TrySetCenter(int index, const DirectX::XMFLOAT3& center, CardClaim who);
+    bool TrySetBasis(int index, const DirectX::XMFLOAT3& right, const DirectX::XMFLOAT3& up,
+                     const DirectX::XMFLOAT3& normal, CardClaim who);
+    bool TrySetPinned(int index, bool pinned, CardClaim who);
+    bool TrySetDragging(int index, bool dragging, CardClaim who);
+    int  IndexOf(HWND hwnd) const;
 
     // 卡片四角：左上、右上、右下、左下。extraScale 叠加在 card.scale 上（悬停放大/描边）
     static void Corners(const Card& c, float extraScale, DirectX::XMFLOAT3 out[4]);

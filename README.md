@@ -58,19 +58,21 @@ tools/*.ps1            自动化验证脚本（ESC 分层、指针模式、魔�
 - 魔方 `kCubeSide 0.065`：随机挑层拧 90°，0.26 s 动画 + 0.10 s 停顿；随相机旋转（`camRot = Rx(-camPitch) * Ry(camYaw)`）
 - 壳窗口带 `WS_EX_TOOLWINDOW`：否则 Chromium 的 Native Window Occlusion 会把被壳盖住的 Edge/WebView2 窗口判 occluded → 视频停画、抓到的是冻帧
 
-## 模型实体（第二实体，`src/entity_bridge.h/.cpp`）
+## 模型实体（第二实体，`src/entity_bridge.h/.cpp` + `src/interactor.h/.cpp`）
 
-PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，还有一个独立的「模型实体」，由本地模型或云端模型经本机回环 HTTP 驱动；它只移动自己，不碰用户的鼠标、视角和相机。
+PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，还有一个独立的「模型实体」，由本地模型或云端模型经本机回环 HTTP 驱动；它只移动自己，不碰用户的鼠标、视角和相机。**模型和用户走同一套交互状态机**：同一个 `Interactor`、同一条 `SceneGraph::Pick` 射线拾取、同一套悬停/按下/拖动/松开与落位逻辑，只是各自有独立的状态槽（`InputSource::User / Model`）。
 
 - 监听：`127.0.0.1:8077`（Winsock 后台线程 → 渲染线程每帧排空命令队列；状态由互斥量保护的快照发布，不把网络/推理塞进渲染线程）。
-- `GET /entity/state`：返回 `owner`（local/cloud/none）、`phase`（idle/moving/aiming）、`pos/target`、`focused_card/focused_hwnd/focused_title` 和场景卡片列表 `cards[{index,hwnd,title,pos}]`。
+- `GET /entity/state`：返回 `owner`（local/cloud/none）、`phase`（idle/moving/aiming/acting/blocked）、`pos/target`、`focused_card/focused_hwnd/focused_title` 和场景卡片列表 `cards[{index,hwnd,title,pos}]`。`focused_*` 现在是模型射线真实 Pick 的命中结果，不再是按索引直接赋值。
 - `POST /entity/move`：`{"x","y","z","duration"}` 或 `{"card":N,"u":0,"v":0,"standoff":0.42,"duration":0.55}`（`card` 为 0-based index；目标点会夹在默认视野内，避免最左/最右列跑出屏幕）。
-- `POST /entity/aim`：`{"card":N}` 或 `{"hwnd":"0x..."}`；`card=-1` 清除焦点，焦点按 HWND 校验，卡片重排不漂移。
+- `POST /entity/aim`：`{"card":N}` 或 `{"hwnd":"0x..."}`；`card=-1` 清除目标，目标按 HWND 校验，卡片重排不漂移。
+- `POST /entity/press`：模型在目标卡上按下左键（可选 `card/hwnd/u/v` 先改指向）。按下瞬间冻结指针方向；之后 `POST /entity/move` 平移实体本身，射线随之平移，命中点 1:1 跟手，走和用户完全相同的 `Grab`/平面拖动/落位路径。`POST /entity/release`：松开；移动过就放下卡片，未移动只记一次单击（卡内动作分流尚未做）。
+- 所有权闸门 `CardClaim`：每张卡同一时刻只有一个持有者。用户可无条件抢占（模型正在拖的卡用户一拿就走）；模型只能在卡片 Free 时拿到，用户持有期间模型按下会被拒绝（日志 `[claim] deny card=N by=model reason=user-held`，`phase=blocked`），不会改用户的卡。
 - `POST /entity/owner`：`local`（青蓝）/`cloud`（紫）/`none`（灰）；`POST /entity/stop`、`POST /entity/reset`。
-- 视觉：面向相机的菱形主体 + 指向焦点卡的射线 + 焦点卡脉动描边（任意输入模式都亮，用户悬停/拖动描边仍保留）。
+- 视觉：实体由真实交互状态驱动。每个来源各自画一张同形状/同宽度的悬停描边（用户蓝/拖动橙，只在 3D 准星模式；模型青蓝/紫/灰，任何模式都亮，两源同时悬停就两张都亮）；指向射线起点是实体位置、终点是 `Pick` 的真实命中点；模型拖动时卡片与用户拖动一样跟手，没有独立的弧线表演。
 - 8081 网页的「本地模型操作」开关（`POST /mode`）会同步 `POST /entity/owner`，切换纯本地/云端时实体颜色一起变；`GET /status` 会节流重试。
-- 调试：`PaperSpace.exe --entity-selftest` 固定初始相机、忽略真实键鼠，实体本地青色指向 0 号卡，用于无人干扰地截图验收。
-- 8081 调度器的对话工具：`entity_state / entity_move / entity_aim / entity_stop`；云端模式下由云端大脑（function calling）接管，纯本地模式由本地意图模型解析并调用。
+- 调试：`PaperSpace.exe --entity-selftest` 固定初始相机、忽略真实键鼠，模型源指向 0 号卡、用户源固定悬停 7 号卡，用于无人干扰地验证双源独立 hover 并截图。
+- 8081 调度器的对话工具：`entity_state / entity_move / entity_aim / entity_press / entity_release / entity_stop`；云端模式下由云端大脑（function calling）接管，纯本地模式由本地意图模型解析并调用。
 
 ## 已知问题 / 待办（欢迎直接提 PR）
 

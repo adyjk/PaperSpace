@@ -211,20 +211,80 @@ void SceneGraph::ResetLayout() {
         c.scale = 1.0f;
         c.dragging = false;
         c.pinned = false;
+        c.claim = CardClaim::Free;
+        c.hover = 0.0f;
+        c.hoverBy[0] = c.hoverBy[1] = 0.0f;
     }
     RelayoutSlots();
     Logf(L"[scene] layout reset (%zu cards)", cards_.size());
 }
 
-void SceneGraph::Update(float dt, int hoveredIndex) {
+void SceneGraph::Update(float dt, int hoveredUser, int hoveredModel) {
     const float k = dt * 12.0f > 1.0f ? 1.0f : dt * 12.0f;
+    const int hovered[2] = {hoveredUser, hoveredModel};
     for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
         Card& c = cards_[i];
-        const float target = (i == hoveredIndex) ? 1.0f : 0.0f;
-        c.hover += (target - c.hover) * k;
-        if (c.hover > 0.995f) c.hover = 1.0f;
-        if (c.hover < 0.005f) c.hover = 0.0f;
+        for (int s = 0; s < 2; ++s) {
+            const float target = (i == hovered[s]) ? 1.0f : 0.0f;
+            float& h = c.hoverBy[s];
+            h += (target - h) * k;
+            if (h > 0.995f) h = 1.0f;
+            if (h < 0.005f) h = 0.0f;
+        }
+        c.hover = c.hoverBy[0] > c.hoverBy[1] ? c.hoverBy[0] : c.hoverBy[1];
     }
+}
+
+bool SceneGraph::TryClaim(int index, CardClaim who) {
+    Card* c = At(index);
+    if (!c || who == CardClaim::Free) return false;
+    // 用户永远可抢（含从模型手里）；模型在用户持有时被拒。
+    if (c->claim == CardClaim::User && who == CardClaim::Model) return false;
+    c->claim = who;
+    return true;
+}
+
+void SceneGraph::ReleaseClaim(int index, CardClaim who) {
+    Card* c = At(index);
+    if (c && c->claim == who) c->claim = CardClaim::Free;
+}
+
+bool SceneGraph::TrySetCenter(int index, const XMFLOAT3& center, CardClaim who) {
+    Card* c = At(index);
+    if (!c || who == CardClaim::Free || c->claim != who) return false;
+    c->center = center;
+    return true;
+}
+
+bool SceneGraph::TrySetBasis(int index, const XMFLOAT3& right, const XMFLOAT3& up,
+                             const XMFLOAT3& normal, CardClaim who) {
+    Card* c = At(index);
+    if (!c || who == CardClaim::Free || c->claim != who) return false;
+    c->right = right;
+    c->up = up;
+    c->normal = normal;
+    return true;
+}
+
+bool SceneGraph::TrySetPinned(int index, bool pinned, CardClaim who) {
+    Card* c = At(index);
+    if (!c || who == CardClaim::Free || c->claim != who) return false;
+    c->pinned = pinned;
+    return true;
+}
+
+bool SceneGraph::TrySetDragging(int index, bool dragging, CardClaim who) {
+    Card* c = At(index);
+    if (!c || who == CardClaim::Free || c->claim != who) return false;
+    c->dragging = dragging;
+    return true;
+}
+
+int SceneGraph::IndexOf(HWND hwnd) const {
+    for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
+        if (cards_[static_cast<size_t>(i)].hwnd == hwnd) return i;
+    }
+    return -1;
 }
 
 PickResult SceneGraph::Pick(const XMFLOAT3& origin, const XMFLOAT3& dir) const {

@@ -7,6 +7,8 @@
 //   POST /entity/move     -> {"x","y","z"} 或 {"card":N,"u":0,"v":0,"standoff":0.42,"duration":0.55}
 //   POST /entity/aim      -> {"card":N}（N=-1 清除）
 //   POST /entity/owner    -> {"owner":"local"|"cloud"|"none"}
+//   POST /entity/press    -> 在模型当前指向的卡片上按下（可带 card/hwnd/u/v 先改指向）；进入同一套 Pick/拖动路径
+//   POST /entity/release  -> 松开模型按键；未移动则算单击
 //   POST /entity/stop     -> 停住移动
 //   POST /entity/reset    -> 回到初始位置并清焦点
 
@@ -33,7 +35,7 @@ struct EntityCardRef {
 };
 
 struct EntityCommand {
-    enum class Type { MoveTo, MoveToCard, AimCard, AimHwnd, SetOwner, Stop, Reset };
+    enum class Type { MoveTo, MoveToCard, AimCard, AimHwnd, SetOwner, Stop, Reset, Press, Release };
     Type          type = Type::Stop;
     float         x = 0.0f, y = 0.0f, z = 0.0f;
     float         u = 0.0f, v = 0.0f;       // 相对卡片中心的归一化偏移（-0.5..0.5）
