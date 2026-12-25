@@ -27,7 +27,7 @@ cmake --build build --config Release
 | Ctrl / Alt | 上升 / 下降 |
 | V | 第一/第三人称切换 |
 | 左键单击可抓卡（或 Enter） | 进入**指针模式**（壳保持前台，显示系统光标，鼠标键盘转发给卡里那个真实窗口） |
-| 左键长按 + 转头 | 以主体为原点拖动卡片（绕主体搬运） |
+| 左键长按 + 移动鼠标 | 冻结视角，卡片跟随鼠标在屏幕上/下/左/右移动（保持面向玩家） |
 | Ctrl+滚轮（指针模式） | 缩放光标下的卡片（×1.1^steps，夹 [0.30, 6.0]） |
 | 滚轮（3D 模式） | 缩放视野（×0.92^steps） |
 | R | 重置位置/视角 |
@@ -69,7 +69,6 @@ tools/*.ps1            自动化验证脚本（ESC 分层、指针模式、魔�
    - 帧池只有 2 缓冲，`CreateShaderResourceView` 在 WGC 回调线程里对着渲染线程共用的 device 建/换 SRV（有竞态风险）→ 应 3 缓冲 + 预建 SRV 或 CopyResource 到自有纹理。
    - 不处理 `Present` 返回值 / `ResizeBuffers` / `DEVICE_REMOVED`；抓帧失败 Entry 不重试；Shutdown 释放顺序存在 UAF 风险。
 3. **交互细节**：
-   - 拖卡的偏航/俯仰增量用 `Rx(-dpitch)*Ry(dyaw)`，对单步低灵敏度不精确但可接受。
    - 灰卡（最小化窗口）点击仍走 `ActivateWindow`（恢复窗口）而不是进指针模式。
    - 测试脚本跑合成输入时，用户真鼠标同时动会干扰（cam yaw 跳变 / 首击 miss），不代表回归。
 
