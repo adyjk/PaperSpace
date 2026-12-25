@@ -69,13 +69,20 @@ struct Camera {
     float    pitch = 0.0f;
 };
 
-// 拖动：按住卡片时冻结视角，把鼠标位移按“卡片所在深度的像素→米”直接换算成
-// 相机右/上方向的位移，卡片跟着鼠标在屏幕上上下左右移动（松手后保持面向玩家）。
-// 旧做法是边拖边转 player/camera，卡片与相机同角速度旋转，相对屏幕几乎不动 → 上下拖动无效。
+// 拖动：旧行为是按住卡片拖时同时转动主体/视角（yaw/pitch，魔方也会跟着前后俯仰）；
+// 但卡片 offset 随相机同角速度旋转，相对屏幕几乎不动，所以上下拖看不出卡片位移。
+// 现在保留主体转动，同时把鼠标位移按卡片深度换算成相机右/上方向的面内位移累积到 pan，
+// 让卡片既跟手上下左右移动，又能继续转动自己实体调前后俯仰。
 struct DragState {
     bool     active = false;
     HWND     hwnd = nullptr;
     XMFLOAT3 startCenter{};
+    XMFLOAT3 offset{};        // 按下瞬间：卡片中心 − 主体位置
+    XMFLOAT3 pan{};           // 面内跟随鼠标的额外位移（随相机增量旋转保持屏幕方向正确）
+    float    startYaw = 0.0f;
+    float    startPitch = 0.0f;
+    float    lastYaw = 0.0f;
+    float    lastPitch = 0.0f;
     bool     moved = false;
 };
 
@@ -820,15 +827,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             prevEnter = enterNow; prevR = rNow; prevV = vNow;
         }
 
-        // ---------------- 1. 鼠标转头（操作主体的朝向）----------------
+        // ---------------- 1. 鼠标转头（操作主体的朝向；拖卡时也保留，可继续调实体前后俯仰）----------------
         g_input.Poll(mdx, mdy);
-        if (!g_drag.active) {
-            pl.yaw   += mdx * kMouseSensDeg * kDeg;
-            pl.pitch -= mdy * kMouseSensDeg * kDeg;
-            pl.pitch = Clampf(pl.pitch, -kPitchLimit, kPitchLimit);
-            if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
-            if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
-        }
+        pl.yaw   += mdx * kMouseSensDeg * kDeg;
+        pl.pitch -= mdy * kMouseSensDeg * kDeg;
+        pl.pitch = Clampf(pl.pitch, -kPitchLimit, kPitchLimit);
+        if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
+        if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
 
         // ---------------- 2. 移动主体：方向键/WASD，Ctrl 升 / Alt 降，Shift ×3 ----------------
         {
@@ -1088,6 +1093,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 g_drag.active = true;
                 g_drag.hwnd = hoverCard->hwnd;
                 g_drag.startCenter = hoverCard->center;
+                g_drag.offset = {hoverCard->center.x - pl.pos.x,
+                                 hoverCard->center.y - pl.pos.y,
+                                 hoverCard->center.z - pl.pos.z};
+                g_drag.pan = {0.0f, 0.0f, 0.0f};
+                g_drag.startYaw = g_drag.lastYaw = pl.yaw;
+                g_drag.startPitch = g_drag.lastPitch = pl.pitch;
                 g_drag.moved = false;
                 hoverCard->dragging = true;
             }
@@ -1096,46 +1107,72 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             Card* c = g_scene.Find(g_drag.hwnd);
             if (!c) {
                 g_drag.active = false;
-            } else if (mdx != 0.0f || mdy != 0.0f) {
-                // 卡片所在的视平面深度（相机前向分量）→ 每像素对应的世界米数
-                const float depth = (c->center.x - cam.pos.x) * fwd3.x +
-                                    (c->center.y - cam.pos.y) * fwd3.y +
-                                    (c->center.z - cam.pos.z) * fwd3.z;
-                const float wpp = 2.0f * fabsf(depth) * viewTanHalfX / static_cast<float>(w);
-                if (wpp > 0.0f) {
-                    const float sy = sinf(cam.yaw), cy = cosf(cam.yaw);
-                    const float sp = sinf(cam.pitch), cp = cosf(cam.pitch);
-                    const XMFLOAT3 right{cy, 0.0f, -sy};
-                    const XMFLOAT3 up{-sy * sp, cp, -cy * sp};
-                    const float moveX = mdx * wpp;    // 鼠标右移 → 卡片右移
-                    const float moveY = -mdy * wpp;   // 鼠标下移（mdy>0）→ 卡片下移
-                    XMFLOAT3 nc{
-                        c->center.x + right.x * moveX + up.x * moveY,
-                        c->center.y + right.y * moveX + up.y * moveY,
-                        c->center.z + right.z * moveX + up.z * moveY};
-                    if (!g_drag.moved) {
-                        const float ddx = nc.x - g_drag.startCenter.x, ddy = nc.y - g_drag.startCenter.y,
-                                    ddz = nc.z - g_drag.startCenter.z;
-                        if (ddx * ddx + ddy * ddy + ddz * ddz > kDragThreshold * kDragThreshold) g_drag.moved = true;
+            } else {
+                // ① 绕主体旋转：保持旧行为，拖动时主体/魔方随鼠标前后俯仰+左右转头
+                float dyaw = pl.yaw - g_drag.startYaw;
+                if (dyaw > 3.14159265f) dyaw -= 6.2831853f;
+                if (dyaw < -3.14159265f) dyaw += 6.2831853f;
+                const float dpitch = pl.pitch - g_drag.startPitch;
+                const XMMATRIX rot = XMMatrixRotationX(-dpitch) * XMMatrixRotationY(dyaw);
+                const XMVECTOR off = XMVector3TransformNormal(XMLoadFloat3(&g_drag.offset), rot);
+                XMFLOAT3 base;
+                XMStoreFloat3(&base, XMVectorAdd(XMLoadFloat3(&pl.pos), off));
+
+                // ② 卡片跟手：把本帧鼠标位移换算成相机右/上方向位移；把历史 pan 随相机增量旋转
+                float idyaw = pl.yaw - g_drag.lastYaw;
+                if (idyaw > 3.14159265f) idyaw -= 6.2831853f;
+                if (idyaw < -3.14159265f) idyaw += 6.2831853f;
+                const float idpitch = pl.pitch - g_drag.lastPitch;
+                const XMMATRIX drot = XMMatrixRotationX(-idpitch) * XMMatrixRotationY(idyaw);
+                XMFLOAT3 pan{};
+                XMStoreFloat3(&pan, XMVector3TransformNormal(XMLoadFloat3(&g_drag.pan), drot));
+                XMFLOAT3 step{0.0f, 0.0f, 0.0f};
+                if (mdx != 0.0f || mdy != 0.0f) {
+                    const float depth = (base.x - cam.pos.x) * fwd3.x +
+                                        (base.y - cam.pos.y) * fwd3.y +
+                                        (base.z - cam.pos.z) * fwd3.z;
+                    const float wpp = 2.0f * fabsf(depth) * viewTanHalfX / static_cast<float>(w);
+                    if (wpp > 0.0f) {
+                        const float sy = sinf(cam.yaw), cy = cosf(cam.yaw);
+                        const float sp = sinf(cam.pitch), cp = cosf(cam.pitch);
+                        const XMFLOAT3 right{cy, 0.0f, -sy};
+                        const XMFLOAT3 up{-sy * sp, cp, -cy * sp};
+                        const float moveX = mdx * wpp;    // 鼠标右移 → 卡片右移
+                        const float moveY = -mdy * wpp;   // 鼠标下移（mdy>0）→ 卡片下移
+                        step = {right.x * moveX + up.x * moveY,
+                                right.y * moveX + up.y * moveY,
+                                right.z * moveX + up.z * moveY};
                     }
-                    if (g_drag.moved) {
-                        c->center = nc;
-                        c->pinned = true;
-                        // 卡片保持平面不弯曲，但始终面向主体（法线指向玩家），绕到哪一侧都看得清
-                        XMFLOAT3 dir = {nc.x - pl.pos.x, nc.y - pl.pos.y, nc.z - pl.pos.z};
-                        const float hlen2 = dir.x * dir.x + dir.z * dir.z;
-                        const float dlen = sqrtf(hlen2 + dir.y * dir.y);
-                        if (hlen2 > 1e-8f && dlen > 1e-4f) {
-                            const XMFLOAT3 n = {-dir.x / dlen, -dir.y / dlen, -dir.z / dlen};   // 法线：指向玩家
-                            // right = normal × worldUp = (-n.z, 0, n.x)
-                            const float rlen = sqrtf(n.x * n.x + n.z * n.z);
-                            const XMFLOAT3 r = {-n.z / rlen, 0.0f, n.x / rlen};
-                            // up = right × normal
-                            const XMFLOAT3 u = {r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z, r.x * n.y};
-                            c->right = r;
-                            c->up = u;
-                            c->normal = n;
-                        }
+                }
+                g_drag.lastYaw = pl.yaw;
+                g_drag.lastPitch = pl.pitch;
+
+                const XMFLOAT3 cand{base.x + pan.x + step.x, base.y + pan.y + step.y, base.z + pan.z + step.z};
+                if (!g_drag.moved) {
+                    const float ddx = cand.x - g_drag.startCenter.x, ddy = cand.y - g_drag.startCenter.y,
+                                ddz = cand.z - g_drag.startCenter.z;
+                    if (ddx * ddx + ddy * ddy + ddz * ddz > kDragThreshold * kDragThreshold) g_drag.moved = true;
+                }
+                if (g_drag.moved) {
+                    pan = {pan.x + step.x, pan.y + step.y, pan.z + step.z};
+                    g_drag.pan = pan;
+                    const XMFLOAT3 nc{base.x + pan.x, base.y + pan.y, base.z + pan.z};
+                    c->center = nc;
+                    c->pinned = true;
+                    // 卡片保持平面不弯曲，但始终面向主体（法线指向玩家），绕到哪一侧都看得清
+                    XMFLOAT3 dir = {nc.x - pl.pos.x, nc.y - pl.pos.y, nc.z - pl.pos.z};
+                    const float hlen2 = dir.x * dir.x + dir.z * dir.z;
+                    const float dlen = sqrtf(hlen2 + dir.y * dir.y);
+                    if (hlen2 > 1e-8f && dlen > 1e-4f) {
+                        const XMFLOAT3 n = {-dir.x / dlen, -dir.y / dlen, -dir.z / dlen};   // 法线：指向玩家
+                        // right = normal × worldUp = (-n.z, 0, n.x)
+                        const float rlen = sqrtf(n.x * n.x + n.z * n.z);
+                        const XMFLOAT3 r = {-n.z / rlen, 0.0f, n.x / rlen};
+                        // up = right × normal
+                        const XMFLOAT3 u = {r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z, r.x * n.y};
+                        c->right = r;
+                        c->up = u;
+                        c->normal = n;
                     }
                 }
             }
