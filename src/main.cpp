@@ -13,13 +13,16 @@
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 
+#include <algorithm>
 #include <cmath>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "capture_pool.h"
 #include "common.h"
 #include "crosshair_input.h"
+#include "entity_bridge.h"
 #include "renderer.h"
 #include "scene_graph.h"
 #include "window_watcher.h"
@@ -99,6 +102,7 @@ bool           g_enterKey = false;
 bool           g_resetKey = false;
 bool           g_toggleView = false;
 bool           g_firstPerson = false;   // false = 第三人称（默认）
+bool           g_selfTest = false;      // --entity-selftest：固定初始相机/忽略输入，用于自动截图验收实体
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
 bool           g_prevEscInApp = false;
@@ -114,8 +118,183 @@ int       g_ptrLastX = -1, g_ptrLastY = -1;   // 最近一次发给目标窗口�
 int       g_ptrDragOffX = 0, g_ptrDragOffY = 0;   // 锁定的子窗口客户区原点 相对 顶层客户区原点 的偏移
 bool      g_prevEscPtr = false;      // 指针模式下 ESC 边沿（壳不在前台时收不到 WM_KEYDOWN，改用轮询）
 
+// ---------------- 模型实体（第二实体） ----------------
+// 独立的第二主体：由本地/云端模型通过本机回环 HTTP（entity_bridge）驱动移动/指向卡片，
+// 用户自己的 Player/鼠标/相机始终归用户，两者互不抢控制权。
+// PaperSpace 只读渲染它，不接模型、不解析 DOM、不注入输入。
+struct ModelEntity {
+    XMFLOAT3    startPos{0.38f, 0.78f, 1.15f};   // 默认站在玩家右前上方、卡片墙前
+    XMFLOAT3    pos{0.38f, 0.78f, 1.15f};
+    XMFLOAT3    targetPos{0.38f, 0.78f, 1.15f};
+    XMFLOAT3    moveFrom{0.38f, 0.78f, 1.15f};
+    bool        moving = false;
+    float       moveT = 0.0f;
+    float       moveDur = 0.55f;
+    EntityOwner owner = EntityOwner::Cloud;      // 与 8081 网页开关默认（不点亮=云端）一致
+    EntityPhase phase = EntityPhase::Idle;
+    HWND        focusHwnd = nullptr;
+    int         focusIndex = -1;
+    std::wstring focusTitle;
+    uint64_t    seq = 1;
+    float       animTime = 0.0f;
+};
+ModelEntity   g_entity;
+EntityBridge  g_entityBridge;
+
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+void EntityOwnerColor(EntityOwner o, float rgba[4]) {
+    switch (o) {
+    case EntityOwner::Local: rgba[0] = 0.10f; rgba[1] = 0.82f; rgba[2] = 1.00f; break;   // 本地：青蓝
+    case EntityOwner::Cloud: rgba[0] = 0.82f; rgba[1] = 0.32f; rgba[2] = 1.00f; break;   // 云端：紫
+    default:                 rgba[0] = 0.62f; rgba[1] = 0.68f; rgba[2] = 0.80f; break;   // 无主：灰
+    }
+    rgba[3] = 1.0f;
+}
+
+void EntityStartMove(const XMFLOAT3& target, float duration) {
+    g_entity.moveFrom = g_entity.pos;
+    g_entity.targetPos = target;
+    g_entity.moveDur = Clampf(duration, 0.05f, 30.0f);
+    g_entity.moveT = 0.0f;
+    g_entity.moving = true;
+    g_entity.phase = EntityPhase::Moving;
+    ++g_entity.seq;
+    Logf(L"[entity] move start -> (%.3f, %.3f, %.3f) dur=%.2f", target.x, target.y, target.z, g_entity.moveDur);
+}
+
+void EntitySetFocus(Card* c) {
+    g_entity.focusHwnd = c ? c->hwnd : nullptr;
+    g_entity.focusTitle = c ? c->title : L"";
+    g_entity.focusIndex = -1;
+    if (c) {
+        for (int i = 0; i < static_cast<int>(g_scene.Cards().size()); ++i) {
+            if (&g_scene.Cards()[static_cast<size_t>(i)] == c) { g_entity.focusIndex = i; break; }
+        }
+    }
+    ++g_entity.seq;
+}
+
+void ApplyEntityCommand(const EntityCommand& cmd) {
+    using T = EntityCommand::Type;
+    switch (cmd.type) {
+    case T::MoveTo:
+        EntityStartMove({cmd.x, cmd.y, cmd.z}, cmd.duration);
+        break;
+    case T::MoveToCard: {
+        Card* c = g_scene.At(cmd.card);
+        if (!c) { Logf(L"[entity] move card=%d ignored (no such card)", cmd.card); break; }
+        const float s = c->scale;
+        const float dx = cmd.u * 2.0f * c->halfW * s;
+        const float dy = cmd.v * 2.0f * c->halfH * s;
+        XMFLOAT3 target{
+            c->center.x + c->normal.x * cmd.standoff + c->right.x * dx + c->up.x * dy,
+            c->center.y + c->normal.y * cmd.standoff + c->right.y * dx + c->up.y * dy,
+            c->center.z + c->normal.z * cmd.standoff + c->right.z * dx + c->up.z * dy};
+        // 保持在默认相机视野内，避免停到最左/最右列外侧后跑出屏幕
+        target.x = Clampf(target.x, -1.08f, 1.08f);
+        target.y = Clampf(target.y, -0.35f, 0.95f);
+        Logf(L"[entity] move to card=%d hwnd=%p \"%s\" standoff=%.2f", cmd.card, c->hwnd, c->title.substr(0, 24).c_str(), cmd.standoff);
+        EntityStartMove(target, cmd.duration);
+        break;
+    }
+    case T::AimCard: {
+        if (cmd.card < 0) {
+            EntitySetFocus(nullptr);
+            Logf(L"[entity] aim cleared");
+        } else {
+            Card* c = g_scene.At(cmd.card);
+            if (!c) { Logf(L"[entity] aim card=%d ignored (no such card)", cmd.card); break; }
+            EntitySetFocus(c);
+            Logf(L"[entity] aim card=%d hwnd=%p \"%s\"", cmd.card, c->hwnd, c->title.substr(0, 24).c_str());
+        }
+        break;
+    }
+    case T::AimHwnd: {
+        Card* c = g_scene.Find(reinterpret_cast<HWND>(cmd.hwnd));
+        if (!c) { Logf(L"[entity] aim hwnd=0x%llX ignored (no such card)", static_cast<unsigned long long>(cmd.hwnd)); break; }
+        EntitySetFocus(c);
+        Logf(L"[entity] aim hwnd=0x%llX \"%s\"", static_cast<unsigned long long>(cmd.hwnd), c->title.substr(0, 24).c_str());
+        break;
+    }
+    case T::SetOwner:
+        g_entity.owner = cmd.owner;
+        ++g_entity.seq;
+        Logf(L"[entity] owner -> %s", EntityOwnerName(cmd.owner));
+        break;
+    case T::Stop:
+        g_entity.moving = false;
+        g_entity.targetPos = g_entity.pos;
+        ++g_entity.seq;
+        Logf(L"[entity] stop at (%.3f, %.3f, %.3f)", g_entity.pos.x, g_entity.pos.y, g_entity.pos.z);
+        break;
+    case T::Reset:
+        g_entity.pos = g_entity.startPos;
+        g_entity.targetPos = g_entity.startPos;
+        g_entity.moving = false;
+        EntitySetFocus(nullptr);
+        ++g_entity.seq;
+        Logf(L"[entity] reset to start");
+        break;
+    }
+    g_entity.phase = g_entity.moving ? EntityPhase::Moving : (g_entity.focusHwnd ? EntityPhase::Aiming : EntityPhase::Idle);
+}
+
+void UpdateEntity(float dt) {
+    g_entity.animTime += dt;
+    // 焦点卡片可能重排/关闭：按 HWND 重新校验，索引每帧刷新（新窗口插前会让旧索引漂移）
+    if (g_entity.focusHwnd) {
+        Card* c = g_scene.Find(g_entity.focusHwnd);
+        if (!c) {
+            Logf(L"[entity] focused card closed hwnd=%p -> clear", g_entity.focusHwnd);
+            g_entity.focusHwnd = nullptr;
+            g_entity.focusTitle.clear();
+            g_entity.focusIndex = -1;
+            ++g_entity.seq;
+        } else {
+            g_entity.focusTitle = c->title;
+            for (int i = 0; i < static_cast<int>(g_scene.Cards().size()); ++i) {
+                if (&g_scene.Cards()[static_cast<size_t>(i)] == c) { g_entity.focusIndex = i; break; }
+            }
+        }
+    }
+    if (g_entity.moving) {
+        g_entity.moveT += dt / std::max(g_entity.moveDur, 0.05f);
+        if (g_entity.moveT >= 1.0f) {
+            g_entity.pos = g_entity.targetPos;
+            g_entity.moving = false;
+            g_entity.moveT = 1.0f;
+            ++g_entity.seq;
+            Logf(L"[entity] arrived at (%.3f, %.3f, %.3f)", g_entity.pos.x, g_entity.pos.y, g_entity.pos.z);
+        } else {
+            const float t = g_entity.moveT;
+            const float s = t * t * (3.0f - 2.0f * t);
+            g_entity.pos.x = g_entity.moveFrom.x + (g_entity.targetPos.x - g_entity.moveFrom.x) * s;
+            g_entity.pos.y = g_entity.moveFrom.y + (g_entity.targetPos.y - g_entity.moveFrom.y) * s + 0.07f * sinf(3.14159265f * t);
+            g_entity.pos.z = g_entity.moveFrom.z + (g_entity.targetPos.z - g_entity.moveFrom.z) * s;
+            ++g_entity.seq;
+        }
+    }
+    g_entity.phase = g_entity.moving ? EntityPhase::Moving : (g_entity.focusHwnd ? EntityPhase::Aiming : EntityPhase::Idle);
+}
+
+void PublishEntityState() {
+    std::vector<EntityCardRef> cards;
+    cards.reserve(g_scene.Cards().size());
+    for (size_t i = 0; i < g_scene.Cards().size(); ++i) {
+        const Card& c = g_scene.Cards()[i];
+        EntityCardRef r;
+        r.index = static_cast<int>(i);
+        r.hwnd = reinterpret_cast<uintptr_t>(c.hwnd);
+        r.title = c.title;
+        r.x = c.center.x; r.y = c.center.y; r.z = c.center.z;
+        cards.push_back(std::move(r));
+    }
+    g_entityBridge.Publish(g_entity.seq, g_entity.owner, g_entity.phase, g_entity.pos, g_entity.targetPos,
+                           g_entity.moving, reinterpret_cast<uintptr_t>(g_entity.focusHwnd),
+                           g_entity.focusIndex, g_entity.focusTitle, cards);
+}
 
 // 向目标窗口投递消息并检查返回值：UIPI（目标窗口以管理员/更高完整性级别运行，而 PaperSpace 不是）
 // 会让 PostMessage 静默失败返回 FALSE + ERROR_ACCESS_DENIED；每个 hwnd 只记一次日志。
@@ -657,6 +836,7 @@ bool InitConsole() {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
     if (wcsstr(GetCommandLineW(), L"--console")) InitConsole();
 
     // 单实例：两个实例互抓对方 4K 全屏壳会形成递归镜像 + 双份 WGC 会话白烧 GPU
@@ -731,7 +911,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     RegisterHotKey(g_shell, kHotkeyToggle, MOD_CONTROL | MOD_ALT, VK_SPACE);
     if (wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
-    g_input.Capture(g_shell);
+    if (!g_selfTest) g_input.Capture(g_shell);
+
+    if (!g_entityBridge.Start(8077)) {
+        Logf(L"[entity] bridge start failed on 127.0.0.1:8077 (continuing without HTTP control)");
+    } else {
+        Logf(L"[entity] bridge listening on 127.0.0.1:8077; POST /entity/move|aim|owner, GET /entity/state");
+    }
+    if (g_selfTest) {
+        // 自动验收模式：固定初始相机、忽略真实键鼠；实体本地青色，指向 0 号卡并移到它前方
+        g_entity.owner = EntityOwner::Local;
+        Card* c = g_scene.At(0);
+        if (c) {
+            EntitySetFocus(c);
+            const XMFLOAT3 t{Clampf(c->center.x + 0.18f, -1.08f, 1.08f), Clampf(c->center.y - 0.04f, -0.35f, 0.95f), c->center.z - 0.45f};
+            EntityStartMove(t, 0.45f);
+        }
+        Logf(L"[entity] selftest mode: fixed camera, local cyan, aiming card 0");
+    }
+    PublishEntityState();
 
     Logf(L"Shell up: %dx%d at (%d,%d). ESC=quit  Ctrl+Alt+Space=toggle  V=view  R=reset", w, h, rc.left, rc.top);
 
@@ -784,6 +982,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         g_rubik.Update(dt);
 
+        // ---------------- 模型实体：排空控制命令 → 移动/指向更新 → 发布只读状态 ----------------
+        // 即使壳隐藏（桌面逻辑）也照常处理，这样外部控制端随时可查询/排队动作。
+        {
+            EntityCommand ecmd;
+            while (g_entityBridge.PopCommand(ecmd)) ApplyEntityCommand(ecmd);
+            UpdateEntity(dt);
+            PublishEntityState();
+        }
+
         if (!g_shellShown) {
             // 桌面逻辑状态（壳隐藏，系统鼠标可用）：
             //   · 刚点了真实窗口（g_appActive）：按 ESC = 退出十字键逻辑 → 普通桌面逻辑，不退出程序
@@ -816,7 +1023,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
         float mdx = 0.0f, mdy = 0.0f;
-        if (g_mode == InputMode::Scene) {
+        if (g_mode == InputMode::Scene && !g_selfTest) {
         // 按键边沿（轮询，不受输入法影响）：Enter 归位 / R 重置 / V 切换视角
         {
             static bool prevEnter = false, prevR = false, prevV = false;
@@ -865,6 +1072,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             Logf(L"[view] -> %s", g_firstPerson ? L"first-person" : L"third-person");
         }
         }   // end if (g_mode == InputMode::Scene)
+
+        if (g_selfTest) {
+            // 自动验收：相机/视角/主体固定，忽略真实鼠标键盘和指针模式
+            pl = Player{};
+            viewTanHalfX = kBaseTanHalfX;
+            g_firstPerson = false;
+            g_mode = InputMode::Scene;
+            g_drag.active = false;
+            g_enterKey = g_resetKey = g_toggleView = false;
+            g_wheelAccum = 0;
+        }
 
         // ---------------- 3. 相机（由主体派生）& 射线拾取 & 悬停 ----------------
         const Camera cam = MakeCamera(pl);
@@ -1087,7 +1305,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
 
         // ---------------- 6. 左键：长按拖卡（绕主体转）/ 单击激活真实窗口 ----------------
-        const bool lbutton = KeyDown(VK_LBUTTON);
+        const bool lbutton = !g_selfTest && KeyDown(VK_LBUTTON);
         if (lbutton && !g_prevLButton) {
             if (hoverCard) {
                 g_drag.active = true;
@@ -1222,15 +1440,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_renderer.BeginFrame(clear);
 
         // 卡片：先画非悬停卡，最后画悬停/拖动卡（同一墙面上同深度，后画的盖住先画的，描边不会被邻卡切掉）
+        Card* entityFocus = g_entity.focusHwnd ? g_scene.Find(g_entity.focusHwnd) : nullptr;
+        float entityCol[4];
+        EntityOwnerColor(g_entity.owner, entityCol);
+
         auto drawCard = [&](const Card& c) {
             const float grow = 1.0f;   // 不再随悬停放大，卡片边界稳定，边缘也能点/拖
             XMFLOAT3 quad[4];
             SceneGraph::Corners(c, grow, quad);
 
-            // 描边只在 3D 准星模式（瞄准/拖动反馈）；场景内指针模式下不画蓝圈，避免干扰“碰边框”操作
-            if (g_mode == InputMode::Scene && c.hover > 0.02f) {
+            // 描边：用户悬停（蓝/橙）只在 3D 准星模式；模型实体指向的卡（青蓝本地/紫云端）任何模式都亮
+            const bool entityFocused = entityFocus && entityFocus->hwnd == c.hwnd;
+            if ((g_mode == InputMode::Scene && c.hover > 0.02f) || entityFocused) {
                 XMFLOAT3 border[4];
-                SceneGraph::Corners(c, grow + kBorderGrow * c.hover, border);
+                const float growAmt = entityFocused
+                    ? (kBorderGrow + 0.010f + 0.006f * (0.5f + 0.5f * sinf(g_entity.animTime * 6.0f)))
+                    : kBorderGrow * c.hover;
+                SceneGraph::Corners(c, grow + growAmt, border);
                 // 描边沿法线往后退 2 mm：深度测试下卡片本体永远压在描边上，不会被同平面深度精度切掉
                 for (int i = 0; i < 4; ++i) {
                     border[i].x -= c.normal.x * 0.002f;
@@ -1239,7 +1465,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
                 const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 拖动中：橙
                 const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 悬停：蓝
-                g_renderer.DrawQuad(border, nullptr, c.dragging ? hl : nb);
+                g_renderer.DrawQuad(border, nullptr, entityFocused ? entityCol : (c.dragging ? hl : nb));
             }
 
             ID3D11ShaderResourceView* srv = nullptr;
@@ -1272,6 +1498,69 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         for (const Card& c : g_scene.Cards()) if (c.hover <= 0.02f) drawCard(c);
         for (const Card& c : g_scene.Cards()) if (c.hover >  0.02f) drawCard(c);
 
+        // 模型实体（第二实体）：面向相机的发光菱形标记 + 指向目标卡的射线；颜色 = owner（本地青蓝/云端紫/无主灰）
+        {
+            const XMVECTOR vRight = XMVectorSet(cosf(cam.yaw), 0.0f, -sinf(cam.yaw), 0.0f);
+            const float sp = sinf(cam.pitch), cp = cosf(cam.pitch);
+            const XMVECTOR vUp = XMVectorSet(-sinf(cam.yaw) * sp, cp, -cosf(cam.yaw) * sp, 0.0f);
+            const XMVECTOR vTowardCam = XMVectorNegate(XMVector3Normalize(LookDir(cam.yaw, cam.pitch)));
+
+            auto drawDiamond = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float towardCam) {
+                const XMVECTOR c = XMVectorAdd(XMLoadFloat3(&ctr), XMVectorScale(vTowardCam, towardCam));
+                const XMVECTOR da = XMVectorScale(XMVector3Normalize(XMVectorAdd(vRight, vUp)), half);
+                const XMVECTOR db = XMVectorScale(XMVector3Normalize(XMVectorSubtract(vRight, vUp)), half);
+                XMFLOAT3 q[4];
+                XMStoreFloat3(&q[0], XMVectorAdd(c, db));   // 上
+                XMStoreFloat3(&q[1], XMVectorAdd(c, da));   // 右
+                XMStoreFloat3(&q[2], XMVectorSubtract(c, db));   // 下
+                XMStoreFloat3(&q[3], XMVectorSubtract(c, da));   // 左
+                g_renderer.DrawQuad(q, nullptr, rgba);
+            };
+
+            // 指向目标卡的射线（先画射线，再画实体本体盖在射线上）
+            if (entityFocus) {
+                const XMFLOAT3 start = g_entity.pos;
+                const XMFLOAT3 end{
+                    entityFocus->center.x + entityFocus->normal.x * 0.012f,
+                    entityFocus->center.y + entityFocus->normal.y * 0.012f,
+                    entityFocus->center.z + entityFocus->normal.z * 0.012f};
+                XMVECTOR a = XMLoadFloat3(&start), b = XMLoadFloat3(&end);
+                XMVECTOR dir = XMVectorSubtract(b, a);
+                const float len = XMVectorGetX(XMVector3Length(dir));
+                if (len > 0.02f) {
+                    dir = XMVectorScale(dir, 1.0f / len);
+                    XMVECTOR toCam = XMVector3Normalize(XMVectorSubtract(XMLoadFloat3(&cam.pos), a));
+                    XMVECTOR side = XMVector3Cross(dir, toCam);
+                    const float slen = XMVectorGetX(XMVector3Length(side));
+                    if (slen < 1e-4f) side = vRight;
+                    else side = XMVectorScale(side, 1.0f / slen);
+                    const float halfW = 0.008f;
+                    XMFLOAT3 beam[4];
+                    XMStoreFloat3(&beam[0], XMVectorSubtract(a, XMVectorScale(side, halfW)));
+                    XMStoreFloat3(&beam[1], XMVectorAdd(a, XMVectorScale(side, halfW)));
+                    XMStoreFloat3(&beam[2], XMVectorAdd(b, XMVectorScale(side, halfW)));
+                    XMStoreFloat3(&beam[3], XMVectorSubtract(b, XMVectorScale(side, halfW)));
+                    const float bc[4] = {entityCol[0] * 0.72f, entityCol[1] * 0.72f, entityCol[2] * 0.72f, 1.0f};
+                    g_renderer.DrawQuad(beam, nullptr, bc);
+                }
+            }
+
+            const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * (g_entity.moving ? 10.0f : 4.0f));
+            const float halo[4] = {entityCol[0] * 0.30f, entityCol[1] * 0.30f, entityCol[2] * 0.30f, 1.0f};
+            const float core[4] = {entityCol[0], entityCol[1], entityCol[2], 1.0f};
+            const float inner[4] = {0.94f, 0.98f, 1.0f, 1.0f};
+            drawDiamond(g_entity.pos, 0.100f + 0.014f * pulse, halo, 0.004f);   // 外圈光晕
+            drawDiamond(g_entity.pos, 0.060f, core, 0.008f);                    // 本体
+            drawDiamond(g_entity.pos, 0.024f, inner, 0.013f);                   // 中心亮点
+
+            // 两侧小翼（让它一眼区别于用户的魔方主体）
+            XMFLOAT3 lp, rp;
+            XMStoreFloat3(&lp, XMVectorAdd(XMVectorSubtract(XMLoadFloat3(&g_entity.pos), XMVectorScale(vRight, 0.125f)), XMVectorScale(vUp, 0.010f)));
+            XMStoreFloat3(&rp, XMVectorAdd(XMVectorAdd(XMLoadFloat3(&g_entity.pos), XMVectorScale(vRight, 0.125f)), XMVectorScale(vUp, 0.010f)));
+            drawDiamond(lp, 0.022f, core, 0.006f);
+            drawDiamond(rp, 0.022f, core, 0.006f);
+        }
+
         // 主体（第三人称才画）：自动转动的 3 阶魔方，位置 = 主体位置
         if (!g_firstPerson) {
             g_rubik.Draw(g_renderer, pl.pos, cam.yaw, cam.pitch);
@@ -1282,6 +1571,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     g_input.Release();
+    g_entityBridge.Stop();
     pool.Shutdown();
     g_renderer.Shutdown();
     winrt::uninit_apartment();

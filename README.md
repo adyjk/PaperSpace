@@ -58,6 +58,20 @@ tools/*.ps1            自动化验证脚本（ESC 分层、指针模式、魔�
 - 魔方 `kCubeSide 0.065`：随机挑层拧 90°，0.26 s 动画 + 0.10 s 停顿；随相机旋转（`camRot = Rx(-camPitch) * Ry(camYaw)`）
 - 壳窗口带 `WS_EX_TOOLWINDOW`：否则 Chromium 的 Native Window Occlusion 会把被壳盖住的 Edge/WebView2 窗口判 occluded → 视频停画、抓到的是冻帧
 
+## 模型实体（第二实体，`src/entity_bridge.h/.cpp`）
+
+PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，还有一个独立的「模型实体」，由本地模型或云端模型经本机回环 HTTP 驱动；它只移动自己，不碰用户的鼠标、视角和相机。
+
+- 监听：`127.0.0.1:8077`（Winsock 后台线程 → 渲染线程每帧排空命令队列；状态由互斥量保护的快照发布，不把网络/推理塞进渲染线程）。
+- `GET /entity/state`：返回 `owner`（local/cloud/none）、`phase`（idle/moving/aiming）、`pos/target`、`focused_card/focused_hwnd/focused_title` 和场景卡片列表 `cards[{index,hwnd,title,pos}]`。
+- `POST /entity/move`：`{"x","y","z","duration"}` 或 `{"card":N,"u":0,"v":0,"standoff":0.42,"duration":0.55}`（`card` 为 0-based index；目标点会夹在默认视野内，避免最左/最右列跑出屏幕）。
+- `POST /entity/aim`：`{"card":N}` 或 `{"hwnd":"0x..."}`；`card=-1` 清除焦点，焦点按 HWND 校验，卡片重排不漂移。
+- `POST /entity/owner`：`local`（青蓝）/`cloud`（紫）/`none`（灰）；`POST /entity/stop`、`POST /entity/reset`。
+- 视觉：面向相机的菱形主体 + 指向焦点卡的射线 + 焦点卡脉动描边（任意输入模式都亮，用户悬停/拖动描边仍保留）。
+- 8081 网页的「本地模型操作」开关（`POST /mode`）会同步 `POST /entity/owner`，切换纯本地/云端时实体颜色一起变；`GET /status` 会节流重试。
+- 调试：`PaperSpace.exe --entity-selftest` 固定初始相机、忽略真实键鼠，实体本地青色指向 0 号卡，用于无人干扰地截图验收。
+- 8081 调度器的对话工具：`entity_state / entity_move / entity_aim / entity_stop`；云端模式下由云端大脑（function calling）接管，纯本地模式由本地意图模型解析并调用。
+
 ## 已知问题 / 待办（欢迎直接提 PR）
 
 1. **输入转发兼容性**：
