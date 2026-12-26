@@ -98,9 +98,21 @@ enum class InputMode { Scene, CardPointer };
 InputMode g_mode = InputMode::Scene;
 HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽锁定）
 HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
+HWND      g_ptrTopHwnd = nullptr;    // 指针模式下临时浮到壳之上的真实窗口（让原生输入直达）
 int       g_ptrLastX = -1, g_ptrLastY = -1;   // 最近一次发给目标窗口的客户区坐标
 int       g_ptrDragOffX = 0, g_ptrDragOffY = 0;   // 锁定的子窗口客户区原点 相对 顶层客户区原点 的偏移
+bool      g_ptrLeftDown = false;     // 指针模式下真实左键是否已按下（避免重复 SendInput）
 bool      g_prevEscPtr = false;      // 指针模式下 ESC 边沿（壳不在前台时收不到 WM_KEYDOWN，改用轮询）
+
+// 真实鼠标事件（SendInput）：Chromium/WebView2 对 PostMessage 合成鼠标做真实输入校验，
+// 合成消息会被忽略；指针模式下目标窗口浮在壳之上，原生鼠标直达，只需补真实按键注入。
+void SendRealMouse(DWORD flags, DWORD data = 0) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    in.mi.mouseData = data;
+    SendInput(1, &in, sizeof(INPUT));
+}
 
 // ---------------- 模型实体（第二实体） ----------------
 // 独立的第二主体：由本地/云端模型通过本机回环 HTTP（entity_bridge）驱动移动/指向卡片，
@@ -514,7 +526,17 @@ void BringShellFront() {
     Logf(L"[front] fg=%p shell=%p ok=%d", GetForegroundWindow(), g_shell, GetForegroundWindow() == g_shell ? 1 : 0);
 }
 
+void RestoreTopWindow() {
+    if (g_ptrTopHwnd && IsWindow(g_ptrTopHwnd)) {
+        SetWindowPos(g_ptrTopHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    g_ptrTopHwnd = nullptr;
+    g_ptrLeftDown = false;
+    g_ptrDragHwnd = nullptr;
+}
+
 void ToggleShell() {
+    RestoreTopWindow();
     g_shellShown = !g_shellShown;
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
@@ -535,6 +557,7 @@ void ToggleShell() {
 // 退出 3D 十字键控制 → 回到普通桌面鼠标逻辑：壳隐藏、光标恢复正常，程序仍在后台
 // （桌面逻辑下：再按一次 ESC 才退出程序；Ctrl+Alt+Space 随时回到 3D）
 void EnterDesktopLogic(const wchar_t* why) {
+    RestoreTopWindow();
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_input.Release();
@@ -593,28 +616,34 @@ void EnterPointerMode(Card* c) {
     g_prevRButton = KeyDown(VK_RBUTTON);
     g_wheelAccum = 0;
     g_input.Release();
-    // 键盘：PostMessage 伪造 WM_KEYDOWN 对 Chromium/Electron（Edge、QQ、元宝等）无效（它们校验真实按键状态），
-    // 改为把卡片对应的真实窗口设为前台：真实键盘（含输入法/组合键/退格/方向键）由系统直接送给它。
-    // 鼠标不受影响：壳是全屏顶层窗口，光标下永远是壳，仍由帧循环转发给卡片。
-    // 壳 WndProc 对 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE，点鼠标不会把前台从目标窗口抢回壳。
+    // 真实输入直通：目标窗口临时 TOPMOST 浮到壳之上，壳退为 NOTOPMOST；
+    // 键盘（含中文输入法）、鼠标、滚轮全部由系统原生路由到真实窗口，
+    // 不再用 PostMessage 合成消息（Chromium/WebView2 会做真实输入校验而丢弃合成事件）。
+    g_ptrTopHwnd = c->hwnd;
+    SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(c->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     const BOOL fgOk = SetForegroundWindow(c->hwnd);
     g_prevEscPtr = KeyDown(VK_ESCAPE);
-    Logf(L"[pointer] enter card hwnd=%p \"%s\" (shell stays; system cursor = desktop pointer on card; ESC = back to 3D); "
-         L"keyboard -> foreground target SetForegroundWindow=%d fg=%p ok=%d",
+    Logf(L"[pointer] enter card hwnd=%p \"%s\" (real input passthrough: target TOPMOST, shell NOTOPMOST); "
+         L"SetForegroundWindow=%d fg=%p ok=%d",
          c->hwnd, c->title.substr(0, 24).c_str(), fgOk ? 1 : 0, GetForegroundWindow(),
          GetForegroundWindow() == c->hwnd ? 1 : 0);
 }
 
 void ExitPointerMode() {
-    if (g_ptrDragHwnd) {
-        int tx = (g_ptrLastX < 0 ? 0 : g_ptrLastX) - g_ptrDragOffX, ty = (g_ptrLastY < 0 ? 0 : g_ptrLastY) - g_ptrDragOffY;
-        PostTo(g_ptrDragHwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_LBUTTONUP(exit)");
-        g_ptrDragHwnd = nullptr;
+    if (g_ptrLeftDown) {
+        SendRealMouse(MOUSEEVENTF_LEFTUP);
+        g_ptrLeftDown = false;
     }
+    if (g_ptrTopHwnd && IsWindow(g_ptrTopHwnd)) {
+        SetWindowPos(g_ptrTopHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    g_ptrTopHwnd = nullptr;
+    g_ptrDragHwnd = nullptr;
     g_mode = InputMode::Scene;
     g_ptrLastX = g_ptrLastY = -1;
     // 指针模式把前台给了真实窗口：退出时把前台和焦点抢回壳，3D 里的键盘（WASD/R/V 轮询 + ESC 消息）才有意义
-    if (GetForegroundWindow() != g_shell) BringShellFront();
+    BringShellFront();
     g_input.Capture(g_shell);
     g_prevLButton = true;
     g_prevRButton = false;
@@ -666,16 +695,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (g_mode == InputMode::CardPointer) {
-            // 指针模式：键盘原样转发给卡片对应的真实窗口（输入法/组合键由系统那套处理）
-            if (g_ptrKeyHwnd && IsWindow(g_ptrKeyHwnd))
-                PostTo(g_ptrKeyHwnd, msg, wp, lp, msg == WM_KEYDOWN ? L"WM_KEYDOWN" : L"WM_KEYUP");
+            // 指针模式下目标窗口已是前台，键盘（含输入法/组合键）由系统原生送达，不再 PostMessage 转发
             return 0;
         }
         if (msg == WM_KEYUP) break;
         break;   // Enter / R / V 改为帧循环轮询边沿：中文输入法激活时会吞掉字母/回车的 WM_KEYDOWN
     case WM_CHAR:
-        if (g_mode == InputMode::CardPointer && g_ptrKeyHwnd && IsWindow(g_ptrKeyHwnd))
-            PostTo(g_ptrKeyHwnd, WM_CHAR, wp, lp, L"WM_CHAR");
+        if (g_mode == InputMode::CardPointer) return 0;
         return 0;
     case WM_CLOSE:
         PostQuitMessage(0);
@@ -1327,44 +1353,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
             // 命中顶层窗口后还要下钻到光标处的子窗口（微信 webview、Win32 编辑框、自带浏览器的应用等
             // 都是子窗口自己处理鼠标；只给顶层窗口 PostMessage 这类页面就点不动）
+            // 真实输入直通：目标窗口已 TOPMOST 浮在壳之上，鼠标移动/点击/拖拽/滚轮由系统原生送达；
+            // 这里只注入真实按键（SendInput），不再用 PostMessage 合成鼠标消息。
             const bool lb = KeyDown(VK_LBUTTON), rb = KeyDown(VK_RBUTTON);
-            auto clampTo = [](HWND h, int& x, int& y) {
-                RECT rc{};
-                if (h && GetClientRect(h, &rc)) {
-                    if (x < 0) x = 0;
-                    if (y < 0) y = 0;
-                    if (rc.right > 0 && x > rc.right - 1) x = rc.right - 1;
-                    if (rc.bottom > 0 && y > rc.bottom - 1) y = rc.bottom - 1;
-                }
-            };
-            if (opCard && haveClient) {
-                g_ptrKeyHwnd = opCard->hwnd;
-                if (!g_ptrDragHwnd && (clx != g_ptrLastX || cly != g_ptrLastY)) {
-                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
-                    int tx = t.x, ty = t.y;
-                    clampTo(t.hwnd, tx, ty);
-                    PostTo(t.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE");
-                    g_ptrLastX = clx;
-                    g_ptrLastY = cly;
-                }
-            }
+            if (opCard && haveClient) g_ptrKeyHwnd = opCard->hwnd;
+            g_ptrLastX = clx;
+            g_ptrLastY = cly;
             if (lb && !g_prevLButton) {
                 if (opCard && haveClient) {
-                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
-                    int tx = t.x, ty = t.y;
-                    clampTo(t.hwnd, tx, ty);
-                    PostTo(t.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE");
-                    PostTo(t.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(tx, ty), L"WM_LBUTTONDOWN");
-                    // 拖拽锁定在这个子窗口上：记住它的客户区原点相对顶层客户区原点的偏移
-                    g_ptrDragHwnd = t.hwnd;
-                    POINT topOrg{clx, cly}, childOrg{tx, ty};
-                    ClientToScreen(opCard->hwnd, &topOrg);
-                    ClientToScreen(t.hwnd, &childOrg);
-                    g_ptrDragOffX = topOrg.x - childOrg.x;
-                    g_ptrDragOffY = topOrg.y - childOrg.y;
-                    g_ptrLastX = clx;
-                    g_ptrLastY = cly;
-                    Logf(L"[pointer] LMB down top=%p target=%p client=(%d,%d)", opCard->hwnd, t.hwnd, tx, ty);
+                    SendRealMouse(MOUSEEVENTF_LEFTDOWN);
+                    g_ptrLeftDown = true;
+                    g_ptrDragHwnd = opCard->hwnd;
+                    Logf(L"[pointer] real LMB down -> hwnd=%p screen=(%ld,%ld)", opCard->hwnd, sp.x, sp.y);
                 } else if (hoverCard && !hoverCard->capturable) {
                     // 最小化灰卡不能抓帧/不能场景内操作：还原为真实窗口
                     g_ptrDragHwnd = nullptr;
@@ -1376,40 +1376,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     continue;
                 }
             }
-            if (g_ptrDragHwnd && lb && g_prevLButton && haveClient &&
-                (clx != g_ptrLastX || cly != g_ptrLastY)) {
-                int tx = clx - g_ptrDragOffX, ty = cly - g_ptrDragOffY;
-                clampTo(g_ptrDragHwnd, tx, ty);
-                PostTo(g_ptrDragHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(tx, ty), L"WM_MOUSEMOVE(drag)");
-                g_ptrLastX = clx;
-                g_ptrLastY = cly;
-            }
-            if (!lb && g_prevLButton && g_ptrDragHwnd) {
-                int tx = (g_ptrLastX < 0 ? 0 : g_ptrLastX) - g_ptrDragOffX;
-                int ty = (g_ptrLastY < 0 ? 0 : g_ptrLastY) - g_ptrDragOffY;
-                clampTo(g_ptrDragHwnd, tx, ty);
-                PostTo(g_ptrDragHwnd, WM_LBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_LBUTTONUP");
-                Logf(L"[pointer] LMB up target=%p client=(%d,%d)", g_ptrDragHwnd, tx, ty);
+            if (!lb && g_prevLButton && g_ptrLeftDown) {
+                SendRealMouse(MOUSEEVENTF_LEFTUP);
+                g_ptrLeftDown = false;
                 g_ptrDragHwnd = nullptr;
-                g_ptrLastX = g_ptrLastY = -1;
+                Logf(L"[pointer] real LMB up screen=(%ld,%ld)", sp.x, sp.y);
             }
             if (opCard && haveClient) {
-                if (rb && !g_prevRButton) {
-                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
-                    int tx = t.x, ty = t.y;
-                    clampTo(t.hwnd, tx, ty);
-                    PostTo(t.hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(tx, ty), L"WM_RBUTTONDOWN");
-                }
-                if (!rb && g_prevRButton) {
-                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
-                    int tx = t.x, ty = t.y;
-                    clampTo(t.hwnd, tx, ty);
-                    PostTo(t.hwnd, WM_RBUTTONUP, 0, MAKELPARAM(tx, ty), L"WM_RBUTTONUP");
-                }
+                if (rb && !g_prevRButton) SendRealMouse(MOUSEEVENTF_RIGHTDOWN);
+                if (!rb && g_prevRButton) SendRealMouse(MOUSEEVENTF_RIGHTUP);
             }
             if (g_wheelAccum != 0) {
+                // Ctrl+滚轮仍可缩放场景视野；否则滚轮由系统原生送给浮在壳上的目标窗口
                 if (KeyDown(VK_CONTROL)) {
-                    // Ctrl+滚轮：在场景里缩放光标下的卡片（普通滚轮仍转发给卡片窗口滚动页面）
                     const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
                     Card* zc = (opCard && opCard->capturable) ? opCard : hoverCard;
                     if (zc) {
@@ -1418,15 +1397,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     } else {
                         viewTanHalfX = Clampf(viewTanHalfX * powf(0.92f, steps), kMinTanHalfX, kMaxTanHalfX);
                     }
-                } else if (opCard && haveClient) {
-                    const PointerTarget t = ResolvePointerTarget(opCard->hwnd, clx, cly);
-                    PostTo(t.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(g_wheelAccum)), MAKELPARAM(sp.x, sp.y), L"WM_MOUSEWHEEL");
-                    Logf(L"[pointer] wheel delta=%d -> hwnd=%p", g_wheelAccum, t.hwnd);
                 } else {
-                    // 光标不在任何卡片上：滚轮照样缩放场景视野（与 3D 准星模式一致）
-                    const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
-                    viewTanHalfX = Clampf(viewTanHalfX * powf(0.92f, steps), kMinTanHalfX, kMaxTanHalfX);
-                    Logf(L"[zoom] view tanHalfX=%.3f (pointer mode, outside cards)", viewTanHalfX);
+                    SendRealMouse(MOUSEEVENTF_WHEEL, static_cast<DWORD>(g_wheelAccum));
+                    Logf(L"[pointer] real wheel delta=%d", g_wheelAccum);
                 }
                 g_wheelAccum = 0;
             }
