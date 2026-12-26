@@ -133,6 +133,8 @@ struct ModelEntity {
     std::wstring focusTitle;
     uint64_t    seq = 1;
     float       animTime = 0.0f;
+    XMFLOAT3    prevPos{0.38f, 0.78f, 1.15f};  // 上一渲染帧位置，用于无滑滚动
+    XMFLOAT4    rollQuat{0.0f, 0.0f, 0.0f, 1.0f}; // 珠内星河累计滚动姿态（相机空间四元数）
 };
 ModelEntity   g_entity;
 EntityBridge  g_entityBridge;
@@ -281,6 +283,8 @@ void ApplyEntityCommand(const EntityCommand& cmd) {
         break;
     case T::Reset:
         g_entity.pos = g_entity.startPos;
+        g_entity.prevPos = g_entity.startPos;
+        g_entity.rollQuat = {0.0f, 0.0f, 0.0f, 1.0f};
         g_entity.targetPos = g_entity.startPos;
         g_entity.moving = false;
         g_modelIntent = ModelIntent{};
@@ -1532,10 +1536,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 out[1] = XMVectorGetX(XMVector3Dot(w, vUp));
                 out[2] = XMVectorGetX(XMVector3Dot(w, vTowardCam));
             };
-            toCamSpace(-0.35f, 0.72f, 0.60f, keyL);   // 斜上方主柔光箱
-            toCamSpace( 0.65f, 0.20f, 0.73f, fillL);  // 右侧弱补光条灯
+            toCamSpace(-0.08f,  0.50f, -0.86f, keyL);   // 球心上方暖白点光（相机侧）
+            toCamSpace(-0.06f, -0.08f, -0.995f, fillL); // 球心稍下青色点光（相机侧）
 
-            auto drawOrb = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float spin, float pulse, bool halo) {
+            // 无滑滚动：只在珠子实际移动时，按相机平面内的位移弧长滚过 s / R，静止则姿态完全不动。
+            // 滚动轴在相机平面内垂直于运动方向，所以屏幕/卡片墙上往哪边移就往哪边滚。
+            XMFLOAT4 rollRows[3]{};
+            {
+                const XMFLOAT3 d{g_entity.pos.x - g_entity.prevPos.x,
+                                 g_entity.pos.y - g_entity.prevPos.y,
+                                 g_entity.pos.z - g_entity.prevPos.z};
+                const float dx = d.x * XMVectorGetX(vRight) + d.y * XMVectorGetY(vRight) + d.z * XMVectorGetZ(vRight);
+                const float dy = d.x * XMVectorGetX(vUp)    + d.y * XMVectorGetY(vUp)    + d.z * XMVectorGetZ(vUp);
+                const float s = sqrtf(dx * dx + dy * dy);
+                if (s > 1e-6f) {
+                    const float angle = s / 0.092f;   // 弧长 / 珠半径 = 无滑滚动角
+                    static ULONGLONG lastRollLog = 0;
+                    const ULONGLONG now = GetTickCount64();
+                    if (now - lastRollLog > 120) {
+                        lastRollLog = now;
+                        Logf(L"[entity] roll ds=%.4f angle=%.4f", s, angle);
+                    }
+                    const XMVECTOR axis = XMVector3Normalize(XMVectorSet(-dy, dx, 0.0f, 0.0f));
+                    const XMVECTOR dq = XMQuaternionRotationAxis(axis, angle);
+                    const XMVECTOR q = XMQuaternionNormalize(XMQuaternionMultiply(dq, XMLoadFloat4(&g_entity.rollQuat)));
+                    XMStoreFloat4(&g_entity.rollQuat, q);
+                }
+                g_entity.prevPos = g_entity.pos;
+                const XMMATRIX rollM = XMMatrixRotationQuaternion(XMLoadFloat4(&g_entity.rollQuat));
+                XMStoreFloat4(&rollRows[0], rollM.r[0]);
+                XMStoreFloat4(&rollRows[1], rollM.r[1]);
+                XMStoreFloat4(&rollRows[2], rollM.r[2]);
+            }
+
+            auto drawOrb = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float pulse, bool halo) {
                 const XMVECTOR c = XMVectorAdd(XMLoadFloat3(&ctr), XMVectorScale(vTowardCam, 0.010f));
                 const XMVECTOR vr = XMVectorScale(vRight, half);
                 const XMVECTOR vu = XMVectorScale(vUp, half);
@@ -1544,7 +1578,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 XMStoreFloat3(&q[1], XMVectorAdd(XMVectorAdd(c, vr), vu));       // 右上
                 XMStoreFloat3(&q[2], XMVectorSubtract(XMVectorAdd(c, vr), vu));  // 右下
                 XMStoreFloat3(&q[3], XMVectorSubtract(XMVectorSubtract(c, vr), vu));  // 左下
-                g_renderer.DrawGlassOrb(q, rgba, spin, pulse, halo, keyL, fillL);
+                g_renderer.DrawGlassOrb(q, rgba, rollRows, pulse, g_entity.animTime, halo, keyL, fillL);
             };
 
             // 指向射线 = 真实拾取：终点是 Interactor 里同一条 Pick 的命中点（遮挡时自然打到前面那张卡）。
@@ -1575,10 +1609,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
             const float pulseSpeed = (g_entity.moving || modelState.dragging) ? 10.0f : (modelState.hover >= 0 ? 6.0f : 4.0f);
             const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * pulseSpeed);
-            const float spin = g_entity.animTime * 0.55f;   // 珠内星河缓慢自转，玻璃高光与边缘固定
             const float core[4] = {entityCol[0], entityCol[1], entityCol[2], 1.0f};
-            drawOrb(g_entity.pos, 0.155f + 0.010f * pulse, core, spin, pulse, true);   // 呼吸深空光晕
-            drawOrb(g_entity.pos, 0.092f, core, spin, pulse, false);                   // 宇宙玻璃珠本体
+            drawOrb(g_entity.pos, 0.155f + 0.010f * pulse, core, pulse, true);   // 呼吸深空光晕
+            drawOrb(g_entity.pos, 0.092f, core, pulse, false);                   // 宇宙玻璃珠本体（移动时滚动）
         }
 
         // 主体（第三人称才画）：自动转动的 3 阶魔方，位置 = 主体位置

@@ -35,46 +35,57 @@ SamplerState gSamp : register(s0);
 
 float4 PSMain(VSOut i) : SV_TARGET {
     float3 c = gTex.Sample(gSamp, i.uv).rgb * i.color.rgb;
+    // Subtle room ambient light on the cards: soft ceiling falloff + warm floor bounce,
+    // kept under 5% so captured window content stays readable.
+    float y = 1.0 - i.uv.y;
+    float amb = 0.965 + 0.045 * y + 0.015 * (1.0 - abs(i.uv.x * 2.0 - 1.0));
+    return float4(c * amb, 1.0f);
+}
+
+// Room environment backdrop: cool overhead light, deep wall, warm floor bounce.
+float4 PSBackdrop(VSOut i) : SV_TARGET {
+    float y = 1.0 - i.uv.y;   // 0 = bottom, 1 = top
+    float3 bot = float3(0.105, 0.098, 0.108);
+    float3 mid = float3(0.072, 0.088, 0.122);
+    float3 top = float3(0.135, 0.160, 0.205);
+    float3 c = y < 0.55 ? lerp(bot, mid, smoothstep(0.0, 0.55, y))
+                        : lerp(mid, top, smoothstep(0.55, 1.0, y));
+    float2 d = (float2(i.uv.x, -i.uv.y) - float2(0.5, -0.08)) * float2(1.0, 1.35);
+    c += float3(0.045, 0.055, 0.070) * exp(-dot(d, d) * 3.2);
     return float4(c, 1.0f);
 }
 
 cbuffer OrbParams : register(b1) {
-    float4 gOrbTint;    // rgb = owner color (only tints nebula / rim, never the deep sky)
-    float4 gOrbParam;   // x = spin angle, y = halo mode (0/1), z = pulse, w = unused
-    float4 gOrbKey;     // xyz = key softbox direction (camera space), w = radiance
-    float4 gOrbFill;    // xyz = fill strip direction (camera space), w = radiance
+    float4 gOrbTint;    // rgb = owner color (only tints the bands / rim, never the deep sky)
+    float4 gOrbParam;   // y = halo mode (0/1), z = pulse, w = anim time (glitter twinkle)
+    float4 gOrbKey;     // xyz = key point-light direction (camera space), w = scene ambient strength
+    float4 gOrbFill;    // xyz = fill point-light direction (camera space), w = unused
+    float4 gOrbRot0;    // 3x3 bead roll orientation, camera space (rows)
+    float4 gOrbRot1;
+    float4 gOrbRot2;
 };
 
-// Analytic studio environment seen in the spherical glass reflection.
-// R is a reflection direction in camera space (+y up, +z toward camera).
-float3 SampleStudio(float3 R) {
-    // Soft studio ambient: bright ceiling, dark floor; gives the sphere real volume.
-    float3 amb = lerp(float3(0.004, 0.008, 0.020), float3(0.08, 0.12, 0.20),
-                      saturate(0.5 + 0.5 * R.y));
+// Camera-space direction -> bead body space (only the embedded galaxy rotates with rolling)
+float3 BeadSpace(float3 v) {
+    return float3(dot(gOrbRot0.xyz, v), dot(gOrbRot1.xyz, v), dot(gOrbRot2.xyz, v));
+}
 
-    // Key: tall narrow softbox -> curves into a soft elongated arc along the sphere
-    float3 k = normalize(gOrbKey.xyz);
-    float3 kup = abs(k.y) > 0.95 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
-    float3 ku = normalize(cross(kup, k));
-    float3 kv = cross(k, ku);
-    float2 sp = float2(dot(R, ku), dot(R, kv));
-    float box = exp(-sp.x * sp.x / (2.0 * 0.075 * 0.075))
-              * smoothstep(0.42, 0.10, abs(sp.y))
-              * smoothstep(0.35, 0.85, dot(R, k));
+// Room environment reflected by the glass: cool ceiling, warm floor bounce, side window.
+// Matches the PaperSpace 3D scene ambient backdrop.
+float3 SampleAmbient(float3 R) {
+    float3 base = lerp(float3(0.008, 0.012, 0.024), float3(0.045, 0.060, 0.085),
+                       saturate(0.5 + 0.5 * R.y));
+    float warm = smoothstep(0.25, 0.95, -R.y) * 0.045;
+    float side = smoothstep(0.35, 0.95, abs(R.x)) * smoothstep(-0.2, 0.6, R.z) * 0.05;
+    return base + float3(0.08, 0.06, 0.05) * warm + float3(0.04, 0.10, 0.09) * side;
+}
 
-    // Fill: weaker, thinner cool strip
-    float3 f = normalize(gOrbFill.xyz);
-    float3 fup = abs(f.y) > 0.95 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
-    float3 fu = normalize(cross(fup, f));
-    float3 fv = cross(f, fu);
-    float2 fp = float2(dot(R, fu), dot(R, fv));
-    float strip = exp(-fp.x * fp.x / (2.0 * 0.045 * 0.045))
-                * smoothstep(0.30, 0.08, abs(fp.y))
-                * smoothstep(0.45, 0.88, dot(R, f));
-
-    return amb
-         + float3(1.00, 0.97, 0.92) * box * gOrbKey.w
-         + float3(0.75, 0.86, 1.00) * strip * gOrbFill.w;
+// Analytic point-light specular disc: small and hard, only the core clips to white.
+// radius ~0.15-0.18 rad, feather ~0.025 rad -> ~11% of bead diameter, matching the reference frame.
+float3 SpecPoint(float3 R, float3 L, float radius, float feather, float3 radiance) {
+    float ang = acos(saturate(dot(R, normalize(L))));
+    float core = 1.0 - smoothstep(radius - feather, radius + feather, ang);
+    return radiance * core;
 }
 
 float3 hash33(float3 p) {
@@ -125,10 +136,60 @@ float brightStar(float3 p, float scale, float density, float3 seed) {
     if (h.z > density) return 0.0;
     float3 d = g - (cell + 0.20 + 0.60 * h);
     float r = length(d);
-    float core = smoothstep(0.10, 0.0, r);
-    float spikes = (smoothstep(0.030, 0.0, abs(d.x)) + smoothstep(0.030, 0.0, abs(d.y)))
-                 * smoothstep(0.42, 0.0, r) * 0.18;
-    return core + spikes;
+    float core = smoothstep(0.09, 0.0, r);
+    float bloom = exp(-r * r * 14.0) * 0.35;   // high-threshold halo: only bright stars bleed
+    float spikes = (smoothstep(0.025, 0.0, abs(d.x)) + smoothstep(0.025, 0.0, abs(d.y)))
+                 * smoothstep(0.36, 0.0, r) * step(0.55, h.x) * 0.35;
+    return core + bloom + spikes;
+}
+
+// Drawn-glass ribbons: broad cobalt-blue and orange-red/violet bands swept by two
+// domain-warped fbm fields, plus thin iso-contour threads and golden arcs.
+// Refraction along the sphere chord compresses and stretches them into rim arcs.
+float3 Filaments(float3 q, float3 tint) {
+    float w1 = (fbm3(q * 1.55 + 2.3) - 0.5) * 0.42;
+    float w2 = (fbm3(q * 3.10 + float3(w1 * 2.4, -w1 * 1.8, w1 * 2.0) + 7.1) - 0.5) * 0.16;
+    float3 axis = normalize(float3(0.28, 0.88, 0.38));
+    float3 tang = normalize(cross(axis, float3(0.0, 0.0, 1.0)));
+    float lat = dot(q, axis) + w1 + w2;
+    float lon = dot(q, tang);
+
+    float bd = (lat - 0.26) * 6.0;
+    float wd = (lat + 0.12) * 6.5;
+    float blueBand = exp(-bd * bd);
+    float warmBand = exp(-wd * wd);
+    float hue = 0.5 + 0.5 * sin(lon * 2.2 + w1 * 3.0 + 0.6);
+    float3 warm = lerp(float3(1.00, 0.30, 0.12), float3(0.66, 0.18, 0.76), smoothstep(0.35, 0.75, hue));
+    float3 col = float3(0.08, 0.34, 1.00) * blueBand * 1.15 * tint
+               + warm * warmBand * 1.55;
+
+    float field = fbm3(q * 2.6 + float3(w1, w2, w1 - w2) * 3.0 + 1.3);
+    float thr = smoothstep(0.014, 0.0, abs(field - 0.44)) * 0.26
+              + smoothstep(0.012, 0.0, abs(field - 0.62)) * 0.20;
+    col += float3(0.72, 0.88, 1.00) * thr * tint;
+
+    float3 nA = normalize(float3( 0.22, 0.80, 0.55));
+    float3 nB = normalize(float3(-0.48, 0.58, 0.65));
+    float arcs = smoothstep(0.012, 0.0, abs(dot(q, nA) - 0.12)) * 0.85
+               + smoothstep(0.010, 0.0, abs(dot(q, nB) + 0.08)) * 0.65;
+    col += float3(1.00, 0.85, 0.42) * arcs * (0.45 + 0.55 * warmBand);
+    return col;
+}
+
+// Thousands of silver mica specks + sparse gold flakes suspended in the glass;
+// illumination comes from the room light (not self-emissive) and twinkles per speck.
+float3 Glitter(float3 q, float3 N, float anim) {
+    float3 g = q * 30.0 + 5.7;    // ~27000 cells, ~23000 specks at density 0.85
+    float3 cell = floor(g);
+    float3 h = hash33(cell);
+    if (h.z > 0.85) return 0.0;
+    float3 d = g - (cell + 0.15 + 0.70 * h);
+    float size = lerp(0.09, 0.30, h.x * h.x);
+    float speck = smoothstep(size, 0.0, length(d));
+    float lit = pow(saturate(dot(N, normalize(float3(-0.20, 0.70, 0.68)))), 1.0);
+    float twinkle = 0.40 + 0.60 * pow(0.5 + 0.5 * sin(anim * (1.3 + 3.2 * h.y) + h.x * 6.283), 3.0);
+    float3 col = lerp(float3(0.92, 0.96, 1.00), float3(1.00, 0.80, 0.36), step(0.82, h.y));
+    return col * speck * (0.30 + 1.30 * lit) * twinkle;
 }
 
 float4 PSOrb(VSOut i) : SV_TARGET {
@@ -144,74 +205,64 @@ float4 PSOrb(VSOut i) : SV_TARGET {
 
     float z = sqrt(max(0.0, 1.0 - r2));
     float3 N = normalize(float3(p.x, -p.y, z));
-
-    // Interior galaxy is seen through the refracting sphere, then rotates.
     float3 V = float3(0.0, 0.0, 1.0);
-    float3 T = refract(-V, N, 1.0 / 1.52);       // air -> glass (n = 1.52)
-    float3 qDir = normalize(lerp(N, -T, 0.55));  // lens-bent interior view ray
-    float a = gOrbParam.x;
-    float ca = cos(a), sa = sin(a);
-    float3 q = float3(qDir.x * ca - qDir.z * sa, qDir.y, qDir.x * sa + qDir.z * ca);
-    float tilt = 0.42, ct = cos(tilt), st = sin(tilt);
-    q = float3(q.x, q.y * ct - q.z * st, q.y * st + q.z * ct);
+    float3 I = -V;
+    float NoV = saturate(dot(N, V));
 
-    float3 axis = normalize(float3(0.34, 0.86, 0.38));
-    float3 tang = normalize(cross(axis, float3(0.0, 0.0, 1.0)));
-    float lat = dot(q, axis);
-    float lon = dot(q, tang);
-    float warp = (fbm3(q * 3.4 + 4.1) - 0.5) * 0.30
-               + (fbm3(q * 7.8 + 9.3) - 0.5) * 0.10;
-    float bandD = lat - 0.06 + warp;
-    float band = exp(-bandD * bandD * 15.0);
-    float bandWide = exp(-bandD * bandD * 4.5);
-    float cloud = fbm3(q * 9.0 + 3.0);
+    // 1. Two refractions: air -> glass -> air along the sphere chord
+    const float nGlass = 1.52;
+    float3 T1 = refract(I, N, 1.0 / nGlass);
+    float cosI = saturate(-dot(N, T1));
+    float pathLen = 2.0 * cosI;             // chord length inside the sphere
+    float3 P2 = N + T1 * pathLen;           // exit point on the unit sphere
+    float3 T2 = refract(T1, -P2, nGlass);   // glass -> air (zero on TIR)
+    float sinOut = nGlass * sqrt(max(0.0, 1.0 - cosI * cosI));
+    float tir = smoothstep(0.96, 1.04, sinOut);   // total internal reflection band
+    float3 T2s = length(T2) > 0.001 ? normalize(T2) : normalize(reflect(T1, -P2));
 
-    float hue = 0.5 + 0.5 * sin(lon * 3.1 + fbm3(q * 4.0) * 3.0 + 0.8);
-    float3 neb = lerp(float3(0.08, 0.28, 0.92), float3(0.12, 0.72, 0.95), smoothstep(0.00, 0.45, hue));
-    neb = lerp(neb, float3(0.55, 0.20, 0.88), smoothstep(0.45, 0.72, hue));
-    neb = lerp(neb, float3(1.00, 0.38, 0.14), smoothstep(0.72, 0.92, hue));
-    neb = lerp(neb, float3(1.00, 0.80, 0.32), smoothstep(0.92, 1.00, hue));
+    // 2. Beer-Lambert absorption in deep navy solid glass (surface tone ~#0a1a3a)
+    float3 absorb = exp(-float3(0.50, 0.30, 0.12) * pathLen);
+    float3 deep = float3(0.003, 0.009, 0.032);
 
-    // Drawn-glass orbital trails sweeping across the bead
-    float3 nA = normalize(float3( 0.24, 0.82, 0.51));
-    float3 nB = normalize(float3(-0.45, 0.62, 0.64));
-    float3 nC = normalize(float3( 0.62, 0.28, 0.73));
-    float arcs = smoothstep(0.010, 0.0, abs(dot(q, nA) - 0.14)) * 0.55
-               + smoothstep(0.008, 0.0, abs(dot(q, nB) + 0.06)) * 0.42
-               + smoothstep(0.007, 0.0, abs(dot(q, nC) - 0.22)) * 0.35;
-    float3 arcCol = lerp(float3(0.75, 0.88, 1.0), float3(1.0, 0.82, 0.48), saturate(hue));
+    // Interior follows physical rolling only (no idle spin); two depths give real parallax
+    const float tilt = 0.42, ct = cos(tilt), st = sin(tilt);
+    float3 qIn = BeadSpace(normalize(-T1));
+    qIn = float3(qIn.x, qIn.y * ct - qIn.z * st, qIn.y * st + qIn.z * ct);
+    float3 qOut = BeadSpace(T2s);
+    qOut = float3(qOut.x, qOut.y * ct - qOut.z * st, qOut.y * st + qOut.z * ct);
 
-    float dust = starLayer(q, 46.0, 0.55, 0.20, float3(0.0, 0.0, 0.0))
-               + starLayer(q, 78.0, 0.45, 0.18, float3(0.37, 0.11, 0.29)) * 0.70
-               + starLayer(q, 118.0, 0.48, 0.16, float3(3.1, 1.9, 0.7)) * 0.55;
-    float bigStars = brightStar(q, 15.0, 0.30, float3(1.7, 0.9, 2.3));
-    float goldFoil = starLayer(q, 26.0, 0.16, 0.28, float3(2.7, 4.1, 1.3));
-    dust *= 0.45 + 1.15 * bandWide;
+    // Interior is lit by the room environment, not self-emissive: inside the dark furnace
+    // it goes nearly black while the two specular discs remain (as in the source video).
+    float envStrength = gOrbKey.w;
+    float envWrap = saturate(0.5 + 0.5 * dot(N, normalize(float3(-0.50, 0.45, 0.74))));
+    float envLight = envStrength * (0.14 + 0.86 * envWrap);
 
-    float3 deep = lerp(float3(0.006, 0.012, 0.040), float3(0.020, 0.038, 0.105),
-                       saturate(0.5 + 0.5 * N.y));
-    float3 tint = lerp(float3(0.75, 0.88, 1.0), gOrbTint.rgb, 0.40);
-    float3 col = deep
-               + neb * band * (0.72 + 0.48 * cloud) * tint
-               + neb * bandWide * 0.10
-               + arcCol * arcs * (0.20 + 0.80 * bandWide) * tint
-               + float3(0.92, 0.96, 1.0) * dust * (0.45 + 1.05 * bandWide)
-               + float3(1.0, 1.0, 1.0) * bigStars * 1.35
-               + float3(1.0, 0.78, 0.34) * goldFoil * 1.10;
+    float3 tint = lerp(float3(0.85, 0.94, 1.0), gOrbTint.rgb, 0.26);
+    float3 fil = Filaments(qIn, tint) * 0.68 + Filaments(qOut, tint) * 0.46;
+    float3 glit = Glitter(qIn, N, gOrbParam.w) * 0.68
+                + Glitter(qOut, N, gOrbParam.w + 1.7) * 0.46;
 
-    // Physical glass: Schlick Fresnel (n=1.52 -> F0=0.04), front-surface
-    // studio softbox reflection + dimmer inner-surface reflection. No painted circles.
-    float NoV = max(dot(N, V), 0.0);
+    float3 col = (deep + fil * absorb * 1.55 + glit * absorb * 4.20) * envLight;
+    col += SampleAmbient(T2s) * 0.30 * envStrength;
+
+    // Dark rim; bright edges come from compressed filaments and the room caustic below
+    float rimDark = smoothstep(0.52, 0.98, r2);
+    col *= (1.0 - 0.45 * rimDark) * (1.0 - 0.40 * tir);
+
+    // Thick-glass edge refraction of the room light: fixed cyan-green caustic on the right,
+    // warm bounce on the left; never spins with the bead interior.
+    float rimBand = smoothstep(0.68, 0.93, r2) * (1.0 - smoothstep(0.97, 1.0, r2));
+    float rightCaustic = smoothstep(0.25, 0.90, p.x) * smoothstep(-0.60, 0.40, p.y);
+    float leftWarm = smoothstep(0.25, 0.90, -p.x) * smoothstep(-0.50, 0.40, p.y);
+    col += (float3(0.18, 0.68, 0.50) * rightCaustic * 0.55
+          + float3(0.62, 0.48, 0.20) * leftWarm * 0.22) * rimBand * envStrength;
+
+    // Two small hard point-light discs: both near-white (lower one with a faint cyan edge)
+    float3 R = reflect(I, N);
     float F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
-    float3 R = reflect(-V, N);
-    float3 frontRefl = SampleStudio(R) * F;
-    float3 backRefl  = SampleStudio(normalize(float3(-R.x * 0.55, R.y * 0.55, R.z))) * (F * 0.06);
-
-    // Total internal reflection dark ring near the silhouette + mild dispersive rim
-    float rimDark = smoothstep(0.74, 0.96, r2);
-    col *= 1.0 - 0.32 * rimDark;
-    col += frontRefl + backRefl
-         + float3(0.35, 0.62, 1.0) * pow(1.0 - NoV, 4.0) * 0.32;
+    col += SampleAmbient(R) * F;
+    col += SpecPoint(R, gOrbKey.xyz,  0.180, 0.026, float3(1.00, 0.99, 0.97) * 1.55)
+         + SpecPoint(R, gOrbFill.xyz, 0.145, 0.022, float3(0.92, 1.00, 0.96) * 1.45);
 
     float edge = smoothstep(1.0, 0.94, r2);
     return float4(col, edge);
@@ -245,6 +296,14 @@ bool Renderer::CreatePipeline() {
              err ? static_cast<const char*>(err->GetBufferPointer()) : "");
         return false;
     }
+    ComPtr<ID3DBlob> backdropBlob;
+    hr = D3DCompile(kShaderSrc, strlen(kShaderSrc), "paperspace.hlsl", nullptr, nullptr,
+                    "PSBackdrop", "ps_5_0", 0, 0, &backdropBlob, &err);
+    if (FAILED(hr)) {
+        Logf(L"PSBackdrop compile failed hr=0x%08X: %S", static_cast<unsigned>(hr),
+             err ? static_cast<const char*>(err->GetBufferPointer()) : "");
+        return false;
+    }
 
     hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs_);
     if (FAILED(hr)) { LogHr(L"CreateVertexShader", hr); return false; }
@@ -252,6 +311,8 @@ bool Renderer::CreatePipeline() {
     if (FAILED(hr)) { LogHr(L"CreatePixelShader", hr); return false; }
     hr = device_->CreatePixelShader(orbBlob->GetBufferPointer(), orbBlob->GetBufferSize(), nullptr, &orbPs_);
     if (FAILED(hr)) { LogHr(L"CreatePixelShader(orb)", hr); return false; }
+    hr = device_->CreatePixelShader(backdropBlob->GetBufferPointer(), backdropBlob->GetBufferSize(), nullptr, &backdropPs_);
+    if (FAILED(hr)) { LogHr(L"CreatePixelShader(backdrop)", hr); return false; }
 
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0].BlendEnable = TRUE;
@@ -296,7 +357,7 @@ bool Renderer::CreatePipeline() {
     if (FAILED(hr)) { LogHr(L"CreateBuffer(CB)", hr); return false; }
 
     D3D11_BUFFER_DESC obd{};
-    obd.ByteWidth      = sizeof(float) * 16;  // 4 x float4 (tint + param + key + fill)
+    obd.ByteWidth      = sizeof(float) * 28;  // 7 x float4 (tint + param + key + fill + roll 3x3)
     obd.Usage          = D3D11_USAGE_DYNAMIC;
     obd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
     obd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -447,6 +508,7 @@ void Renderer::Shutdown() {
     sampler_.Reset();
     layout_.Reset();
     orbPs_.Reset();
+    backdropPs_.Reset();
     ps_.Reset();
     vs_.Reset();
     dsNone_.Reset();
@@ -468,9 +530,8 @@ void Renderer::UploadMatrix(const XMFLOAT4X4& m) {
 }
 
 void Renderer::SetViewProj(const XMMATRIX& viewProj) {
-    XMFLOAT4X4 m;
-    XMStoreFloat4x4(&m, viewProj);
-    UploadMatrix(m);
+    XMStoreFloat4x4(&viewProj_, viewProj);
+    UploadMatrix(viewProj_);
 }
 
 void Renderer::DrawCrosshair(float halfLenPx, float thicknessPx) {
@@ -519,6 +580,17 @@ void Renderer::BeginFrame(const float clearRgba[4]) {
     context_->VSSetConstantBuffers(0, 1, &cb);
     ID3D11SamplerState* samp = sampler_.Get();
     context_->PSSetSamplers(0, 1, &samp);
+
+    // Scene ambient light: room gradient backdrop in NDC, no depth write, then restore viewProj.
+    XMFLOAT4X4 id;
+    XMStoreFloat4x4(&id, XMMatrixIdentity());
+    UploadMatrix(id);
+    context_->PSSetShader(backdropPs_.Get(), nullptr, 0);
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const XMFLOAT3 full[4] = {{-1.0f, 1.0f, 0.5f}, {1.0f, 1.0f, 0.5f},
+                              {1.0f, -1.0f, 0.5f}, {-1.0f, -1.0f, 0.5f}};
+    DrawQuad(full, nullptr, white);   // restores ps_ / blend / depth state
+    UploadMatrix(viewProj_);
 }
 
 void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4]) {
@@ -547,13 +619,16 @@ void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv
     context_->Draw(6, 0);
 }
 
-void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], float spin, float pulse, bool halo,
-                            const float keyL[3], const float fillL[3]) {
-    const float params[16] = {
+void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], const XMFLOAT4 roll[3],
+                            float pulse, float animTime, bool halo, const float keyL[3], const float fillL[3]) {
+    const float params[28] = {
         rgba[0], rgba[1], rgba[2], 1.0f,
-        spin, halo ? 1.0f : 0.0f, pulse, 0.0f,
-        keyL[0], keyL[1], keyL[2], 2.8f,    // key softbox radiance
-        fillL[0], fillL[1], fillL[2], 1.0f  // fill strip radiance
+        0.0f, halo ? 1.0f : 0.0f, pulse, animTime,
+        keyL[0], keyL[1], keyL[2], 1.0f,    // key light dir + scene ambient strength
+        fillL[0], fillL[1], fillL[2], 0.0f, // fill light dir
+        roll[0].x, roll[0].y, roll[0].z, 0.0f,
+        roll[1].x, roll[1].y, roll[1].z, 0.0f,
+        roll[2].x, roll[2].y, roll[2].z, 0.0f
     };
     D3D11_MAPPED_SUBRESOURCE cbMap{};
     if (FAILED(context_->Map(orbCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) return;
