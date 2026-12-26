@@ -1544,23 +1544,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         for (const Card& c : g_scene.Cards()) if (c.hover <= 0.02f) drawCard(c);
         for (const Card& c : g_scene.Cards()) if (c.hover >  0.02f) drawCard(c);
 
-        // 模型实体（第二实体）：面向相机的发光菱形标记 + 指向目标卡的射线；颜色 = owner（本地青蓝/云端紫/无主灰）
+        // 模型实体（第二实体）：自转玻璃珠 + 呼吸光晕 + 指向目标卡的射线；颜色 = owner（本地青蓝/云端紫/无主灰）
         {
             const XMVECTOR vRight = XMVectorSet(cosf(cam.yaw), 0.0f, -sinf(cam.yaw), 0.0f);
             const float sp = sinf(cam.pitch), cp = cosf(cam.pitch);
             const XMVECTOR vUp = XMVectorSet(-sinf(cam.yaw) * sp, cp, -cosf(cam.yaw) * sp, 0.0f);
             const XMVECTOR vTowardCam = XMVectorNegate(XMVector3Normalize(LookDir(cam.yaw, cam.pitch)));
 
-            auto drawDiamond = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float towardCam) {
-                const XMVECTOR c = XMVectorAdd(XMLoadFloat3(&ctr), XMVectorScale(vTowardCam, towardCam));
-                const XMVECTOR da = XMVectorScale(XMVector3Normalize(XMVectorAdd(vRight, vUp)), half);
-                const XMVECTOR db = XMVectorScale(XMVector3Normalize(XMVectorSubtract(vRight, vUp)), half);
+            auto drawOrb = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float spin, float pulse, bool halo) {
+                const XMVECTOR c = XMVectorAdd(XMLoadFloat3(&ctr), XMVectorScale(vTowardCam, 0.010f));
+                const XMVECTOR vr = XMVectorScale(vRight, half);
+                const XMVECTOR vu = XMVectorScale(vUp, half);
                 XMFLOAT3 q[4];
-                XMStoreFloat3(&q[0], XMVectorAdd(c, db));   // 上
-                XMStoreFloat3(&q[1], XMVectorAdd(c, da));   // 右
-                XMStoreFloat3(&q[2], XMVectorSubtract(c, db));   // 下
-                XMStoreFloat3(&q[3], XMVectorSubtract(c, da));   // 左
-                g_renderer.DrawQuad(q, nullptr, rgba);
+                XMStoreFloat3(&q[0], XMVectorAdd(XMVectorSubtract(c, vr), vu));  // 左上
+                XMStoreFloat3(&q[1], XMVectorAdd(XMVectorAdd(c, vr), vu));       // 右上
+                XMStoreFloat3(&q[2], XMVectorSubtract(XMVectorAdd(c, vr), vu));  // 右下
+                XMStoreFloat3(&q[3], XMVectorSubtract(XMVectorSubtract(c, vr), vu));  // 左下
+                g_renderer.DrawGlassOrb(q, rgba, spin, pulse, halo);
             };
 
             // 指向射线 = 真实拾取：终点是 Interactor 里同一条 Pick 的命中点（遮挡时自然打到前面那张卡）。
@@ -1591,19 +1591,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
             const float pulseSpeed = (g_entity.moving || modelState.dragging) ? 10.0f : (modelState.hover >= 0 ? 6.0f : 4.0f);
             const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * pulseSpeed);
-            const float halo[4] = {entityCol[0] * 0.30f, entityCol[1] * 0.30f, entityCol[2] * 0.30f, 1.0f};
+            const float spin = g_entity.animTime * 1.35f;   // 玻璃珠自转（内部星核/流纹随角度旋转，高光固定）
             const float core[4] = {entityCol[0], entityCol[1], entityCol[2], 1.0f};
-            const float inner[4] = {0.94f, 0.98f, 1.0f, 1.0f};
-            drawDiamond(g_entity.pos, 0.100f + 0.014f * pulse, halo, 0.004f);   // 外圈光晕
-            drawDiamond(g_entity.pos, 0.060f, core, 0.008f);                    // 本体
-            drawDiamond(g_entity.pos, 0.024f, inner, 0.013f);                   // 中心亮点
-
-            // 两侧小翼（让它一眼区别于用户的魔方主体）
-            XMFLOAT3 lp, rp;
-            XMStoreFloat3(&lp, XMVectorAdd(XMVectorSubtract(XMLoadFloat3(&g_entity.pos), XMVectorScale(vRight, 0.125f)), XMVectorScale(vUp, 0.010f)));
-            XMStoreFloat3(&rp, XMVectorAdd(XMVectorAdd(XMLoadFloat3(&g_entity.pos), XMVectorScale(vRight, 0.125f)), XMVectorScale(vUp, 0.010f)));
-            drawDiamond(lp, 0.022f, core, 0.006f);
-            drawDiamond(rp, 0.022f, core, 0.006f);
+            drawOrb(g_entity.pos, 0.145f + 0.010f * pulse, core, spin, pulse, true);   // 呼吸光晕
+            drawOrb(g_entity.pos, 0.080f, core, spin, pulse, false);                   // 自转玻璃珠本体
         }
 
         // 主体（第三人称才画）：自动转动的 3 阶魔方，位置 = 主体位置

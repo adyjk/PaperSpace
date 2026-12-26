@@ -22,6 +22,9 @@ public:
     // 画一张卡片。corners 顺序：左上、右上、右下、左下（世界坐标，单位米）。
     // srv 非空：采样该纹理并乘 rgba；srv 为空：纯色填充。
     void DrawQuad(const DirectX::XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4]);
+    // 自转玻璃珠（模型实体）：程序化球面折射/菲涅尔/双高光 + 内部旋转星核 + 呼吸光晕
+    // corners 顺序同 DrawQuad：左上、右上、右下、左下；spin 为自转角（弧度）
+    void DrawGlassOrb(const DirectX::XMFLOAT3 corners[4], const float rgba[4], float spin, float pulse, bool halo);
     // 屏幕中心十字准星（NDC 空间，必须在 EndFrame 前、最后调用；会改写 CB 为 identity）
     void DrawCrosshair(float halfLenPx, float thicknessPx);
     void EndFrame();
@@ -53,10 +56,13 @@ private:
 
     ComPtr<ID3D11VertexShader>     vs_;
     ComPtr<ID3D11PixelShader>      ps_;
+    ComPtr<ID3D11PixelShader>      orbPs_;     // 玻璃珠专用像素着色器
     ComPtr<ID3D11InputLayout>      layout_;
     ComPtr<ID3D11SamplerState>     sampler_;
     ComPtr<ID3D11RasterizerState>  raster_;
+    ComPtr<ID3D11BlendState>       blendAlpha_;
     ComPtr<ID3D11Buffer>           cb_;        // b0: row_major float4x4 viewProj
+    ComPtr<ID3D11Buffer>           orbCb_;     // b1: float4 tint + float4 param(spin,halo,pulse,0)
     ComPtr<ID3D11Buffer>           vb_;        // 动态，每 quad 6 顶点
     ComPtr<ID3D11Texture2D>        whiteTex_;
     ComPtr<ID3D11ShaderResourceView> whiteSrv_;

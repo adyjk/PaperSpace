@@ -37,6 +37,46 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float3 c = gTex.Sample(gSamp, i.uv).rgb * i.color.rgb;
     return float4(c, 1.0f);
 }
+
+cbuffer OrbParams : register(b1) {
+    float4 gOrbTint;    // rgb = owner color
+    float4 gOrbParam;   // x = spin angle, y = halo mode (0/1), z = pulse, w = unused
+};
+
+float4 PSOrb(VSOut i) : SV_TARGET {
+    float2 p = i.uv * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+
+    if (gOrbParam.y > 0.5) {
+        float glow = pow(max(0.0, 1.0 - r2), 2.4);
+        return float4(gOrbTint.rgb * 1.30, glow * (0.30 + 0.12 * gOrbParam.z));
+    }
+
+    float z = sqrt(max(0.0, 1.0 - r2));
+    float3 N = normalize(float3(p.x, -p.y, z));
+    float a = gOrbParam.x;
+    float ca = cos(a), sa = sin(a);
+    float3 q = float3(N.x * ca - N.z * sa, N.y, N.x * sa + N.z * ca);
+    float ang = atan2(q.y, q.x);
+    float swirl = 0.5 + 0.5 * sin(ang * 3.0 + q.z * 7.0 + a * 1.7);
+    float vein  = 0.5 + 0.5 * sin(q.y * 14.0 + sin(q.x * 5.0 + a) * 1.6);
+    float core  = pow(max(0.0, 1.0 - r2 * 2.6), 2.2);
+    float fres  = pow(1.0 - z, 2.5);
+    float3 env  = lerp(float3(0.05, 0.08, 0.14), float3(0.40, 0.56, 0.78), saturate(0.5 + 0.5 * N.y));
+    float3 glass = env * 0.42
+                 + gOrbTint.rgb * (0.16 + 0.30 * swirl + 0.12 * vein)
+                 + gOrbTint.rgb * core * 0.95
+                 + gOrbTint.rgb * fres * 1.55;
+    float3 V  = float3(0.0, 0.0, 1.0);
+    float3 L1 = normalize(float3(-0.42, 0.62, 0.78));
+    float3 L2 = normalize(float3( 0.62, -0.30, 0.60));
+    float s1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 56.0);
+    float s2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 22.0);
+    glass += float3(1.0, 1.0, 1.0) * s1 * 1.45 + gOrbTint.rgb * s2 * 0.55;
+    float edge = smoothstep(1.0, 0.90, r2);
+    return float4(glass, edge * (0.82 + 0.18 * fres));
+}
 )";
 
 }  // namespace
@@ -58,11 +98,33 @@ bool Renderer::CreatePipeline() {
              err ? static_cast<const char*>(err->GetBufferPointer()) : "");
         return false;
     }
+    ComPtr<ID3DBlob> orbBlob;
+    hr = D3DCompile(kShaderSrc, strlen(kShaderSrc), "paperspace.hlsl", nullptr, nullptr,
+                    "PSOrb", "ps_5_0", 0, 0, &orbBlob, &err);
+    if (FAILED(hr)) {
+        Logf(L"PSOrb compile failed hr=0x%08X: %S", static_cast<unsigned>(hr),
+             err ? static_cast<const char*>(err->GetBufferPointer()) : "");
+        return false;
+    }
 
     hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs_);
     if (FAILED(hr)) { LogHr(L"CreateVertexShader", hr); return false; }
     hr = device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps_);
     if (FAILED(hr)) { LogHr(L"CreatePixelShader", hr); return false; }
+    hr = device_->CreatePixelShader(orbBlob->GetBufferPointer(), orbBlob->GetBufferSize(), nullptr, &orbPs_);
+    if (FAILED(hr)) { LogHr(L"CreatePixelShader(orb)", hr); return false; }
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = device_->CreateBlendState(&bd, &blendAlpha_);
+    if (FAILED(hr)) { LogHr(L"CreateBlendState(alpha)", hr); return false; }
 
     const D3D11_INPUT_ELEMENT_DESC il[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, offsetof(Vertex, x), D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -93,6 +155,14 @@ bool Renderer::CreatePipeline() {
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     hr = device_->CreateBuffer(&cbd, nullptr, &cb_);
     if (FAILED(hr)) { LogHr(L"CreateBuffer(CB)", hr); return false; }
+
+    D3D11_BUFFER_DESC obd{};
+    obd.ByteWidth      = sizeof(float) * 8;   // 2 x float4 (tint + param)
+    obd.Usage          = D3D11_USAGE_DYNAMIC;
+    obd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+    obd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = device_->CreateBuffer(&obd, nullptr, &orbCb_);
+    if (FAILED(hr)) { LogHr(L"CreateBuffer(OrbCB)", hr); return false; }
 
     D3D11_BUFFER_DESC vbd{};
     vbd.ByteWidth = sizeof(Vertex) * 6;
@@ -231,10 +301,13 @@ void Renderer::Shutdown() {
     whiteSrv_.Reset();
     whiteTex_.Reset();
     vb_.Reset();
+    orbCb_.Reset();
     cb_.Reset();
+    blendAlpha_.Reset();
     raster_.Reset();
     sampler_.Reset();
     layout_.Reset();
+    orbPs_.Reset();
     ps_.Reset();
     vs_.Reset();
     dsNone_.Reset();
@@ -333,6 +406,42 @@ void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv
     ID3D11ShaderResourceView* view = srv ? srv : whiteSrv_.Get();
     context_->PSSetShaderResources(0, 1, &view);
     context_->Draw(6, 0);
+}
+
+void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], float spin, float pulse, bool halo) {
+    const float params[8] = {rgba[0], rgba[1], rgba[2], 1.0f, spin, halo ? 1.0f : 0.0f, pulse, 0.0f};
+    D3D11_MAPPED_SUBRESOURCE cbMap{};
+    if (FAILED(context_->Map(orbCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) return;
+    memcpy(cbMap.pData, params, sizeof(params));
+    context_->Unmap(orbCb_.Get(), 0);
+    ID3D11Buffer* orbCb = orbCb_.Get();
+    context_->PSSetConstantBuffers(1, 1, &orbCb);
+
+    static const float kU[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+    static const float kV[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    static const int   kIdx[6] = {0, 1, 2, 0, 2, 3};
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(vb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    auto* verts = static_cast<Vertex*>(mapped.pData);
+    for (int i = 0; i < 6; ++i) {
+        const int c = kIdx[i];
+        Vertex& v = verts[i];
+        v.x = corners[c].x; v.y = corners[c].y; v.z = corners[c].z;
+        v.u = kU[c]; v.v = kV[c];
+        v.r = rgba[0]; v.g = rgba[1]; v.b = rgba[2]; v.a = 1.0f;
+    }
+    context_->Unmap(vb_.Get(), 0);
+
+    const UINT stride = sizeof(Vertex), offset = 0;
+    ID3D11Buffer* vb = vb_.Get();
+    context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    context_->OMSetBlendState(blendAlpha_.Get(), nullptr, 0xFFFFFFFF);
+    context_->OMSetDepthStencilState(dsNone_.Get(), 0);
+    context_->PSSetShader(orbPs_.Get(), nullptr, 0);
+    context_->Draw(6, 0);
+    context_->PSSetShader(ps_.Get(), nullptr, 0);
+    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context_->OMSetDepthStencilState(dsDepth_.Get(), 0);
 }
 
 void Renderer::EndFrame() {
