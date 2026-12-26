@@ -1564,10 +1564,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
             const float pulseSpeed = (g_entity.moving || modelState.dragging) ? 10.0f : (modelState.hover >= 0 ? 6.0f : 4.0f);
             const float pulse = 0.5f + 0.5f * sinf(g_entity.animTime * pulseSpeed);
-            const float spin = g_entity.animTime * 1.35f;   // 玻璃珠自转（内部星核/流纹随角度旋转，高光固定）
+            const float spin = g_entity.animTime * 0.55f;   // 珠内星河缓慢自转，玻璃高光与边缘固定
             const float core[4] = {entityCol[0], entityCol[1], entityCol[2], 1.0f};
-            drawOrb(g_entity.pos, 0.145f + 0.010f * pulse, core, spin, pulse, true);   // 呼吸光晕
-            drawOrb(g_entity.pos, 0.080f, core, spin, pulse, false);                   // 自转玻璃珠本体
+            drawOrb(g_entity.pos, 0.155f + 0.010f * pulse, core, spin, pulse, true);   // 呼吸深空光晕
+            drawOrb(g_entity.pos, 0.092f, core, spin, pulse, false);                   // 宇宙玻璃珠本体
         }
 
         // 主体（第三人称才画）：自动转动的 3 阶魔方，位置 = 主体位置

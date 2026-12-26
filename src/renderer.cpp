@@ -39,9 +39,63 @@ float4 PSMain(VSOut i) : SV_TARGET {
 }
 
 cbuffer OrbParams : register(b1) {
-    float4 gOrbTint;    // rgb = owner color
+    float4 gOrbTint;    // rgb = owner color (only tints nebula / rim, never the deep sky)
     float4 gOrbParam;   // x = spin angle, y = halo mode (0/1), z = pulse, w = unused
 };
+
+float3 hash33(float3 p) {
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.xxy + p.yxx) * p.zyx);
+}
+
+float vnoise(float3 x) {
+    float3 i = floor(x), f = frac(x);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash33(i + float3(0.0, 0.0, 0.0)).x;
+    float n100 = hash33(i + float3(1.0, 0.0, 0.0)).x;
+    float n010 = hash33(i + float3(0.0, 1.0, 0.0)).x;
+    float n110 = hash33(i + float3(1.0, 1.0, 0.0)).x;
+    float n001 = hash33(i + float3(0.0, 0.0, 1.0)).x;
+    float n101 = hash33(i + float3(1.0, 0.0, 1.0)).x;
+    float n011 = hash33(i + float3(0.0, 1.0, 1.0)).x;
+    float n111 = hash33(i + float3(1.0, 1.0, 1.0)).x;
+    return lerp(lerp(lerp(n000, n100, f.x), lerp(n010, n110, f.x), f.y),
+                lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y), f.z);
+}
+
+float fbm3(float3 p) {
+    float v = 0.0, a = 0.5;
+    for (int k = 0; k < 4; ++k) {
+        v += a * vnoise(p);
+        p = p * 2.03 + 11.7;
+        a *= 0.5;
+    }
+    return v;
+}
+
+// 3D cell starfield embedded inside the glass bead
+float starLayer(float3 p, float scale, float density, float radius, float3 seed) {
+    float3 g = p * scale + seed;
+    float3 cell = floor(g);
+    float3 h = hash33(cell);
+    if (h.z > density) return 0.0;
+    float3 d = g - (cell + 0.15 + 0.70 * h);
+    return smoothstep(radius, 0.0, length(d)) * (0.45 + 0.55 * h.x);
+}
+
+float brightStar(float3 p, float scale, float density, float3 seed) {
+    float3 g = p * scale + seed;
+    float3 cell = floor(g);
+    float3 h = hash33(cell + 17.3);
+    if (h.z > density) return 0.0;
+    float3 d = g - (cell + 0.20 + 0.60 * h);
+    float r = length(d);
+    float core = smoothstep(0.10, 0.0, r);
+    float spikes = (smoothstep(0.030, 0.0, abs(d.x)) + smoothstep(0.030, 0.0, abs(d.y)))
+                 * smoothstep(0.42, 0.0, r) * 0.18;
+    return core + spikes;
+}
 
 float4 PSOrb(VSOut i) : SV_TARGET {
     float2 p = i.uv * 2.0 - 1.0;
@@ -49,33 +103,83 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     if (r2 > 1.0) discard;
 
     if (gOrbParam.y > 0.5) {
-        float glow = pow(max(0.0, 1.0 - r2), 2.4);
-        return float4(gOrbTint.rgb * 1.30, glow * (0.30 + 0.12 * gOrbParam.z));
+        float glow = pow(max(0.0, 1.0 - r2), 2.8);
+        float3 haloCol = lerp(float3(0.16, 0.32, 0.82), gOrbTint.rgb, 0.55);
+        return float4(haloCol, glow * (0.24 + 0.10 * gOrbParam.z));
     }
 
     float z = sqrt(max(0.0, 1.0 - r2));
     float3 N = normalize(float3(p.x, -p.y, z));
+
+    // Interior galaxy rotates; surface highlights and glass rim stay fixed.
     float a = gOrbParam.x;
     float ca = cos(a), sa = sin(a);
     float3 q = float3(N.x * ca - N.z * sa, N.y, N.x * sa + N.z * ca);
-    float ang = atan2(q.y, q.x);
-    float swirl = 0.5 + 0.5 * sin(ang * 3.0 + q.z * 7.0 + a * 1.7);
-    float vein  = 0.5 + 0.5 * sin(q.y * 14.0 + sin(q.x * 5.0 + a) * 1.6);
-    float core  = pow(max(0.0, 1.0 - r2 * 2.6), 2.2);
-    float fres  = pow(1.0 - z, 2.5);
-    float3 env  = lerp(float3(0.05, 0.08, 0.14), float3(0.40, 0.56, 0.78), saturate(0.5 + 0.5 * N.y));
-    float3 glass = env * 0.42
-                 + gOrbTint.rgb * (0.16 + 0.30 * swirl + 0.12 * vein)
-                 + gOrbTint.rgb * core * 0.95
-                 + gOrbTint.rgb * fres * 1.55;
-    float3 V  = float3(0.0, 0.0, 1.0);
-    float3 L1 = normalize(float3(-0.42, 0.62, 0.78));
-    float3 L2 = normalize(float3( 0.62, -0.30, 0.60));
-    float s1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 56.0);
-    float s2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 22.0);
-    glass += float3(1.0, 1.0, 1.0) * s1 * 1.45 + gOrbTint.rgb * s2 * 0.55;
-    float edge = smoothstep(1.0, 0.90, r2);
-    return float4(glass, edge * (0.82 + 0.18 * fres));
+    float tilt = 0.42, ct = cos(tilt), st = sin(tilt);
+    q = float3(q.x, q.y * ct - q.z * st, q.y * st + q.z * ct);
+
+    float3 axis = normalize(float3(0.34, 0.86, 0.38));
+    float3 tang = normalize(cross(axis, float3(0.0, 0.0, 1.0)));
+    float lat = dot(q, axis);
+    float lon = dot(q, tang);
+    float warp = (fbm3(q * 3.4 + 4.1) - 0.5) * 0.30
+               + (fbm3(q * 7.8 + 9.3) - 0.5) * 0.10;
+    float bandD = lat - 0.06 + warp;
+    float band = exp(-bandD * bandD * 15.0);
+    float bandWide = exp(-bandD * bandD * 4.5);
+    float cloud = fbm3(q * 9.0 + 3.0);
+
+    float hue = 0.5 + 0.5 * sin(lon * 3.1 + fbm3(q * 4.0) * 3.0 + 0.8);
+    float3 neb = lerp(float3(0.08, 0.28, 0.92), float3(0.12, 0.72, 0.95), smoothstep(0.00, 0.45, hue));
+    neb = lerp(neb, float3(0.55, 0.20, 0.88), smoothstep(0.45, 0.72, hue));
+    neb = lerp(neb, float3(1.00, 0.38, 0.14), smoothstep(0.72, 0.92, hue));
+    neb = lerp(neb, float3(1.00, 0.80, 0.32), smoothstep(0.92, 1.00, hue));
+
+    // Drawn-glass orbital trails sweeping across the bead
+    float3 nA = normalize(float3( 0.24, 0.82, 0.51));
+    float3 nB = normalize(float3(-0.45, 0.62, 0.64));
+    float3 nC = normalize(float3( 0.62, 0.28, 0.73));
+    float arcs = smoothstep(0.010, 0.0, abs(dot(q, nA) - 0.14)) * 0.55
+               + smoothstep(0.008, 0.0, abs(dot(q, nB) + 0.06)) * 0.42
+               + smoothstep(0.007, 0.0, abs(dot(q, nC) - 0.22)) * 0.35;
+    float3 arcCol = lerp(float3(0.75, 0.88, 1.0), float3(1.0, 0.82, 0.48), saturate(hue));
+
+    float dust = starLayer(q, 46.0, 0.55, 0.20, float3(0.0, 0.0, 0.0))
+               + starLayer(q, 78.0, 0.45, 0.18, float3(0.37, 0.11, 0.29)) * 0.70
+               + starLayer(q, 118.0, 0.48, 0.16, float3(3.1, 1.9, 0.7)) * 0.55;
+    float bigStars = brightStar(q, 15.0, 0.30, float3(1.7, 0.9, 2.3));
+    float goldFoil = starLayer(q, 26.0, 0.16, 0.28, float3(2.7, 4.1, 1.3));
+    dust *= 0.45 + 1.15 * bandWide;
+
+    float3 deep = lerp(float3(0.006, 0.012, 0.040), float3(0.020, 0.038, 0.105),
+                       saturate(0.5 + 0.5 * N.y));
+    float3 tint = lerp(float3(0.75, 0.88, 1.0), gOrbTint.rgb, 0.40);
+    float3 col = deep
+               + neb * band * (0.72 + 0.48 * cloud) * tint
+               + neb * bandWide * 0.10
+               + arcCol * arcs * (0.20 + 0.80 * bandWide) * tint
+               + float3(0.92, 0.96, 1.0) * dust * (0.45 + 1.05 * bandWide)
+               + float3(1.0, 1.0, 1.0) * bigStars * 1.35
+               + float3(1.0, 0.78, 0.34) * goldFoil * 1.10;
+
+    // Thick glass: inner dark refraction ring + cool dispersive rim
+    float fres = pow(1.0 - z, 2.6);
+    float rimDark = smoothstep(0.72, 0.96, r2);
+    col *= 1.0 - 0.38 * rimDark;
+    col += float3(0.55, 0.78, 1.0) * fres * 0.95
+         + tint * pow(1.0 - z, 4.5) * 0.55;
+
+    // Two soft-edged studio specular highlights + a curved right-edge sheen
+    float2 d1 = (p - float2(-0.22, 0.26)) / float2(1.00, 0.88);
+    float2 d2 = (p - float2(-0.06, -0.04)) / float2(1.00, 0.88);
+    float spec1 = smoothstep(0.165, 0.115, length(d1));
+    float spec2 = smoothstep(0.145, 0.100, length(d2));
+    float sheen = pow(saturate(dot(N, normalize(float3(-0.5, 0.6, 0.62)))), 18.0) * 0.22;
+    float rimSpec = pow(1.0 - z, 2.0) * smoothstep(0.10, 0.90, p.x) * 0.35;
+    col += float3(1.0, 0.99, 0.97) * (spec1 * 1.15 + spec2 * 1.05 + sheen + rimSpec);
+
+    float edge = smoothstep(1.0, 0.94, r2);
+    return float4(col, edge);
 }
 )";
 
