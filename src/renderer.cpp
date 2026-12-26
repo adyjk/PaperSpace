@@ -175,13 +175,13 @@ float3 Filaments(float3 q, float3 tint) {
     float lon = dot(q, tang);
 
     float bd = (lat - 0.26) * 5.2;
-    float wd = (lat + 0.52) * 14.0;   // narrow orange/violet ribbon, deep navy elsewhere
+    float wd = (lat + 0.52) * 16.0;   // narrow orange/violet ribbon, deep navy elsewhere
     float blueBand = exp(-bd * bd);
     float warmBand = exp(-wd * wd);
     float hue = 0.5 + 0.5 * sin(lon * 2.2 + w1 * 3.0 + 0.6);
-    float3 warm = lerp(float3(1.00, 0.30, 0.10), float3(0.72, 0.16, 0.58), smoothstep(0.35, 0.75, hue));
-    float3 col = float3(0.02, 0.26, 1.00) * blueBand * 1.05 * tint
-               + warm * warmBand * 0.38;
+    float3 warm = lerp(float3(1.00, 0.18, 0.05), float3(0.50, 0.10, 0.60), smoothstep(0.35, 0.75, hue));
+    float3 col = float3(0.02, 0.26, 1.00) * blueBand * 2.00 * tint
+               + warm * warmBand * 1.60;
 
     float field = fbm3(q * 2.6 + float3(w1, w2, w1 - w2) * 3.0 + 1.3);
     float thr = smoothstep(0.014, 0.0, abs(field - 0.44)) * 0.26
@@ -190,9 +190,9 @@ float3 Filaments(float3 q, float3 tint) {
 
     float3 nA = normalize(float3( 0.22, 0.80, 0.55));
     float3 nB = normalize(float3(-0.48, 0.58, 0.65));
-    float arcs = smoothstep(0.012, 0.0, abs(dot(q, nA) - 0.12)) * 0.85
-               + smoothstep(0.010, 0.0, abs(dot(q, nB) + 0.08)) * 0.65;
-    col += float3(1.00, 0.85, 0.42) * arcs * (0.28 + 0.45 * warmBand);
+    float arcs = smoothstep(0.016, 0.0, abs(dot(q, nA) - 0.12)) * 0.85
+               + smoothstep(0.013, 0.0, abs(dot(q, nB) + 0.08)) * 0.65;
+    col += float3(1.00, 0.58, 0.16) * arcs * (0.55 + 0.70 * warmBand);
     return col;
 }
 
@@ -200,19 +200,19 @@ float3 Filaments(float3 q, float3 tint) {
 // Each flake has its own random normal: it flashes only when that normal aligns with
 // the half vector (view + key light), so camera motion changes the sparkle (A6).
 float3 Glitter(float3 q, float3 V, float anim) {
-    float3 g = q * 34.0 + 5.7;
+    float3 g = q * 52.0 + 5.7;
     float3 cell = floor(g);
     float3 h = hash33(cell);
-    if (h.z > 0.85) return 0.0;
+    if (h.z > 0.88) return 0.0;
     float3 d = g - (cell + 0.15 + 0.70 * h);
-    float size = lerp(0.10, 0.32, h.x * h.x);
+    float size = lerp(0.16, 0.42, h.x * h.x);
     float speck = smoothstep(size, 0.0, length(d));
     float3 nf = normalize(2.0 * hash33(cell + 3.1) - 1.0);
     float3 H = normalize(gSunDir.xyz + V);
     float lit = pow(saturate(dot(nf, H)), 24.0);
     float twinkle = 0.40 + 0.60 * pow(0.5 + 0.5 * sin(anim * (1.3 + 3.2 * h.y) + h.x * 6.283), 3.0);
     float3 col = lerp(float3(0.92, 0.96, 1.00), float3(1.00, 0.80, 0.36), step(0.92, h.y));
-    return col * speck * (0.25 + 2.60 * lit) * twinkle;
+    return col * speck * (0.38 + 2.80 * lit) * twinkle;
 }
 
 float4 PSOrb(VSOut i) : SV_TARGET {
@@ -263,7 +263,7 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     float envWrap = saturate(0.5 + 0.5 * dot(N, normalize(gSunDir.xyz)));
     float envLight = envStrength * envWrap;
 
-    float3 tint = lerp(float3(0.85, 0.94, 1.0), gOrbTint.rgb, 0.26);
+    float3 tint = lerp(float3(0.85, 0.94, 1.0), gOrbTint.rgb, 0.10);
     float3 fil = Filaments(qIn, tint) * 0.68 * absorbIn + Filaments(qOut, tint) * 0.46 * absorbOut;
     float3 glit = Glitter(qIn, V, gOrbParam.w) * 0.68 * absorbIn
                 + Glitter(qOut, V, gOrbParam.w + 1.7) * 0.46 * absorbOut;
@@ -283,8 +283,8 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     float leftWarm = smoothstep(0.25, 0.90, -p.x) * smoothstep(-0.50, 0.40, p.y);
     float3 rightEnv = SampleEnvCam(normalize(float3( 0.85, 0.12, 0.50)));
     float3 leftEnv  = SampleEnvCam(normalize(float3(-0.85, 0.10, 0.50)));
-    col += (rightEnv * float3(1.20, 2.60, 2.10) * rightCaustic * 0.55
-          + leftEnv  * float3(1.10, 1.20, 1.30) * leftWarm * 0.22) * rimBand * envStrength;
+    col += (rightEnv * float3(0.85, 2.80, 2.10) * rightCaustic * 1.30
+          + leftEnv  * float3(1.10, 1.20, 1.30) * leftWarm * 0.32) * rimBand * envStrength;
 
     // Two small hard point-light discs: both near-white, fixed to the world lights,
     // never rolling with the bead interior. Environment reflection scales with envStrength (A9).
