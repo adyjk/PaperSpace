@@ -41,7 +41,41 @@ float4 PSMain(VSOut i) : SV_TARGET {
 cbuffer OrbParams : register(b1) {
     float4 gOrbTint;    // rgb = owner color (only tints nebula / rim, never the deep sky)
     float4 gOrbParam;   // x = spin angle, y = halo mode (0/1), z = pulse, w = unused
+    float4 gOrbKey;     // xyz = key softbox direction (camera space), w = radiance
+    float4 gOrbFill;    // xyz = fill strip direction (camera space), w = radiance
 };
+
+// Analytic studio environment seen in the spherical glass reflection.
+// R is a reflection direction in camera space (+y up, +z toward camera).
+float3 SampleStudio(float3 R) {
+    // Soft studio ambient: bright ceiling, dark floor; gives the sphere real volume.
+    float3 amb = lerp(float3(0.004, 0.008, 0.020), float3(0.08, 0.12, 0.20),
+                      saturate(0.5 + 0.5 * R.y));
+
+    // Key: tall narrow softbox -> curves into a soft elongated arc along the sphere
+    float3 k = normalize(gOrbKey.xyz);
+    float3 kup = abs(k.y) > 0.95 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 ku = normalize(cross(kup, k));
+    float3 kv = cross(k, ku);
+    float2 sp = float2(dot(R, ku), dot(R, kv));
+    float box = exp(-sp.x * sp.x / (2.0 * 0.075 * 0.075))
+              * smoothstep(0.42, 0.10, abs(sp.y))
+              * smoothstep(0.35, 0.85, dot(R, k));
+
+    // Fill: weaker, thinner cool strip
+    float3 f = normalize(gOrbFill.xyz);
+    float3 fup = abs(f.y) > 0.95 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 fu = normalize(cross(fup, f));
+    float3 fv = cross(f, fu);
+    float2 fp = float2(dot(R, fu), dot(R, fv));
+    float strip = exp(-fp.x * fp.x / (2.0 * 0.045 * 0.045))
+                * smoothstep(0.30, 0.08, abs(fp.y))
+                * smoothstep(0.45, 0.88, dot(R, f));
+
+    return amb
+         + float3(1.00, 0.97, 0.92) * box * gOrbKey.w
+         + float3(0.75, 0.86, 1.00) * strip * gOrbFill.w;
+}
 
 float3 hash33(float3 p) {
     p = frac(p * float3(0.1031, 0.1030, 0.0973));
@@ -111,10 +145,13 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     float z = sqrt(max(0.0, 1.0 - r2));
     float3 N = normalize(float3(p.x, -p.y, z));
 
-    // Interior galaxy rotates; surface highlights and glass rim stay fixed.
+    // Interior galaxy is seen through the refracting sphere, then rotates.
+    float3 V = float3(0.0, 0.0, 1.0);
+    float3 T = refract(-V, N, 1.0 / 1.52);       // air -> glass (n = 1.52)
+    float3 qDir = normalize(lerp(N, -T, 0.55));  // lens-bent interior view ray
     float a = gOrbParam.x;
     float ca = cos(a), sa = sin(a);
-    float3 q = float3(N.x * ca - N.z * sa, N.y, N.x * sa + N.z * ca);
+    float3 q = float3(qDir.x * ca - qDir.z * sa, qDir.y, qDir.x * sa + qDir.z * ca);
     float tilt = 0.42, ct = cos(tilt), st = sin(tilt);
     q = float3(q.x, q.y * ct - q.z * st, q.y * st + q.z * ct);
 
@@ -162,21 +199,19 @@ float4 PSOrb(VSOut i) : SV_TARGET {
                + float3(1.0, 1.0, 1.0) * bigStars * 1.35
                + float3(1.0, 0.78, 0.34) * goldFoil * 1.10;
 
-    // Thick glass: inner dark refraction ring + cool dispersive rim
-    float fres = pow(1.0 - z, 2.6);
-    float rimDark = smoothstep(0.72, 0.96, r2);
-    col *= 1.0 - 0.38 * rimDark;
-    col += float3(0.55, 0.78, 1.0) * fres * 0.95
-         + tint * pow(1.0 - z, 4.5) * 0.55;
+    // Physical glass: Schlick Fresnel (n=1.52 -> F0=0.04), front-surface
+    // studio softbox reflection + dimmer inner-surface reflection. No painted circles.
+    float NoV = max(dot(N, V), 0.0);
+    float F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+    float3 R = reflect(-V, N);
+    float3 frontRefl = SampleStudio(R) * F;
+    float3 backRefl  = SampleStudio(normalize(float3(-R.x * 0.55, R.y * 0.55, R.z))) * (F * 0.06);
 
-    // Two soft-edged studio specular highlights + a curved right-edge sheen
-    float2 d1 = (p - float2(-0.22, 0.26)) / float2(1.00, 0.88);
-    float2 d2 = (p - float2(-0.06, -0.04)) / float2(1.00, 0.88);
-    float spec1 = smoothstep(0.165, 0.115, length(d1));
-    float spec2 = smoothstep(0.145, 0.100, length(d2));
-    float sheen = pow(saturate(dot(N, normalize(float3(-0.5, 0.6, 0.62)))), 18.0) * 0.22;
-    float rimSpec = pow(1.0 - z, 2.0) * smoothstep(0.10, 0.90, p.x) * 0.35;
-    col += float3(1.0, 0.99, 0.97) * (spec1 * 1.15 + spec2 * 1.05 + sheen + rimSpec);
+    // Total internal reflection dark ring near the silhouette + mild dispersive rim
+    float rimDark = smoothstep(0.74, 0.96, r2);
+    col *= 1.0 - 0.32 * rimDark;
+    col += frontRefl + backRefl
+         + float3(0.35, 0.62, 1.0) * pow(1.0 - NoV, 4.0) * 0.32;
 
     float edge = smoothstep(1.0, 0.94, r2);
     return float4(col, edge);
@@ -261,7 +296,7 @@ bool Renderer::CreatePipeline() {
     if (FAILED(hr)) { LogHr(L"CreateBuffer(CB)", hr); return false; }
 
     D3D11_BUFFER_DESC obd{};
-    obd.ByteWidth      = sizeof(float) * 8;   // 2 x float4 (tint + param)
+    obd.ByteWidth      = sizeof(float) * 16;  // 4 x float4 (tint + param + key + fill)
     obd.Usage          = D3D11_USAGE_DYNAMIC;
     obd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
     obd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -512,8 +547,14 @@ void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv
     context_->Draw(6, 0);
 }
 
-void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], float spin, float pulse, bool halo) {
-    const float params[8] = {rgba[0], rgba[1], rgba[2], 1.0f, spin, halo ? 1.0f : 0.0f, pulse, 0.0f};
+void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], float spin, float pulse, bool halo,
+                            const float keyL[3], const float fillL[3]) {
+    const float params[16] = {
+        rgba[0], rgba[1], rgba[2], 1.0f,
+        spin, halo ? 1.0f : 0.0f, pulse, 0.0f,
+        keyL[0], keyL[1], keyL[2], 2.8f,    // key softbox radiance
+        fillL[0], fillL[1], fillL[2], 1.0f  // fill strip radiance
+    };
     D3D11_MAPPED_SUBRESOURCE cbMap{};
     if (FAILED(context_->Map(orbCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) return;
     memcpy(cbMap.pData, params, sizeof(params));

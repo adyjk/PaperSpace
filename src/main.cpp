@@ -1524,6 +1524,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             const XMVECTOR vUp = XMVectorSet(-sinf(cam.yaw) * sp, cp, -cosf(cam.yaw) * sp, 0.0f);
             const XMVECTOR vTowardCam = XMVectorNegate(XMVector3Normalize(LookDir(cam.yaw, cam.pitch)));
 
+            // 世界空间棚灯方向 -> 相机基 (right, up, towardCam)：转视角时高光在珠面真实滑动
+            float keyL[3], fillL[3];
+            const auto toCamSpace = [&](float wx, float wy, float wz, float out[3]) {
+                const XMVECTOR w = XMVector3Normalize(XMVectorSet(wx, wy, wz, 0.0f));
+                out[0] = XMVectorGetX(XMVector3Dot(w, vRight));
+                out[1] = XMVectorGetX(XMVector3Dot(w, vUp));
+                out[2] = XMVectorGetX(XMVector3Dot(w, vTowardCam));
+            };
+            toCamSpace(-0.35f, 0.72f, 0.60f, keyL);   // 斜上方主柔光箱
+            toCamSpace( 0.65f, 0.20f, 0.73f, fillL);  // 右侧弱补光条灯
+
             auto drawOrb = [&](const XMFLOAT3& ctr, float half, const float rgba[4], float spin, float pulse, bool halo) {
                 const XMVECTOR c = XMVectorAdd(XMLoadFloat3(&ctr), XMVectorScale(vTowardCam, 0.010f));
                 const XMVECTOR vr = XMVectorScale(vRight, half);
@@ -1533,7 +1544,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 XMStoreFloat3(&q[1], XMVectorAdd(XMVectorAdd(c, vr), vu));       // 右上
                 XMStoreFloat3(&q[2], XMVectorSubtract(XMVectorAdd(c, vr), vu));  // 右下
                 XMStoreFloat3(&q[3], XMVectorSubtract(XMVectorSubtract(c, vr), vu));  // 左下
-                g_renderer.DrawGlassOrb(q, rgba, spin, pulse, halo);
+                g_renderer.DrawGlassOrb(q, rgba, spin, pulse, halo, keyL, fillL);
             };
 
             // 指向射线 = 真实拾取：终点是 Interactor 里同一条 Pick 的命中点（遮挡时自然打到前面那张卡）。
