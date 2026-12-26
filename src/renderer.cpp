@@ -175,18 +175,18 @@ float3 Filaments(float3 q, float3 tint) {
     float lon = dot(q, tang);
 
     float bd = (lat - 0.26) * 5.2;
-    float wd = (lat + 0.14) * 10.5;   // narrow orange/violet ribbon, deep navy elsewhere
+    float wd = (lat + 0.52) * 14.0;   // narrow orange/violet ribbon, deep navy elsewhere
     float blueBand = exp(-bd * bd);
     float warmBand = exp(-wd * wd);
     float hue = 0.5 + 0.5 * sin(lon * 2.2 + w1 * 3.0 + 0.6);
     float3 warm = lerp(float3(1.00, 0.30, 0.10), float3(0.72, 0.16, 0.58), smoothstep(0.35, 0.75, hue));
-    float3 col = float3(0.05, 0.26, 1.00) * blueBand * 1.05 * tint
+    float3 col = float3(0.02, 0.26, 1.00) * blueBand * 1.05 * tint
                + warm * warmBand * 0.38;
 
     float field = fbm3(q * 2.6 + float3(w1, w2, w1 - w2) * 3.0 + 1.3);
     float thr = smoothstep(0.014, 0.0, abs(field - 0.44)) * 0.26
               + smoothstep(0.012, 0.0, abs(field - 0.62)) * 0.20;
-    col += float3(0.72, 0.88, 1.00) * thr * tint;
+    col += float3(0.06, 0.30, 1.00) * thr * tint;
 
     float3 nA = normalize(float3( 0.22, 0.80, 0.55));
     float3 nB = normalize(float3(-0.48, 0.58, 0.65));
@@ -248,7 +248,7 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     const float3 kAbsorb = float3(1.62, 1.14, 0.74);
     float3 absorbIn  = exp(-kAbsorb * pathLen);
     float3 absorbOut = exp(-kAbsorb * pathLen * 0.5);
-    float3 deep = float3(0.001, 0.005, 0.028);
+    float3 deep = float3(0.0007, 0.0045, 0.032);
 
     // Interior follows physical rolling only (no idle spin); two depths give real parallax
     const float tilt = 0.42, ct = cos(tilt), st = sin(tilt);
@@ -270,7 +270,7 @@ float4 PSOrb(VSOut i) : SV_TARGET {
 
     float3 col = (deep + fil * 1.20 + glit * 2.20) * envLight;
     // TIR surfaces reflect internally; they must not transmit the room behind the bead.
-    col += SampleEnvCam(T2s) * 0.10 * envStrength * (1.0 - tir);
+    col += SampleEnvCam(T2s) * 0.0 * envStrength * (1.0 - tir);
 
     // Dark rim; bright edges come from compressed filaments and the room caustic below
     float rimDark = smoothstep(0.52, 0.98, r2);
@@ -290,7 +290,7 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     // never rolling with the bead interior. Environment reflection scales with envStrength (A9).
     float3 R = reflect(I, N);
     float F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
-    col += SampleEnvCam(R) * F * envStrength;
+    col += SampleEnvCam(R) * F * envStrength * 0.3;
     col += SpecPoint(R, gOrbKey.xyz,  gSunColor.w,        0.026, gSunColor.rgb * 1.55)
          + SpecPoint(R, gOrbFill.xyz, gSunColor.w * 0.80, 0.022, gSunColor.rgb * 1.45);
 
