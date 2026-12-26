@@ -717,6 +717,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // 主体：3 阶魔方（3×3×3 = 27 个小立方体，黑色塑料块 + 6 面彩色贴纸）。
 // 不是整块自转，而是像真魔方一样自动扭：每次随机挑一层（轴 0/1/2 × 层 ±1 × 方向 ±1）拧 90°，
 // 0.26 s 拧完（smoothstep），停 0.10 s 再拧下一层；拧完把小方块的位置/朝向按 90° 整数矩阵落位。
+float g_sceneEnvStrength = 1.0f;   // shared scene light state (1 = lit room, 0 = furnace)
+bool  g_furnaceMode = false;       // --furnace launch flag: no global hotkeys
+
 struct RubikCube {
     struct Cubie {
         int           pos[3];   // 逻辑坐标 -1..1
@@ -830,8 +833,9 @@ struct RubikCube {
         const XMMATRIX camRot = XMMatrixRotationX(-camPitch) * XMMatrixRotationY(camYaw);
         const XMMATRIX tilt = XMMatrixRotationX(-0.40f) * XMMatrixRotationZ(0.16f) * XMMatrixRotationY(0.62f) * camRot;
         XMFLOAT3 L;
-        XMStoreFloat3(&L, XMVector3TransformNormal(XMVector3Normalize(XMVectorSet(-0.32f, 0.58f, -0.75f, 0.0f)), camRot));
-        XMStoreFloat3(&L, XMVector3Normalize(XMLoadFloat3(&L)));   // 光源方向跟着相机转，转视角时明暗不变
+        // Same world-space sun direction as the shared SceneLight rig (no 5th light direction).
+        XMStoreFloat3(&L, XMVector3TransformNormal(XMVector3Normalize(XMVectorSet(-0.08f, 0.50f, -0.86f, 0.0f)), camRot));
+        XMStoreFloat3(&L, XMVector3Normalize(XMLoadFloat3(&L)));
 
         XMMATRIX anim = XMMatrixIdentity();
         if (axis >= 0) {
@@ -866,7 +870,9 @@ struct RubikCube {
                 XMFLOAT3 nw;
                 XMStoreFloat3(&nw, XMVector3TransformNormal(XMVectorSet(nl[0], nl[1], nl[2], 0.0f), N));
                 const float diff = nw.x * L.x + nw.y * L.y + nw.z * L.z;
-                const float br = 0.55f + 0.45f * (diff > 0.0f ? diff : 0.0f);
+                const float amb = 0.55f * (0.5f + 0.5f * nw.y) + 0.35f * (0.5f - 0.5f * nw.y);
+                const float br = g_sceneEnvStrength * (amb + 0.45f * (diff > 0.0f ? diff : 0.0f))
+                               + (1.0f - g_sceneEnvStrength) * 0.02f;
 
                 auto drawFace = [&](float out, float half, int ci) {
                     XMFLOAT3 q4[4];
@@ -878,7 +884,7 @@ struct RubikCube {
                         XMStoreFloat3(&q4[q], XMVector3TransformCoord(XMVectorSet(l[0], l[1], l[2], 1.0f), M));
                     }
                     const float rgba[4] = {kCol[ci][0] * br, kCol[ci][1] * br, kCol[ci][2] * br, 1.0f};
-                    r.DrawQuad(q4, nullptr, rgba);
+                    r.DrawQuad(q4, nullptr, rgba, nw);
                 };
                 drawFace(ch, ch, 0);                             // 塑料块体
                 if (c.col[f] != 0) drawFace(ch + eps, sh, c.col[f]);   // 贴纸
@@ -975,6 +981,7 @@ bool InitConsole() {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
+    g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
     if (wcsstr(GetCommandLineW(), L"--console")) InitConsole();
 
     // 单实例：两个实例互抓对方 4K 全屏壳会形成递归镜像 + 双份 WGC 会话白烧 GPU
@@ -1458,6 +1465,59 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
         g_renderer.SetViewProj(CamViewProj(cam, viewTanHalfX, tanHalfY));
+
+        // ---------------- 7.5 统一场景光（背景/卡片/魔方/珠子共用一套） ----------------
+        // 世界空间太阳固定，每帧投影到相机空间；相机->世界旋转锁住环境探针方向。
+        const XMVECTOR vRightL = XMVectorSet(cosf(cam.yaw), 0.0f, -sinf(cam.yaw), 0.0f);
+        const float spL = sinf(cam.pitch), cpL = cosf(cam.pitch);
+        const XMVECTOR vUpL = XMVectorSet(-sinf(cam.yaw) * spL, cpL, -cosf(cam.yaw) * spL, 0.0f);
+        const XMVECTOR vTowardCamL = XMVectorNegate(XMVector3Normalize(LookDir(cam.yaw, cam.pitch)));
+        const XMVECTOR sunW = XMVector3Normalize(XMVectorSet(-0.08f, 0.50f, -0.86f, 0.0f));
+        const float sunCL[3] = {
+            XMVectorGetX(XMVector3Dot(sunW, vRightL)),
+            XMVectorGetX(XMVector3Dot(sunW, vUpL)),
+            XMVectorGetX(XMVector3Dot(sunW, vTowardCamL))
+        };
+        // Furnace state is selected at launch via --furnace (no global hotkeys, never touches player input).
+        ps::Renderer::SceneLightData light{};
+        float* L = light.data;
+        L[0] = sunCL[0]; L[1] = sunCL[1]; L[2] = sunCL[2]; L[3] = 0.50f;      // gSunDir + intensity
+        L[4] = 1.00f;    L[5] = 0.97f;    L[6] = 0.92f;    L[7] = 0.180f;    // gSunColor + angular radius
+        L[8] = 0.82f;    L[9] = 0.89f;    L[10] = 1.00f;   L[11] = 1.05f;    // gSkyTop
+        L[12] = 0.52f;   L[13] = 0.62f;   L[14] = 0.78f;   L[15] = 0.65f;    // gSkyBot (cool bounce)
+        L[16] = XMVectorGetX(vRightL);     L[17] = XMVectorGetY(vRightL);     L[18] = XMVectorGetZ(vRightL);     L[19] = 0.0f;
+        L[20] = XMVectorGetX(vUpL);        L[21] = XMVectorGetY(vUpL);        L[22] = XMVectorGetZ(vUpL);        L[23] = 0.0f;
+        L[24] = XMVectorGetX(vTowardCamL); L[25] = XMVectorGetY(vTowardCamL); L[26] = XMVectorGetZ(vTowardCamL); L[27] = 0.0f;
+        g_sceneEnvStrength = g_furnaceMode ? 0.0f : 1.0f;
+        L[28] = g_sceneEnvStrength; L[29] = 0.0f; L[30] = 0.0f; L[31] = 0.0f;  // gAmbient.x = envStrength
+
+        // Card wall patches baked into the environment probe from real open windows.
+        float probeDirs[ps::Renderer::kMaxProbeCards][4]{};
+        float probeCols[ps::Renderer::kMaxProbeCards][4]{};
+        {
+            int n = 0;
+            for (const Card& c : g_scene.Cards()) {
+                if (n >= ps::Renderer::kMaxProbeCards) break;
+                const float dx = c.center.x - g_entity.pos.x;
+                const float dy = c.center.y - g_entity.pos.y;
+                const float dz = c.center.z - g_entity.pos.z;
+                const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (len < 1e-4f) continue;
+                probeDirs[n][0] = dx / len; probeDirs[n][1] = dy / len; probeDirs[n][2] = dz / len;
+                probeDirs[n][3] = c.capturable ? 1.0f : 0.45f;
+                uint32_t hh = 2166136261u;
+                for (wchar_t ch : c.title) hh = (hh ^ static_cast<uint32_t>(ch)) * 16777619u;
+                const float br = c.capturable ? 0.42f : 0.16f;
+                probeCols[n][0] = br * (0.72f + 0.55f * ((hh >> 8) & 0xFF) / 255.0f);
+                probeCols[n][1] = br * (0.72f + 0.55f * ((hh >> 16) & 0xFF) / 255.0f);
+                probeCols[n][2] = br * (0.72f + 0.55f * ((hh >> 24) & 0xFF) / 255.0f);
+                probeCols[n][3] = 1.0f;
+                ++n;
+            }
+        }
+        g_renderer.SetProbeCards(probeDirs, probeCols);
+        g_renderer.SetSceneLight(light);
+
         const float clear[4] = {0.10f, 0.11f, 0.14f, 1.0f};
         g_renderer.BeginFrame(clear);
 
@@ -1482,7 +1542,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     border[i].y -= c.normal.y * 0.002f;
                     border[i].z -= c.normal.z * 0.002f;
                 }
-                g_renderer.DrawQuad(border, nullptr, col);
+                g_renderer.DrawQuad(border, nullptr, col, c.normal);
             };
             const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 用户拖动中：橙
             const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 用户悬停：蓝
@@ -1496,14 +1556,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (c.capturable) srv = pool.Latest(c.hwnd, &tw, &th);
             if (srv) {
                 const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                g_renderer.DrawQuad(quad, srv, white);
+                g_renderer.DrawQuad(quad, srv, white, c.normal);
                 srv->Release();
             } else {
                 const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                 ID3D11ShaderResourceView* lsrv = nullptr;
                 if (!c.capturable) lsrv = GreyLabelSrv(c);   // 灰卡：底色 + 标题栏条 + 标题文字
                 if (lsrv) {
-                    g_renderer.DrawQuad(quad, lsrv, white);
+                    g_renderer.DrawQuad(quad, lsrv, white, c.normal);
                 } else {
                     float rgba[4] = {0.18f, 0.18f, 0.20f, 1.0f};
                     if (!c.capturable) {
@@ -1514,7 +1574,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         default:                              rgba[0] = 0.32f; rgba[1] = 0.26f; rgba[2] = 0.14f; break;
                         }
                     }
-                    g_renderer.DrawQuad(quad, nullptr, rgba);
+                    g_renderer.DrawQuad(quad, nullptr, rgba, c.normal);
                 }
             }
         };

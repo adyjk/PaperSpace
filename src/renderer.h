@@ -16,12 +16,24 @@ public:
     bool Init(HWND hwnd, UINT width, UINT height);
     void Shutdown();
 
+    // 每帧统一场景光（32 float = 8 x float4，见 renderer.cpp SceneLight cbuffer）
+    // 背景、卡片、魔方、珠子共用这一套光源与环境强度；同时驱动环境探针脏刷新。
+    struct SceneLightData {
+        float data[32];
+    };
+    void SetSceneLight(const SceneLightData& light);
+    // 提交卡片墙的探针信息（世界方向 xyz + 平均色 rgb），供环境探针烘焙：
+    // dirs[i] = (方向 xyz, 半径权重 w)，cols[i] = (rgb, 有效标记 0/1)
+    static constexpr int kMaxProbeCards = 8;
+    void SetProbeCards(const float dirs[kMaxProbeCards][4], const float cols[kMaxProbeCards][4]);
+
     // 每帧绘制前调用：上传 view*proj（行主序 4x4）
     void SetViewProj(const DirectX::XMMATRIX& viewProj);
     void BeginFrame(const float clearRgba[4]);
     // 画一张卡片。corners 顺序：左上、右上、右下、左下（世界坐标，单位米）。
-    // srv 非空：采样该纹理并乘 rgba；srv 为空：纯色填充。
-    void DrawQuad(const DirectX::XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4]);
+    // srv 非空：采样该纹理并乘 rgba；srv 为空：纯色填充。normal 为世界空间法线（用于统一光照）。
+    void DrawQuad(const DirectX::XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4],
+                  const DirectX::XMFLOAT3& normal = DirectX::XMFLOAT3(0.0f, 0.0f, 1.0f));
     // 宇宙玻璃珠（模型实体）：物理菲涅尔 / 环境柔光箱反射 / 球面折射 + 内部星河 + 呼吸光晕
     // corners 顺序同 DrawQuad：左上、右上、右下、左下；roll 为 3x3 滚动姿态（相机空间，行主序 3 个 float4）
     // 珠内星河由 roll 变换，光源/玻璃高光不随滚动变化
@@ -44,8 +56,11 @@ private:
         float x, y, z;
         float u, v;
         float r, g, b, a;
+        float nx, ny, nz, pad;   // 世界空间法线，供统一光照
     };
     bool CreatePipeline();
+    bool CreateEnvProbe();
+    void BakeEnvProbe();
     void UploadMatrix(const DirectX::XMFLOAT4X4& m);
 
     ComPtr<ID3D11Device>           device_;
@@ -67,11 +82,18 @@ private:
     ComPtr<ID3D11BlendState>       blendAlpha_;
     ComPtr<ID3D11Buffer>           cb_;        // b0: row_major float4x4 viewProj
     ComPtr<ID3D11Buffer>           orbCb_;     // b1: tint + param + keyLight + fillLight + roll 3x3 (7 x float4)
+    ComPtr<ID3D11Buffer>           sceneCb_;   // b2: 128B 统一场景光
     ComPtr<ID3D11Buffer>           vb_;        // 动态，每 quad 6 顶点
     ComPtr<ID3D11Texture2D>        whiteTex_;
     ComPtr<ID3D11ShaderResourceView> whiteSrv_;
+    ComPtr<ID3D11Texture2D>        envCubeTex_;  // 6x64x64 RGBA16F 环境探针
+    ComPtr<ID3D11ShaderResourceView> envCubeSrv_;
 
     DirectX::XMFLOAT4X4 viewProj_{};   // 缓存，供 BeginFrame 画完环境背景后恢复
+    float sceneLight_[32]{};           // 统一场景光缓存
+    float probeDirs_[kMaxProbeCards][4]{};
+    float probeCols_[kMaxProbeCards][4]{};
+    ULONGLONG lastProbeBake_ = 0;
     UINT width_  = 0;
     UINT height_ = 0;
 };
