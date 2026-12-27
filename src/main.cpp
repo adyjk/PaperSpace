@@ -219,6 +219,8 @@ void SetModelTarget(Card* c, float u = 0.0f, float v = 0.0f) {
     ++g_entity.seq;
 }
 
+void ActivateWindow(HWND hwnd);   // 定义在下方（选4：隐藏壳、原地激活真实窗口）
+
 void ApplyEntityCommand(const EntityCommand& cmd) {
     using T = EntityCommand::Type;
     switch (cmd.type) {
@@ -265,6 +267,20 @@ void ApplyEntityCommand(const EntityCommand& cmd) {
         if (!c) { Logf(L"[entity] aim hwnd=0x%llX ignored (no such card)", static_cast<unsigned long long>(cmd.hwnd)); break; }
         SetModelTarget(c, 0.0f, 0.0f);
         Logf(L"[entity] aim hwnd=0x%llX \"%s\" (via interactor Pick)", static_cast<unsigned long long>(cmd.hwnd), c->title.substr(0, 24).c_str());
+        break;
+    }
+    case T::Activate: {
+        Card* c = nullptr;
+        if (cmd.card >= 0) c = g_scene.At(cmd.card);
+        else if (cmd.hwnd) c = g_scene.Find(reinterpret_cast<HWND>(cmd.hwnd));
+        if (!c || !IsWindow(c->hwnd)) {
+            Logf(L"[entity] activate ignored (card=%d hwnd=0x%llX not in scene)",
+                 cmd.card, static_cast<unsigned long long>(cmd.hwnd));
+            break;
+        }
+        Logf(L"[entity] activate card=%d hwnd=%p \"%s\" -> ActivateWindow",
+             cmd.card, c->hwnd, c->title.substr(0, 24).c_str());
+        ActivateWindow(c->hwnd);
         break;
     }
     case T::Press: {

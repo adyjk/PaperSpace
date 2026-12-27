@@ -9,6 +9,7 @@
 //   POST /entity/owner    -> {"owner":"local"|"cloud"|"none"}
 //   POST /entity/press    -> 在模型当前指向的卡片上按下（可带 card/hwnd/u/v 先改指向）；进入同一套 Pick/拖动路径
 //   POST /entity/release  -> 松开模型按键；未移动则算单击
+//   POST /entity/activate -> {"card":N} 或 {"hwnd":N}（只激活场景内已有卡片对应真实窗口；内部走 ActivateWindow）
 //   POST /entity/stop     -> 停住移动
 //   POST /entity/reset    -> 回到初始位置并清焦点
 
@@ -35,7 +36,7 @@ struct EntityCardRef {
 };
 
 struct EntityCommand {
-    enum class Type { MoveTo, MoveToCard, AimCard, AimHwnd, SetOwner, Stop, Reset, Press, Release };
+    enum class Type { MoveTo, MoveToCard, AimCard, AimHwnd, SetOwner, Stop, Reset, Press, Release, Activate };
     Type          type = Type::Stop;
     float         x = 0.0f, y = 0.0f, z = 0.0f;
     float         u = 0.0f, v = 0.0f;       // 相对卡片中心的归一化偏移（-0.5..0.5）

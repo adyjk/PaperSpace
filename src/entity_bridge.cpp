@@ -364,6 +364,24 @@ void EntityBridge::HandleClient(uintptr_t sock) {
         ok();
         return;
     }
+    if (path == "/entity/activate" || path == "/activate") {
+        EntityCommand cmd;
+        cmd.type = EntityCommand::Type::Activate;
+        double card = -1, hw = 0;
+        std::string hs;
+        if (JsonNumber(body, "card", card)) {
+            cmd.card = static_cast<int>(card);
+        } else if (JsonString(body, "hwnd", hs)) {
+            cmd.hwnd = static_cast<uintptr_t>(std::strtoull(hs.c_str(), nullptr, 0));
+        } else if (JsonNumber(body, "hwnd", hw)) {
+            cmd.hwnd = static_cast<uintptr_t>(hw);
+        } else {
+            bad("need card or hwnd"); return;
+        }
+        Push(cmd);
+        ok();
+        return;
+    }
     if (path == "/entity/stop" || path == "/stop") {
         EntityCommand cmd;
         cmd.type = EntityCommand::Type::Stop;
