@@ -780,6 +780,10 @@ void Renderer::BeginFrame(const float clearRgba[4]) {
     const XMFLOAT3 full[4] = {{-1.0f, 1.0f, 0.5f}, {1.0f, 1.0f, 0.5f},
                               {1.0f, -1.0f, 0.5f}, {-1.0f, -1.0f, 0.5f}};
     DrawQuad(full, nullptr, white);
+    // R11 修复（b47a880 回归）：背景用 backdropPs_ 画完后必须切回主着色器 ps_。
+    // 旧版 DrawQuad 末尾会恢复 ps_/blend，b47a880 把恢复逻辑移走后漏了这一步，
+    // 结果卡片全部被 PSBackdrop 画成空白灰板（不采样卡片纹理），珠子和魔方正常。
+    context_->PSSetShader(ps_.Get(), nullptr, 0);
     context_->OMSetDepthStencilState(dsDepth_.Get(), 0);
     UploadMatrix(viewProj_);
 }
