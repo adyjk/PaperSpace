@@ -51,6 +51,9 @@ public:
     // 用 CPU 端 BGRA 像素（top-down，pitch = 每行字节数）建一张 immutable 纹理并返回 SRV（调用方 Release）
     ID3D11ShaderResourceView* CreateBgraSrv(const void* bgra, int w, int h, int pitch);
 
+    // 选4 壳底部常驻提示：NDC 叠层 quad（不受相机矩阵/深度/灯光影响，永远贴在最上层）。
+    void DrawHudQuad(ID3D11ShaderResourceView* srv, const DirectX::XMFLOAT3 corners[4], const float rgba[4]);
+
     // 自检 A（ps-stability-2-selfcheck）：左红右绿的已知测试纹理走同一条 VSMain/PSMain/DrawQuad
     // 离屏渲染并回读。PSBackdrop 错绑/画成灰板时左红右绿判据必失败。
     // 返回 true=PASS；false=CARD_BLANK（同时写 [selfcheck] 日志）。

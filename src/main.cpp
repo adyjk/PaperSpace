@@ -666,13 +666,22 @@ void ActivateWindow(HWND hwnd) {
     LogShellHidden(L"activate_real_window");
 }
 
-// 在真实窗口里按了 ESC：退出十字键逻辑 → 普通桌面鼠标逻辑（壳保持隐藏、程序不退出；
-// 再按一次 ESC 才退出程序）
-void ExitAppToDesktop() {
+// 在真实窗口里按了 ESC：从“真实窗口操作”返回 3D 壳（选4 路径）。
+// 回到 3D 后，再按 ESC 才按原规则进入桌面逻辑/退出程序。
+void ReturnTo3DFromActivatedWindow() {
     g_appActive = false;
-    g_prevEscDesktop = true;   // 这次按键还按着，等松开后再按才算“第二轮”
-    Logf(L"[exit] ESC in activated window -> desktop logic (still running; ESC again = quit)");
-    LogShellHidden(L"esc_in_activated_window");
+    g_mode = InputMode::Scene;
+    g_ptrDragHwnd = nullptr;
+    g_shellShown = true;
+    BringShellFront();
+    g_input.Capture(g_shell);
+    g_prevLButton = true;
+    g_prevRButton = false;
+    g_wheelAccum = 0;
+    g_prevEscDesktop = KeyDown(VK_ESCAPE);
+    Logf(L"[exit] ESC in activated window -> return to 3D shell (foreground ok=%d)",
+         GetForegroundWindow() == g_shell ? 1 : 0);
+    LogModeSwitch(L"desktop_active", L"3D", L"esc_return_to_3d");
 }
 
 // 进入“场景内指针模式”：壳不隐藏、3D 场景不动，只解除鼠标锁定并显示系统箭头光标。
@@ -1054,6 +1063,50 @@ ID3D11ShaderResourceView* GreyLabelSrv(const Card& c) {
     return e.srv.Get();
 }
 
+ID3D11ShaderResourceView* g_hintSrv = nullptr;
+
+// 壳底部常驻提示：用 GDI 画一张 BGRA 文本贴图，再由主渲染管线贴在 NDC 底部。
+ID3D11ShaderResourceView* BuildHintSrv() {
+    const int W = 1536, H = 80;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!dc || !bmp || !bits) {
+        if (dc) DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    auto* p = static_cast<unsigned int*>(bits);
+    const unsigned int bg = (255u << 24) | (38u << 16) | (30u << 8) | 24u;   // BGRA 深色底
+    for (int i = 0; i < W * H; ++i) p[i] = bg;
+
+    HFONT font = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                             L"Microsoft YaHei UI");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(245, 247, 252));
+    const wchar_t* text = L"左键点卡 / Enter：进入真实窗口操作   ·   ESC：返回 3D";
+    RECT tr{0, 0, W, H};
+    DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    GdiFlush();
+
+    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return srv;
+}
+
 bool InitConsole() {
     if (!AllocConsole()) return false;
     FILE* dummy = nullptr;
@@ -1132,6 +1185,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ImmAssociateContext(g_shell, nullptr);
 
     AddTrayIcon();
+    g_hintSrv = BuildHintSrv();
+    Logf(L"[hint] BuildHintSrv=%p", g_hintSrv);
     if (g_standalone) {
         g_shellShown = false;
         ShowWindow(g_shell, SW_HIDE);
@@ -1333,7 +1388,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (g_appActive) {
                 if (esc && !g_prevEscInApp) {
                     g_prevEscInApp = true;
-                    ExitAppToDesktop();
+                    ReturnTo3DFromActivatedWindow();
+                    g_prevEscInApp = KeyDown(VK_ESCAPE);
                 } else {
                     g_prevEscInApp = esc;
                 }
@@ -1606,24 +1662,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_scene.ResetLayout();
         }
 
-        // ---------------- 6. 单击（松开且未拖动）→ 进入场景内指针模式 / 还原窗口 ----------------
+        // ---------------- 6. 单击（松开且未拖动）→ 进入真实窗口（选4：不搬/不缩窗口，原生操作，ESC 回 3D）----------------
         // 按下/拖动/松开已在 Submit(userSample) 中与模型共用同一状态机；这里只消费单击结果。
         const int userClick = g_interactor.TakeClick(InputSource::User);
         if (userClick >= 0) {
             Card* c = g_scene.At(userClick);
             if (c) {
-                if (c->capturable) EnterPointerMode(c);   // 场景内指针模式（桌面式操作真实窗口）
-                else ActivateWindow(c->hwnd);             // 最小化灰卡：还原真实窗口
+                Logf(L"[click] src=user card=%d hwnd=%p -> ActivateWindow (ESC returns to 3D)", userClick, c->hwnd);
+                ActivateWindow(c->hwnd);
             }
         }
         g_prevLButton = userLmb;
 
-        // ---------------- 7. Enter：对悬停卡片进入场景内指针模式（灰卡则还原窗口）----------------
+        // ---------------- 7. Enter：对悬停卡片进入真实窗口（ESC 回 3D）----------------
         if (g_enterKey) {
             g_enterKey = false;
             if (hoverCard) {
-                if (hoverCard->capturable) EnterPointerMode(hoverCard);
-                else ActivateWindow(hoverCard->hwnd);
+                Logf(L"[click] src=user-enter card hwnd=%p -> ActivateWindow (ESC returns to 3D)", hoverCard->hwnd);
+                ActivateWindow(hoverCard->hwnd);
             }
         }
         }   // end else (g_mode == InputMode::Scene)
@@ -1850,6 +1906,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_rubik.Draw(g_renderer, pl.pos, cam.yaw, cam.pitch);
         }
 
+        // 壳底部常驻提示条（NDC 叠层，不改变卡片/抓帧/交互）
+        if (g_hintSrv) {
+            const XMFLOAT3 hintQuad[4] = {{-0.43f, -0.925f, 0.1f}, {0.43f, -0.925f, 0.1f},
+                                          {0.43f, -0.985f, 0.1f}, {-0.43f, -0.985f, 0.1f}};
+            const float hintWhite[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            g_renderer.DrawHudQuad(g_hintSrv, hintQuad, hintWhite);
+        }
         if (g_mode == InputMode::Scene) g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
         g_loopPhase.store(4);   // present
         g_renderer.EndFrame();
@@ -1858,6 +1921,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_watchdogStop.store(true);
     if (watchdog.joinable()) watchdog.join();
     RemoveTrayIcon();
+    if (g_hintSrv) { g_hintSrv->Release(); g_hintSrv = nullptr; }
     g_input.Release();
     g_entityBridge.Stop();
     pool.Shutdown();

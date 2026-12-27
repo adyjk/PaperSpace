@@ -738,6 +738,19 @@ void Renderer::DrawCrosshair(float halfLenPx, float thicknessPx) {
     DrawQuad(vbar, nullptr, rgba);
 }
 
+void Renderer::DrawHudQuad(ID3D11ShaderResourceView* srv, const XMFLOAT3 corners[4], const float rgba[4]) {
+    if (!device_ || !context_ || !ps_) return;
+    XMFLOAT4X4 ident;
+    XMStoreFloat4x4(&ident, XMMatrixIdentity());
+    UploadMatrix(ident);                                   // 顶点直接是 NDC
+    context_->OMSetDepthStencilState(dsNone_.Get(), 0);    // 永远最上层
+    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context_->PSSetShader(ps_.Get(), nullptr, 0);
+    DrawQuad(corners, srv, rgba);
+    UploadMatrix(viewProj_);                               // 恢复相机矩阵给后续绘制
+    context_->OMSetDepthStencilState(dsDepth_.Get(), 0);
+}
+
 void Renderer::BeginFrame(const float clearRgba[4]) {
     const float clear[4] = {clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3]};
     ID3D11RenderTargetView* rtv = rtv_.Get();
