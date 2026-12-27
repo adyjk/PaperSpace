@@ -6,6 +6,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -16,11 +18,29 @@ using ComPtr = Microsoft::WRL::ComPtr<T>;
 
 // ---------------------------------------------------------------------------
 // Logging: OutputDebugString + 追加写 exe 同目录的 paperspace.log
+// 同时保留最近 12 行原文，供看门狗卡死时落盘（selfcheck B）。
 // ---------------------------------------------------------------------------
+inline std::mutex& LogMutex() { static std::mutex m; return m; }
+inline std::deque<std::wstring>& LogRing() { static std::deque<std::wstring> r; return r; }
+
+inline std::wstring RecentLogLines() {
+    std::lock_guard<std::mutex> lk(LogMutex());
+    std::wstring out;
+    for (const auto& s : LogRing()) { out += s; out += L"\n"; }
+    return out;
+}
+
 inline void LogLine(std::wstring_view msg) {
     std::wstring line(msg.begin(), msg.end());
-    line.push_back(L'\n');
-    OutputDebugStringW(line.c_str());
+    std::lock_guard<std::mutex> lk(LogMutex());
+    {
+        auto& ring = LogRing();
+        ring.push_back(line);
+        if (ring.size() > 12) ring.pop_front();
+    }
+    std::wstring nl = line;
+    nl.push_back(L'\n');
+    OutputDebugStringW(nl.c_str());
 
     static FILE* file = nullptr;
     static bool tried = false;
@@ -39,7 +59,7 @@ inline void LogLine(std::wstring_view msg) {
         }
     }
     if (file) {
-        fputws(line.c_str(), file);
+        fputws(nl.c_str(), file);
         fflush(file);
     }
 }

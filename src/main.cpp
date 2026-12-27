@@ -9,14 +9,19 @@
 //   - R：卡片回槽位；Ctrl+Alt+Space：显隐壳
 
 #include <windows.h>
+#include <shellapi.h>
 #include <imm.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "capture_pool.h"
@@ -92,6 +97,27 @@ bool           g_appActive = false;      // 已把某个真实窗口叫到前台
 bool           g_prevEscInApp = false;
 bool           g_prevEscDesktop = false; // 桌面逻辑状态下 ESC 边沿（再按一次才退出程序）
 ULONGLONG      g_suppressAltUntil = 0;   // BringShellFront 轻敲 Alt / 热键后 250ms 内屏蔽 Ctrl、Alt
+
+// ---------------- 自检 B/C（ps-stability-2-selfcheck） ----------------
+constexpr UINT kMsgTrayIcon = WM_APP + 2;
+std::atomic<ULONGLONG> g_lastHeartbeatMs{0};
+std::atomic<uint32_t>  g_frameNo{0};
+std::atomic<int>       g_loopPhase{0};       // 0=init 1=input 2=snapshot 3=render 4=present 5=sleep
+std::atomic<bool>      g_watchdogStop{false};
+int                    g_testStallMs = 0;    // --selfcheck-stall-ms=N：启动 3 帧后注入一次卡死做红测
+bool                   g_forceRedCard = false; // --selfcheck-red-card：A 自检故意绑 backdropPs_ 做红测
+bool                   g_standalone = false;   // --selfcheck-standalone：绕过单实例并隐藏壳，仅跑自检不干扰现有实例
+NOTIFYICONDATAW        g_tray{};
+bool                   g_trayAdded = false;
+std::atomic<unsigned long long> g_modeSeq{0};
+
+const wchar_t* LoopPhaseName(int p) {
+    switch (p) {
+    case 0: return L"init"; case 1: return L"input"; case 2: return L"snapshot";
+    case 3: return L"render"; case 4: return L"present"; case 5: return L"sleep";
+    default: return L"unknown";
+    }
+}
 
 // 场景内指针模式：壳保持显示，光标作为桌面指针直接落在卡片上，鼠标/键盘事件转发给卡片对应的真实窗口
 enum class InputMode { Scene, CardPointer };
@@ -539,8 +565,49 @@ void RestoreTopWindow() {
     g_ptrDragHwnd = nullptr;
 }
 
+void LogModeSwitch(const wchar_t* from, const wchar_t* to, const wchar_t* reason) {
+    const unsigned long long seq = ++g_modeSeq;
+    const HWND fg = GetForegroundWindow();
+    Logf(L"[selfcheck] MODE_SWITCH{from=%ls, to=%ls, reason=%ls, shell_visible=%d, fg_hwnd=0x%llX, seq=%llu}",
+         from, to, reason, g_shellShown ? 1 : 0, reinterpret_cast<unsigned long long>(fg), seq);
+}
+
+void LogShellHidden(const wchar_t* reason) {
+    const unsigned long long seq = ++g_modeSeq;
+    const HWND fg = GetForegroundWindow();
+    Logf(L"[selfcheck] SHELL_HIDDEN{reason=%ls, shell_visible=%d, fg_hwnd=0x%llX, seq=%llu}",
+         reason, g_shellShown ? 1 : 0, reinterpret_cast<unsigned long long>(fg), seq);
+}
+
+void AddTrayIcon() {
+    if (g_trayAdded || !g_shell) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_shell;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kMsgTrayIcon;
+    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    lstrcpynW(nid.szTip, L"PaperSpace：点击唤回 3D 壳（Ctrl+Alt+Space）", 128);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        g_tray = nid;
+        g_trayAdded = true;
+        Logf(L"[selfcheck] TRAY_ADD{ok=1}");
+    } else {
+        Logf(L"[selfcheck] TRAY_ADD{ok=0, err=%lu}", GetLastError());
+    }
+}
+
+void RemoveTrayIcon() {
+    if (!g_trayAdded) return;
+    Shell_NotifyIconW(NIM_DELETE, &g_tray);
+    g_trayAdded = false;
+    Logf(L"[selfcheck] TRAY_REMOVE{ok=1}");
+}
+
 void ToggleShell() {
     RestoreTopWindow();
+    const bool wasShown = g_shellShown;
     g_shellShown = !g_shellShown;
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
@@ -550,10 +617,13 @@ void ToggleShell() {
         BringShellFront();
         g_input.Capture(g_shell);
         g_prevLButton = true;   // 避免拉起瞬间的残留按键被当成点击
+        LogModeSwitch(wasShown ? L"3D" : L"hidden", L"3D", L"toggle_show");
     } else {
         g_input.Release();
         ShowWindow(g_shell, SW_HIDE);
         g_prevEscDesktop = KeyDown(VK_ESCAPE);   // 隐藏后处于桌面逻辑：ESC 需重新按一次才退出程序
+        LogModeSwitch(L"3D", L"hidden", L"toggle_hide");
+        LogShellHidden(L"toggle_hide");
     }
     Logf(L"shell toggled -> %s", g_shellShown ? L"shown" : L"hidden");
 }
@@ -571,6 +641,8 @@ void EnterDesktopLogic(const wchar_t* why) {
     g_prevEscDesktop = true;   // 当前这次 ESC 不算“第二次”，必须松开再按
     g_prevLButton = true;
     Logf(L"[exit] %s -> desktop logic (still running; ESC again = quit, Ctrl+Alt+Space = back to 3D)", why);
+    LogModeSwitch(L"3D", L"hidden", why);
+    LogShellHidden(why);
 }
 
 // 激活真实窗口：Release 光标（剪切解除、系统鼠标恢复显示）→ SetForegroundWindow(目标)
@@ -590,6 +662,8 @@ void ActivateWindow(HWND hwnd) {
     const HWND fg = GetForegroundWindow();
     Logf(L"[activate] target=%p SetForegroundWindow=%d fg=%p ok=%d (desktop logic; ESC=leave crosshair)", hwnd,
          ok ? 1 : 0, fg, fg == hwnd ? 1 : 0);
+    LogModeSwitch(L"3D", L"desktop_active", L"activate_real_window");
+    LogShellHidden(L"activate_real_window");
 }
 
 // 在真实窗口里按了 ESC：退出十字键逻辑 → 普通桌面鼠标逻辑（壳保持隐藏、程序不退出；
@@ -598,6 +672,7 @@ void ExitAppToDesktop() {
     g_appActive = false;
     g_prevEscDesktop = true;   // 这次按键还按着，等松开后再按才算“第二轮”
     Logf(L"[exit] ESC in activated window -> desktop logic (still running; ESC again = quit)");
+    LogShellHidden(L"esc_in_activated_window");
 }
 
 // 进入“场景内指针模式”：壳不隐藏、3D 场景不动，只解除鼠标锁定并显示系统箭头光标。
@@ -632,6 +707,7 @@ void EnterPointerMode(Card* c) {
          L"SetForegroundWindow=%d fg=%p ok=%d",
          c->hwnd, c->title.substr(0, 24).c_str(), fgOk ? 1 : 0, GetForegroundWindow(),
          GetForegroundWindow() == c->hwnd ? 1 : 0);
+    LogModeSwitch(L"3D", L"card_pointer", L"enter_card_pointer");
 }
 
 void ExitPointerMode() {
@@ -654,6 +730,7 @@ void ExitPointerMode() {
     g_wheelAccum = 0;
     g_prevEscPtr = KeyDown(VK_ESCAPE);
     Logf(L"[pointer] ESC -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
+    LogModeSwitch(L"card_pointer", L"3D", L"esc_from_card_pointer");
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -678,6 +755,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         Logf(L"[init] re-show request from 2nd launch -> shell shown=%d", g_shellShown ? 1 : 0);
         return 0;
+    case kMsgTrayIcon: {
+        const UINT ev = LOWORD(lp);
+        if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+            Logf(L"[selfcheck] TRAY_CLICK{shell_visible=%d}", g_shellShown ? 1 : 0);
+            if (!g_shellShown) ToggleShell();
+            else BringShellFront();
+        }
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         const int d = GET_WHEEL_DELTA_WPARAM(wp);
         g_wheelAccum += d;
@@ -982,17 +1068,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
+    g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
+    g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
+    if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
+        g_testStallMs = _wtoi(sp + wcslen(L"--selfcheck-stall-ms="));
+    }
     if (wcsstr(GetCommandLineW(), L"--console")) InitConsole();
 
     // 单实例：两个实例互抓对方 4K 全屏壳会形成递归镜像 + 双份 WGC 会话白烧 GPU
-    HANDLE instMutex = CreateMutexW(nullptr, TRUE, L"Local\\PaperSpace.SingleInstance");
-    if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        // 不是静默退出：找到已在跑的实例，让它把 3D 壳叫回前台（可能它正躲在“桌面逻辑”里壳隐藏）
-        HWND existing = FindWindowW(kClassName, nullptr);
-        const BOOL posted = existing ? PostMessageW(existing, kMsgShowShell, 0, 0) : FALSE;
-        Logf(L"[init] another PaperSpace instance is running (hwnd=%p posted=%d) -> ask it to re-show shell, exit this one",
-             existing, posted ? 1 : 0);
-        return 0;
+    HANDLE instMutex = nullptr;
+    if (!g_standalone) {
+        instMutex = CreateMutexW(nullptr, TRUE, L"Local\\PaperSpace.SingleInstance");
+        if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            // 不是静默退出：找到已在跑的实例，让它把 3D 壳叫回前台（可能它正躲在“桌面逻辑”里壳隐藏）
+            HWND existing = FindWindowW(kClassName, nullptr);
+            const BOOL posted = existing ? PostMessageW(existing, kMsgShowShell, 0, 0) : FALSE;
+            Logf(L"[init] another PaperSpace instance is running (hwnd=%p posted=%d) -> ask it to re-show shell, exit this one",
+                 existing, posted ? 1 : 0);
+            return 0;
+        }
     }
 
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -1036,6 +1130,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     // 壳不接收文本输入：解绑输入法上下文，中文输入法（微软拼音等）不会再弹 V 模式候选框/吞按键
     ImmAssociateContext(g_shell, nullptr);
+
+    AddTrayIcon();
+    if (g_standalone) {
+        g_shellShown = false;
+        ShowWindow(g_shell, SW_HIDE);
+        LogModeSwitch(L"init", L"hidden", L"selfcheck_standalone");
+        LogShellHidden(L"selfcheck_standalone");
+    } else {
+        LogModeSwitch(L"init", L"3D", L"startup_visible");
+    }
+    g_renderer.SelfCheckCardPipeline(L"startup", -1, nullptr, g_forceRedCard);
 
     CapturePool pool;
     if (!pool.Init(g_renderer.Device(), g_renderer.Context())) {
@@ -1082,6 +1187,52 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_rubik.Init();
     float viewTanHalfX = kBaseTanHalfX;
 
+    // ---------------- 自检 B：主循环心跳 + 独立看门狗 ----------------
+    g_lastHeartbeatMs = GetTickCount64();
+    std::thread watchdog([&]() {
+        bool reported = false;
+        while (!g_watchdogStop.load()) {
+            Sleep(250);
+            if (g_watchdogStop.load()) break;
+            const ULONGLONG last = g_lastHeartbeatMs.load();
+            const ULONGLONG now = GetTickCount64();
+            if (last != 0 && now > last + 2000) {
+                if (!reported) {
+                    reported = true;
+                    const uint32_t fr = g_frameNo.load();
+                    const int ph = g_loopPhase.load();
+                    const wchar_t* phase = LoopPhaseName(ph);
+                    Logf(L"[selfcheck] LOOP_STALL{frame=%u, elapsed_ms=%llu, phase=%ls, last_logs_below=1}",
+                         fr, static_cast<unsigned long long>(now - last), phase);
+                    wchar_t exePath[MAX_PATH] = {};
+                    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                    std::wstring base(exePath);
+                    const auto slash = base.find_last_of(L'\\');
+                    if (slash != std::wstring::npos) base.resize(slash + 1);
+                    const std::wstring dir = base + L"logs\\";
+                    CreateDirectoryW(dir.c_str(), nullptr);
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    wchar_t fn[96] = {};
+                    swprintf_s(fn, L"watchdog_%04u%02u%02u_%02u%02u%02u.log",
+                               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                    const std::wstring path = dir + fn;
+                    FILE* f = nullptr;
+                    if (_wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8") == 0 && f) {
+                        fwprintf(f, L"LOOP_STALL frame=%u elapsed_ms=%llu phase=%ls hwnd=%p\n",
+                                 fr, static_cast<unsigned long long>(now - last), phase, g_shell);
+                        fwprintf(f, L"recent_logs:\n%ls\n", RecentLogLines().c_str());
+                        fclose(f);
+                        Logf(L"[selfcheck] LOOP_STALL_DUMP{path=%ls}", path.c_str());
+                    }
+                    if (g_shell) SetWindowTextW(g_shell, L"PaperSpace Shell - LOOP_STALL");
+                }
+            } else {
+                reported = false;
+            }
+        }
+    });
+
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     auto nowTicks = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return static_cast<int64_t>(t.QuadPart); };
@@ -1090,7 +1241,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     int64_t lastStats = lastFrame;
     int64_t lastCamLog = lastFrame;
 
+    std::unordered_set<HWND> selfCheckSeen;
+    for (const auto& c : g_scene.Cards()) selfCheckSeen.insert(c.hwnd);
+
     while (g_running) {
+        g_loopPhase.store(1);   // input
+        g_lastHeartbeatMs.store(GetTickCount64());
+        const uint32_t frameNo = ++g_frameNo;
+        if (g_testStallMs > 0 && frameNo == 3) {
+            Logf(L"[selfcheck] STALL_INJECT_BEGIN{frame=%u, ms=%d}", frameNo, g_testStallMs);
+            Sleep(static_cast<DWORD>(g_testStallMs));
+            Logf(L"[selfcheck] STALL_INJECT_END{frame=%u}", frameNo);
+        }
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
@@ -1109,9 +1271,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (dt < 0.0f) dt = 0.0f;
 
         if (now - lastSnapshot >= freq.QuadPart / 2) {
+            g_loopPhase.store(2);   // snapshot
             lastSnapshot = now;
             windows = watcher.Snapshot();
             g_scene.Sync(windows);
+            // 自检 A：新卡首帧走同一渲染管线读回（启动时已测过初始卡）
+            for (size_t ci = 0; ci < g_scene.Cards().size(); ++ci) {
+                const Card& c = g_scene.Cards()[ci];
+                if (selfCheckSeen.insert(c.hwnd).second) {
+                    g_renderer.SelfCheckCardPipeline(L"newcard", static_cast<int>(ci), c.hwnd, g_forceRedCard);
+                }
+            }
             pool.Sync(windows);
             // 灰卡标题纹理缓存：卡片消失就释放对应纹理
             for (auto it = g_greyLabels.begin(); it != g_greyLabels.end();) {
@@ -1464,6 +1634,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (!g_shellShown) continue;
 
         const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
+        g_loopPhase.store(3);   // render
         g_renderer.SetViewProj(CamViewProj(cam, viewTanHalfX, tanHalfY));
 
         // ---------------- 7.5 统一场景光（背景/卡片/魔方/珠子共用一套） ----------------
@@ -1680,9 +1851,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
 
         if (g_mode == InputMode::Scene) g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
+        g_loopPhase.store(4);   // present
         g_renderer.EndFrame();
     }
 
+    g_watchdogStop.store(true);
+    if (watchdog.joinable()) watchdog.join();
+    RemoveTrayIcon();
     g_input.Release();
     g_entityBridge.Stop();
     pool.Shutdown();

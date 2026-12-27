@@ -51,6 +51,11 @@ public:
     // 用 CPU 端 BGRA 像素（top-down，pitch = 每行字节数）建一张 immutable 纹理并返回 SRV（调用方 Release）
     ID3D11ShaderResourceView* CreateBgraSrv(const void* bgra, int w, int h, int pitch);
 
+    // 自检 A（ps-stability-2-selfcheck）：左红右绿的已知测试纹理走同一条 VSMain/PSMain/DrawQuad
+    // 离屏渲染并回读。PSBackdrop 错绑/画成灰板时左红右绿判据必失败。
+    // 返回 true=PASS；false=CARD_BLANK（同时写 [selfcheck] 日志）。
+    bool SelfCheckCardPipeline(const wchar_t* phase, int cardId, HWND hwnd, bool forceBackdrop = false);
+
 private:
     struct Vertex {
         float x, y, z;
@@ -90,6 +95,7 @@ private:
     ComPtr<ID3D11ShaderResourceView> envCubeSrv_;
 
     DirectX::XMFLOAT4X4 viewProj_{};   // 缓存，供 BeginFrame 画完环境背景后恢复
+    HWND hwnd_ = nullptr;              // 壳窗口（仅供自检失败时改标题提示）
     float sceneLight_[32]{};           // 统一场景光缓存
     float probeDirs_[kMaxProbeCards][4]{};
     float probeCols_[kMaxProbeCards][4]{};

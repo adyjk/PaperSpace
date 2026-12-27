@@ -1,6 +1,7 @@
 #include "renderer.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <d3dcompiler.h>
 
@@ -432,6 +433,7 @@ bool Renderer::CreatePipeline() {
 bool Renderer::Init(HWND hwnd, UINT width, UINT height) {
     width_  = width;
     height_ = height;
+    hwnd_   = hwnd;
 
     const UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
@@ -862,6 +864,137 @@ void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], cons
     context_->PSSetShader(ps_.Get(), nullptr, 0);
     context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context_->OMSetDepthStencilState(dsDepth_.Get(), 0);
+}
+
+bool Renderer::SelfCheckCardPipeline(const wchar_t* phase, int cardId, HWND cardHwnd, bool forceBackdrop) {
+    if (!device_ || !context_ || !ps_) return false;
+    constexpr int W = 16, H = 8;
+    uint32_t src[W * H];
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) src[y * W + x] = (x < W / 2) ? 0xFFFF0000u : 0xFF00FF00u; // BGRA: 左红右绿
+    }
+    ID3D11ShaderResourceView* testSrv = CreateBgraSrv(src, W, H, W * 4);
+    if (!testSrv) return false;
+    bool pass = false;
+    bool loggedFail = false;
+
+    D3D11_TEXTURE2D_DESC rtd{};
+    rtd.Width = W; rtd.Height = H; rtd.MipLevels = rtd.ArraySize = 1;
+    rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rtd.SampleDesc.Count = 1; rtd.Usage = D3D11_USAGE_DEFAULT;
+    rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> rtTex;
+    HRESULT hr = device_->CreateTexture2D(&rtd, nullptr, &rtTex);
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC sd = rtd;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stg;
+        hr = device_->CreateTexture2D(&sd, nullptr, &stg);
+        ComPtr<ID3D11RenderTargetView> rt;
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(rtTex.Get(), nullptr, &rt);
+        if (SUCCEEDED(hr)) {
+            // 测试光：只保证 PSMain 输出足够亮；真实帧的光照立即恢复。
+            SceneLightData tl{};
+            float* d = tl.data;
+            d[4] = d[5] = d[6] = 1.0f; d[7] = 0.0f;        // sun color + radius
+            d[8] = d[9] = d[10] = 1.0f; d[11] = 1.0f;      // sky top
+            d[12] = d[13] = d[14] = 1.0f; d[15] = 1.0f;    // sky bottom
+            d[28] = 1.0f;                                  // ambient.x = envStrength
+            D3D11_MAPPED_SUBRESOURCE sm{};
+            if (SUCCEEDED(context_->Map(sceneCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &sm))) {
+                memcpy(sm.pData, tl.data, sizeof(tl.data));
+                context_->Unmap(sceneCb_.Get(), 0);
+            }
+
+            ID3D11RenderTargetView* rtv = rt.Get();
+            context_->OMSetRenderTargets(1, &rtv, nullptr);
+            const float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            context_->ClearRenderTargetView(rt.Get(), clear);
+            D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H), 0.0f, 1.0f};
+            context_->RSSetViewports(1, &vp);
+            context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            context_->OMSetDepthStencilState(dsNone_.Get(), 0);
+            context_->RSSetState(raster_.Get());
+            context_->IASetInputLayout(layout_.Get());
+            context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D11VertexShader* vs = vs_.Get();
+            context_->VSSetShader(vs, nullptr, 0);
+            ID3D11PixelShader* ps = forceBackdrop ? backdropPs_.Get() : ps_.Get();
+            context_->PSSetShader(ps, nullptr, 0);
+            ID3D11Buffer* cb = cb_.Get();
+            context_->VSSetConstantBuffers(0, 1, &cb);
+            ID3D11Buffer* sceneCb = sceneCb_.Get();
+            context_->PSSetConstantBuffers(2, 1, &sceneCb);
+            ID3D11SamplerState* samps[2] = {sampler_.Get(), sampler_.Get()};
+            context_->PSSetSamplers(0, 2, samps);
+            ID3D11ShaderResourceView* env[1] = {envCubeSrv_.Get()};
+            context_->PSSetShaderResources(1, 1, env);
+            XMFLOAT4X4 ident;
+            XMStoreFloat4x4(&ident, XMMatrixIdentity());
+            UploadMatrix(ident);
+
+            const XMFLOAT3 quad[4] = {{-1.0f, 1.0f, 0.5f}, {1.0f, 1.0f, 0.5f},
+                                      {1.0f, -1.0f, 0.5f}, {-1.0f, -1.0f, 0.5f}};
+            const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            DrawQuad(quad, testSrv, white, XMFLOAT3(0.0f, 1.0f, 0.0f));
+
+            context_->CopyResource(stg.Get(), rtTex.Get());
+            D3D11_MAPPED_SUBRESOURCE map{};
+            hr = context_->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &map);
+            if (SUCCEEDED(hr)) {
+                double leftR = 0, leftG = 0, rightR = 0, rightG = 0;
+                double sum = 0, sum2 = 0; int n = 0;
+                for (int y = 1; y < H - 1; ++y) {
+                    const auto* row = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch;
+                    for (int x = 1; x < W - 1; ++x) {
+                        const uint8_t B = row[x * 4 + 0], G = row[x * 4 + 1], R = row[x * 4 + 2];
+                        sum += R + G + B; sum2 += double(R) * R + double(G) * G + double(B) * B; n += 3;
+                        if (x < W / 2) { leftR += R; leftG += G; }
+                        else { rightR += R; rightG += G; }
+                    }
+                }
+                context_->Unmap(stg.Get(), 0);
+                const double mean = n ? sum / n : 0.0;
+                const double var = n ? (sum2 / n - mean * mean) : 0.0;
+                const double leftRG = leftR - leftG;    // 红通道应明显高于绿
+                const double rightGR = rightG - rightR; // 绿通道应明显高于红
+                static unsigned long long sCheckSeq = 0;
+                const unsigned long long seq = ++sCheckSeq;
+                const bool ok = (leftRG > 40.0 * 36.0) && (rightGR > 40.0 * 36.0);
+                pass = ok;
+                if (ok) {
+                    Logf(L"[selfcheck] CARD_OK{card_id=%d, hwnd=%p, phase=%ls, seq=%llu, got_mean=%.2f, got_var=%.2f, left_rg=%.1f, right_gr=%.1f}",
+                         cardId, cardHwnd, phase, seq, mean, var, leftRG / 36.0, rightGR / 36.0);
+                    if (hwnd_) SetWindowTextW(hwnd_, L"PaperSpace Shell");
+                } else {
+                    loggedFail = true;
+                    Logf(L"[selfcheck] CARD_BLANK{card_id=%d, hwnd=%p, expected=red-left/green-right, got_mean=%.2f, got_var=%.2f, frame=%llu, phase=%ls, left_rg=%.1f, right_gr=%.1f}",
+                         cardId, cardHwnd, mean, var, seq, phase, leftRG / 36.0, rightGR / 36.0);
+                    if (hwnd_) SetWindowTextW(hwnd_, L"PaperSpace Shell - CARD_BLANK");
+                }
+            }
+            // 还原主循环下一帧会重新设置的状态（BeginFrame/SetSceneLight 也会再设）
+            D3D11_MAPPED_SUBRESOURCE rm{};
+            if (SUCCEEDED(context_->Map(sceneCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &rm))) {
+                memcpy(rm.pData, sceneLight_, sizeof(sceneLight_));
+                context_->Unmap(sceneCb_.Get(), 0);
+            }
+            ID3D11RenderTargetView* noneRtv = nullptr;
+            context_->OMSetRenderTargets(1, &noneRtv, nullptr);
+            ID3D11ShaderResourceView* noneSrv = nullptr;
+            context_->PSSetShaderResources(0, 1, &noneSrv);
+            context_->PSSetShader(ps_.Get(), nullptr, 0);
+        }
+    }
+    if (!pass && !loggedFail) {
+        Logf(L"[selfcheck] CARD_BLANK{card_id=%d, hwnd=%p, expected=red-left/green-right, got_mean=0.00, got_var=0.00, frame=0, phase=%ls, reason=readback_or_setup_failed, hr=0x%08X}",
+             cardId, cardHwnd, phase, static_cast<unsigned>(hr));
+        if (hwnd_) SetWindowTextW(hwnd_, L"PaperSpace Shell - CARD_BLANK");
+    }
+    testSrv->Release();
+    return pass;
 }
 
 void Renderer::EndFrame() {
