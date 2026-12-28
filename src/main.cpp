@@ -881,11 +881,20 @@ void RayDetachFocus() {
     g_rayFocusTid = 0;
 }
 
-// 把壳插到当前射线目标窗口的正上方，而不是整条置顶带的最顶：
-// 既能保证点击目标窗口后它盖不住场景，又不会压住输入法候选窗/下拉框等属于目标的置顶弹窗。
+// 把壳放到当前射线目标窗口的正上方，而不是整条置顶带的最顶：
+// 既保证选中/点击目标窗口后场景不被真实窗口盖住，也不会压住输入法候选窗/系统 UI 等位于目标之上的窗口。
+// 注意 SetWindowPos(hwnd, after) 是把 hwnd 放到 after 的“下面”：
+// 要放到目标上面，应插在“当前紧挨目标上方的那个窗口”下面；目标已在置顶带最顶时则直接 HWND_TOPMOST。
 void RayRaiseShell() {
-    const HWND after = (g_rayTarget && IsWindow(g_rayTarget)) ? g_rayTarget : HWND_TOPMOST;
-    SetWindowPos(g_shell, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!g_rayTarget || !IsWindow(g_rayTarget)) {
+        SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return;
+    }
+    // 壳已经紧挨在目标正上方：不重复调用 SetWindowPos（避免每帧无谓重排/重绘）
+    if (GetWindow(g_rayTarget, GW_HWNDPREV) == g_shell) return;
+    const HWND aboveTarget = GetWindow(g_rayTarget, GW_HWNDPREV);
+    SetWindowPos(g_shell, aboveTarget ? aboveTarget : HWND_TOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 // 让目标窗口成为真正的前台窗口：

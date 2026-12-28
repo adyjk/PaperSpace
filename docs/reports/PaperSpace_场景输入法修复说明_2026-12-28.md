@@ -35,3 +35,8 @@
 
 - 目标窗口被设为前台后，键盘输入依然由目标窗口原生接收；ESC 仍由全局低级键盘钩子捕获并退出射线模式。
 - 输入法候选窗是否可见取决于各输入法实现，如仍有特定输入法候选被遮挡，可进一步检查其窗口类与 `WS_EX_TOPMOST`/owner 关系。
+## 补充修正（13:36）
+
+`38c44c0` 里 `RayRaiseShell()` 把 `SetWindowPos` 的 `hWndInsertAfter` 传成了 `g_rayTarget`；Win32 语义是“把窗口放到 after 的下面”，结果把 PaperSpace 壳放到了目标真实窗口下面，导致选中/点击后真实窗口盖到场景上挡视野。
+
+已修正为：查 `GetWindow(g_rayTarget, GW_HWNDPREV)` 得到当前紧挨目标上方的窗口 `aboveTarget`，把壳插到 `aboveTarget` 下面（即目标正上方）；目标已在最顶时用 `HWND_TOPMOST`。同时若壳已经紧挨目标上方则直接跳过 `SetWindowPos`，避免每帧无谓重排。
