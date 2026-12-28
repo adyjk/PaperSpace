@@ -39,6 +39,12 @@ struct UserSettings {
     KeyBinding moveDown{kBindingModAlt, 0};    // 默认：按住 Alt
     KeyBinding exitKey{0, 0x1B};               // 默认：Esc，退出射线/卡片指针模式回到 3D 场景
     KeyBinding screenshotKey{0, 0x7B};         // 默认：F12，截图（支持组合键）
+    KeyBinding confineKey{0, 0x77};
+    // 默认：F8，射线模式下切换“光标限制在当前选中窗口内”（再按解除）
+    // 3D 场景快捷操作（同样支持组合键改绑）
+    KeyBinding enterCardKey{0, 0x0D};          // 默认：Enter，对悬停卡片进入真实窗口操作
+    KeyBinding resetLayoutKey{0, 'R'};          // 默认：R，重置卡片布局
+    KeyBinding toggleViewKey{0, 'V'};           // 默认：V，切换第一/第三人称视角
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）

@@ -85,6 +85,14 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.exitKey.vk == 0) s.exitKey = d.exitKey;   // 退出键必须带主键，不能只绑修饰键
     s.screenshotKey = ReadBinding(path, L"screenshot_key", d.screenshotKey);
     if (s.screenshotKey.vk == 0) s.screenshotKey = d.screenshotKey;   // 截图键同样必须带主键
+    s.confineKey = ReadBinding(path, L"confine_key", d.confineKey);
+    if (s.confineKey.vk == 0) s.confineKey = d.confineKey;   // 光标限窗键必须带主键
+    s.enterCardKey = ReadBinding(path, L"enter_card_key", d.enterCardKey);
+    if (s.enterCardKey.vk == 0) s.enterCardKey = d.enterCardKey;
+    s.resetLayoutKey = ReadBinding(path, L"reset_layout_key", d.resetLayoutKey);
+    if (s.resetLayoutKey.vk == 0) s.resetLayoutKey = d.resetLayoutKey;
+    s.toggleViewKey = ReadBinding(path, L"toggle_view_key", d.toggleViewKey);
+    if (s.toggleViewKey.vk == 0) s.toggleViewKey = d.toggleViewKey;
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     if (s.mouseSensDeg < 0.02f) s.mouseSensDeg = 0.02f;
@@ -133,6 +141,10 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"move_down", s.moveDown);
     putBinding(L"exit_mode", s.exitKey);
     putBinding(L"screenshot_key", s.screenshotKey);
+    putBinding(L"confine_key", s.confineKey);
+    putBinding(L"enter_card_key", s.enterCardKey);
+    putBinding(L"reset_layout_key", s.resetLayoutKey);
+    putBinding(L"toggle_view_key", s.toggleViewKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     return true;

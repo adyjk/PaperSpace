@@ -162,6 +162,13 @@ std::atomic<uint32_t> g_rayExitDownVk{0};      // 已吞掉 keydown 的退出键
 std::atomic<bool>  g_rayShot{false};           // 低级键盘钩子：截图键被吞掉并置位 → 截当前目标窗口
 std::atomic<uint32_t> g_rayShotDownVk{0};      // 已吞掉 keydown 的截图键主键，keyup 时一并吞掉
 bool               g_rayShotDown = false;      // 防止截图键长按重复触发截图
+std::atomic<bool>  g_rayConfine{false};          // 低级键盘钩子：光标限窗键被吞掉并置位 → 切换限窗开关
+std::atomic<uint32_t> g_rayConfineDownVk{0};     // 已吞掉 keydown 的限窗键主键，keyup 时一并吞掉
+bool               g_rayConfineDown = false;     // 防止限窗键长按重复切换
+bool               g_rayConfineOn = false;       // 射线模式下是否把虚拟光标限制在选中的窗口内
+HWND               g_rayConfineHwnd = nullptr;   // 光标被限制在其中的卡片窗口
+HWND               g_raySelectedHwnd = nullptr;  // 进入射线模式时选中的卡片窗口
+HWND               g_rayLastHitHwnd = nullptr;   // 最近一次虚拟光标命中的可抓卡片窗口
 bool               g_prevScreenshotKey = false; // 场景模式截图键边沿检测
 HHOOK              g_rayKbHook = nullptr;
 HHOOK              g_rayMouseHook = nullptr;   // 低级鼠标钩子：虚拟光标在空白区时吞掉点击，避免误点到上一个目标窗口
@@ -1145,6 +1152,17 @@ LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
                     return 1;   // 吞掉截图组合键，避免目标窗口收到 F12/组合键
                 }
             }
+            const ps::KeyBinding& cb = g_settings.confineKey;
+            if (cb.vk != 0 && k->vkCode == static_cast<DWORD>(cb.vk)) {
+                if (ExactModsMatch(cb, ctrlDown, altDown, shiftDown)) {
+                    g_rayConfineDownVk.store(k->vkCode);
+                    if (!g_rayConfineDown) {
+                        g_rayConfineDown = true;
+                        g_rayConfine.store(true);
+                    }
+                    return 1;   // 吞掉限窗键，避免目标窗口收到该按键
+                }
+            }
         } else if (k && (wp == WM_KEYUP || wp == WM_SYSKEYUP)) {
             if (g_rayExitDownVk.load() == k->vkCode) {
                 g_rayExitDownVk.store(0);
@@ -1153,6 +1171,11 @@ LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
             if (g_rayShotDownVk.load() == k->vkCode) {
                 g_rayShotDownVk.store(0);
                 g_rayShotDown = false;
+                return 1;
+            }
+            if (g_rayConfineDownVk.load() == k->vkCode) {
+                g_rayConfineDownVk.store(0);
+                g_rayConfineDown = false;
                 return 1;
             }
         }
@@ -1172,6 +1195,76 @@ LRESULT CALLBACK RayMouseProc(int code, WPARAM wp, LPARAM lp) {
         }
     }
     return CallNextHookEx(g_rayMouseHook, code, wp, lp);
+}
+
+struct ScreenQuad {
+    float x[4]{}, y[4]{};
+    bool valid = false;
+};
+
+// 把卡片四角投影到全屏像素坐标（与射线拾取共用同一相机投影矩阵）。
+bool ProjectCardScreenQuad(const Card& c, const XMMATRIX& vp, int w, int h, ScreenQuad& q) {
+    XMFLOAT3 wc[4];
+    SceneGraph::Corners(c, 1.0f, wc);
+    for (int i = 0; i < 4; ++i) {
+        const XMVECTOR clip = XMVector3Transform(XMLoadFloat3(&wc[i]), vp);
+        const float cw = XMVectorGetW(clip);
+        if (cw <= 1e-5f) return false;
+        const float nx = XMVectorGetX(clip) / cw;
+        const float ny = XMVectorGetY(clip) / cw;
+        q.x[i] = (nx * 0.5f + 0.5f) * static_cast<float>(w);
+        q.y[i] = (1.0f - (ny * 0.5f + 0.5f)) * static_cast<float>(h);
+    }
+    q.valid = true;
+    return true;
+}
+
+// 把屏幕点钳制到卡片屏幕四边形内部，并留 1.5px 内边距，避免贴边时拾取落空。
+void ClampPointToScreenQuad(float& x, float& y, const ScreenQuad& q) {
+    if (!q.valid) return;
+    float area = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) & 3;
+        area += q.x[i] * q.y[j] - q.x[j] * q.y[i];
+    }
+    const float sign = area >= 0.0f ? 1.0f : -1.0f;
+    bool inside = true;
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) & 3;
+        const float cross = (q.x[j] - q.x[i]) * (y - q.y[i]) - (q.y[j] - q.y[i]) * (x - q.x[i]);
+        if (cross * sign < -0.01f) { inside = false; break; }
+    }
+    float cx = 0.0f, cy = 0.0f;
+    for (int i = 0; i < 4; ++i) { cx += q.x[i]; cy += q.y[i]; }
+    cx *= 0.25f;
+    cy *= 0.25f;
+
+    float bestD2 = 1e30f, bestX = x, bestY = y;
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) & 3;
+        const float ex = q.x[j] - q.x[i], ey = q.y[j] - q.y[i];
+        const float len2 = ex * ex + ey * ey;
+        float t = len2 > 1e-6f ? ((x - q.x[i]) * ex + (y - q.y[i]) * ey) / len2 : 0.0f;
+        t = Clampf(t, 0.0f, 1.0f);
+        const float px = q.x[i] + ex * t, py = q.y[i] + ey * t;
+        const float d2 = (x - px) * (x - px) + (y - py) * (y - py);
+        if (d2 < bestD2) { bestD2 = d2; bestX = px; bestY = py; }
+    }
+    const float inset = 1.5f;
+    if (inside && bestD2 >= inset * inset) return;
+
+    float ix = cx - bestX, iy = cy - bestY;
+    const float ilen = sqrtf(ix * ix + iy * iy);
+    if (ilen > 1e-4f) { ix /= ilen; iy /= ilen; } else { ix = iy = 0.0f; }
+    if (!inside) {
+        x = bestX + ix * inset;
+        y = bestY + iy * inset;
+    } else {
+        const float d = sqrtf(bestD2);
+        const float push = inset - d;
+        x += ix * push;
+        y += iy * push;
+    }
 }
 
 // 射线模式切换活动目标窗口：旧目标降回普通层（如果原本不是置顶），新目标临时置顶，
@@ -1238,6 +1331,13 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     g_rayShot.store(false);
     g_rayShotDown = false;
     g_rayShotDownVk.store(0);
+    g_rayConfine.store(false);
+    g_rayConfineDown = false;
+    g_rayConfineDownVk.store(0);
+    g_rayConfineOn = false;
+    g_rayConfineHwnd = nullptr;
+    g_raySelectedHwnd = c->hwnd;
+    g_rayLastHitHwnd = c->hwnd;
     // 虚拟光标在场景屏幕空间的起点 = 选中卡片中心的投影；之后 RawInput 位移自由移动这个虚拟光标，
     // 可以滑到别的卡片/窗口上（不再锁死在当前目标窗口客户区里）。
     {
@@ -1308,6 +1408,13 @@ void ExitRayPointer() {
     g_rayShot.store(false);
     g_rayShotDown = false;
     g_rayShotDownVk.store(0);
+    g_rayConfine.store(false);
+    g_rayConfineDown = false;
+    g_rayConfineDownVk.store(0);
+    g_rayConfineOn = false;
+    g_rayConfineHwnd = nullptr;
+    g_raySelectedHwnd = nullptr;
+    g_rayLastHitHwnd = nullptr;
     BringShellFront();
     g_input.Capture(g_shell);
     g_prevLButton = true;
@@ -1666,50 +1773,6 @@ ID3D11ShaderResourceView* GreyLabelSrv(const Card& c) {
     return e.srv.Get();
 }
 
-ID3D11ShaderResourceView* g_hintSrv = nullptr;
-
-// 壳底部常驻提示：用 GDI 画一张 BGRA 文本贴图，再由主渲染管线贴在 NDC 底部。
-ID3D11ShaderResourceView* BuildHintSrv() {
-    const int W = 1536, H = 80;
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = W;
-    bi.bmiHeader.biHeight = -H;   // top-down
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HDC dc = CreateCompatibleDC(nullptr);
-    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    if (!dc || !bmp || !bits) {
-        if (dc) DeleteDC(dc);
-        return nullptr;
-    }
-    HGDIOBJ oldBmp = SelectObject(dc, bmp);
-    auto* p = static_cast<unsigned int*>(bits);
-    const unsigned int bg = (255u << 24) | (38u << 16) | (30u << 8) | 24u;   // BGRA 深色底
-    for (int i = 0; i < W * H; ++i) p[i] = bg;
-
-    HFONT font = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                             L"Microsoft YaHei UI");
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(245, 247, 252));
-    const wchar_t* text = L"左键点卡 / Enter：进入真实窗口操作   ·   ESC：打开设置   ·   F12：截图";
-    RECT tr{0, 0, W, H};
-    DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, oldFont);
-    DeleteObject(font);
-    GdiFlush();
-
-    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    return srv;
-}
-
 // ================= 场景内设置页（GDI 文本贴图 + 全屏 HUD overlay） =================
 // ESC 进入；鼠标系统箭头可见，点击分类/开关/加减/按钮；ESC 返回 3D。
 // 所有改动写入 %LOCALAPPDATA%\PaperSpace\settings.ini 并即时生效。
@@ -1725,15 +1788,15 @@ enum : int {
     kSetRaySpeedMinus = 34, kSetRaySpeedPlus = 35, kSetRaySmoothMinus = 36, kSetRaySmoothPlus = 37,
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42, kSetResetKeys = 43,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
-    kSetKeyBase = 60,   // 60..67 = 前/后/左/右/上/下/退出当前模式/截图 改绑
+    kSetKeyBase = 60,   // 60..71 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角 改绑
 };
-constexpr int kKeyActionCount = 8;   // 0..5 六方向 + 6 退出当前模式 + 7 截图
+constexpr int kKeyActionCount = 12;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
     {L"场景显示", L"提示 / 准星 / 光束", L"控制场景内叠加的辅助显示，改动立即生效。"},
     {L"操控手感", L"灵敏度 / 映射 / 速度", L"调整转头与移动手感，以及射线指针的映射速度与平滑（0 = 最跟手）。"},
-    {L"操作键位", L"方向 / 退出 / 截图", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；纯 ESC 取消，带修饰键的 ESC 可绑定为组合键。"},
+    {L"操作键位", L"方向 / 场景键 / 截图 / 限窗", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；纯 ESC 取消，带修饰键的 ESC 可绑定为组合键。"},
     {L"窗口与桌面", L"窗口层级 / 退出行为", L"退出到桌面前先经过这里；可一键修复被临时置顶的窗口。"},
     {L"布局与重置", L"卡片布局 / 默认设置 / 键位", L"重置卡片位置、恢复默认键位，或把全部自定义项恢复为默认值。"},
 };
@@ -1750,10 +1813,12 @@ void ShowSettingsToast(const std::wstring& msg) {
     g_settingsToastUntil = GetTickCount64() + 2600;
 }
 
-// 0..5 = 前进/后退/左移/右移/上升/下降，6 = 退出当前模式，7 = 截图
+// 0..5 = 前进/后退/左移/右移/上升/下降，6 = 退出当前模式，7 = 截图，8 = 光标限窗，
+// 9 = 进入窗口操作（Enter），10 = 重置卡片布局（R），11 = 切换第一/第三人称（V）
 const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
-        L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图"};
+        L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
+        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -1767,6 +1832,10 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 5: return &g_settings.moveDown;
     case 6: return &g_settings.exitKey;
     case 7: return &g_settings.screenshotKey;
+    case 8: return &g_settings.confineKey;
+    case 9: return &g_settings.enterCardKey;
+    case 10: return &g_settings.resetLayoutKey;
+    case 11: return &g_settings.toggleViewKey;
     default: return nullptr;
     }
 }
@@ -1939,20 +2008,19 @@ void RebuildSettingsSrv() {
 
     if (g_settingsTab == 0) {
         struct Row { const wchar_t* t; const wchar_t* d; int id; bool val; } rows[] = {
-            {L"底部操作提示条", L"在 3D 场景底部显示鼠标/键盘操作提示", kSetShowHint, g_settings.showHint},
             {L"中心准星", L"在 3D 瞄准模式中心显示十字准星", kSetShowCrosshair, g_settings.showCrosshair},
             {L"射线光束", L"射线指针模式下显示从相机射向卡片的蓝色光束", kSetShowRayBeam, g_settings.showRayBeam},
             {L"悬停描边", L"鼠标悬停卡片时显示蓝色高亮描边", kSetShowHoverBorder, g_settings.showHoverBorder},
         };
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 3; ++i) {
             const int y = drawRowBg(i);
             drawRowLabels(y, rows[i].t, rows[i].d);
             drawToggle(y, rows[i].id, rows[i].val);
             addHit(rowX, y, rowW, rowH, rows[i].id);
         }
         {
-            const int y = drawRowBg(4);
-            drawRowLabels(y, L"操作模式截图（默认 F12）", L"3D 场景内按截图键固定截场景画面；进入卡片操作后按此设置：全屏桌面=真实桌面(含菜单/剪贴板，排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
+            const int y = drawRowBg(3);
+            drawRowLabels(y, L"操作模式截图", L"3D 场景内按截图键固定截场景画面；进入卡片操作后按此设置：全屏桌面=真实桌面(含菜单/剪贴板，排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
             const wchar_t* opts[3] = {L"全屏桌面", L"场景画面", L"目标窗口"};
             const int ids[3] = {kSetShotFull, kSetShotScene, kSetShotWindow};
             const int bw = 104, bh = 42, gap = 8;
@@ -1995,7 +2063,7 @@ void RebuildSettingsSrv() {
         }
         {
             const int y = drawRowBg(2);
-            drawRowLabels(y, L"第一人称视角", L"开启后相机位于主体位置；关闭则显示第三人称魔方主体（V 键同效）");
+            drawRowLabels(y, L"第一人称视角", L"开启后相机位于主体位置；关闭则显示第三人称魔方主体（与场景切换视角键同效）");
             drawToggle(y, kSetFirstPerson, g_settings.firstPerson);
             addHit(rowX, y, rowW, rowH, kSetFirstPerson);
         }
@@ -2023,35 +2091,43 @@ void RebuildSettingsSrv() {
             {L"后退", L"向相机朝向水平后退"},
             {L"左移", L"向相机左侧水平平移"},
             {L"右移", L"向相机右侧水平平移"},
-            {L"上升", L"垂直上升（默认按住 Ctrl）"},
-            {L"下降", L"垂直下降（默认按住 Alt）"},
-            {L"退出当前模式", L"射线/卡片指针模式下退出回 3D 场景；默认 Esc，可绑组合键（设置页 ESC 固定返回）"},
-            {L"截图", L"3D 场景内截 PaperSpace 画面；操作模式下按设置截桌面/场景/目标窗口；默认 F12，可绑组合键"},
+            {L"上升", L"垂直上升（默认 Ctrl）"},
+            {L"下降", L"垂直下降（默认 Alt）"},
+            {L"退出当前模式", L"射线/卡片指针回 3D；默认 Esc"},
+            {L"截图", L"场景/操作模式截图；默认 F12"},
+            {L"锁定光标在窗口", L"射线模式光标限制在当前窗口；默认 F8"},
+            {L"进入窗口操作", L"3D 准星选中卡片后进入操作；默认 Enter"},
+            {L"重置卡片布局", L"把所有卡片放回初始卡槽墙；默认 R"},
+            {L"切换第一/第三人称", L"切换主视角（同操控页开关）；默认 V"},
         };
-        const int kRowY0 = 268, kRowStep = 62, kRowH = 56;
+        // 12 项键位：两列 × 6 行紧凑卡片，避免超出设置面板
+        const int kColGap = 16, kColW = (rowW - kColGap) / 2;
+        const int kY0 = 264, kRowStep = 80, kRowH = 70;
         for (int i = 0; i < kKeyActionCount; ++i) {
-            const int y = kRowY0 + i * kRowStep;
+            const int col = i / 6, rowIdx = i % 6;
+            const int x = rowX + col * (kColW + kColGap);
+            const int y = kY0 + rowIdx * kRowStep;
             const int id = kSetKeyBase + i;
             const bool rec = g_keyCaptureActive && g_keyCaptureAction == i;
             const bool hov = hovered(id);
-            roundRect(rowX, y, rowW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
+            roundRect(x, y, kColW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
                       rec ? RGB(245, 158, 11) : RGB(36, 50, 72));
-            drawText(rows[i].t, rowX + 28, y + 2, 420, 26, 20, FW_SEMIBOLD, cText);
-            drawText(rows[i].d, rowX + 28, y + 28, 700, 22, 13, FW_NORMAL, cMuted);
-            const int bw = 104, bh = 38, by = y + (kRowH - bh) / 2;
-            const int bx = controlRight - bw;
-            const int cw = 240, cx = bx - 12 - cw;
+            drawText(rows[i].t, x + 16, y + 6, 262, 24, 17, FW_SEMIBOLD, cText);
+            drawText(rows[i].d, x + 16, y + 34, 266, 22, 12, FW_NORMAL, cMuted);
+            const int bw = 74, bh = 34, by = y + (kRowH - bh) / 2;
+            const int bx = x + kColW - 14 - bw;
+            const int cw = 144, cx = bx - 6 - cw;
             roundRect(cx, by, cw, bh, 10, rec ? RGB(70, 42, 12) : RGB(13, 21, 34),
                       rec ? RGB(245, 158, 11) : RGB(52, 72, 102));
             const std::wstring combo = rec ? L"按下新按键…" : ps::FormatBinding(*GetKeyBindingRef(i));
-            drawText(combo, cx + 10, by, cw - 20, bh, rec ? 15 : 17, FW_SEMIBOLD,
+            drawText(combo, cx + 6, by, cw - 12, bh, rec ? 13 : 14, FW_SEMIBOLD,
                      rec ? RGB(253, 186, 116) : cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             roundRect(bx, by, bw, bh, 10,
                       rec ? RGB(146, 64, 14) : (hov ? RGB(37, 99, 135) : RGB(29, 72, 100)),
                       rec ? RGB(245, 158, 11) : (hov ? cAccent : RGB(48, 110, 145)));
-            drawText(rec ? L"录制中" : L"改绑", bx, by, bw, bh, 16, FW_SEMIBOLD, cText,
+            drawText(rec ? L"录制中" : L"改绑", bx, by, bw, bh, 14, FW_SEMIBOLD, cText,
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            addHit(cx, by, cw + 12 + bw, bh, id);
+            addHit(cx, by, cw + 6 + bw, bh, id);
         }
     } else if (g_settingsTab == 3) {
         {
@@ -2074,7 +2150,7 @@ void RebuildSettingsSrv() {
     } else {
         {
             const int y = drawRowBg(0);
-            drawRowLabels(y, L"重置卡片布局", L"把所有卡片放回初始卡槽墙位置（R 键同效）");
+            drawRowLabels(y, L"重置卡片布局", L"把所有卡片放回初始卡槽墙位置（与场景重置布局键同效）");
             drawAction(y, kSetResetLayout, L"重置卡片布局");
         }
         {
@@ -2084,7 +2160,7 @@ void RebuildSettingsSrv() {
         }
         {
             const int y = drawRowBg(2);
-            drawRowLabels(y, L"恢复默认键位", L"前进/后退/左移/右移/上升/下降/退出当前模式恢复为 W/S/A/D/Ctrl/Alt/Esc");
+            drawRowLabels(y, L"恢复默认键位", L"全部按键恢复默认（方向、退出、截图、限窗、进入窗口、重置布局、切换视角）");
             drawAction(y, kSetResetKeys, L"恢复默认键位");
         }
         {
@@ -2119,7 +2195,7 @@ void RebuildSettingsSrv() {
     }
 
     // 改绑录制提示框：居中覆盖，捕获期间不响应点击
-    if (g_keyCaptureActive && g_keyCaptureAction >= 0 && g_keyCaptureAction < 6) {
+    if (g_keyCaptureActive && g_keyCaptureAction >= 0 && g_keyCaptureAction < kKeyActionCount) {
         const int mx = 450, my = 310, mw = 700, mh = 240;
         roundRect(mx, my, mw, mh, 18, RGB(10, 18, 30), RGB(245, 158, 11), 2);
         const std::wstring title = std::wstring(L"正在改绑：") + KeyActionName(g_keyCaptureAction);
@@ -2234,9 +2310,12 @@ void PollKeyCapture() {
     if (newVk == VK_ESCAPE && modsNow == 0) { CancelKeyCapture(L"esc_poll"); return; }
 
     auto applyBinding = [&](const ps::KeyBinding& nb) {
-        if ((g_keyCaptureAction == 6 || g_keyCaptureAction == 7) && nb.vk == 0) {
-            ShowSettingsToast(g_keyCaptureAction == 6 ? L"退出键必须包含主键，不能只绑修饰键"
-                                                      : L"截图键必须包含主键，不能只绑修饰键");
+        if (g_keyCaptureAction >= 6 && nb.vk == 0) {
+            const wchar_t* msg = L"该键位必须包含主键，不能只绑修饰键";
+            if (g_keyCaptureAction == 6) msg = L"退出键必须包含主键，不能只绑修饰键";
+            else if (g_keyCaptureAction == 7) msg = L"截图键必须包含主键，不能只绑修饰键";
+            else if (g_keyCaptureAction == 8) msg = L"锁定光标键必须包含主键，不能只绑修饰键";
+            ShowSettingsToast(msg);
             g_keyCaptureHeldMods = 0;
             RebuildSettingsSrv();
             return false;
@@ -2301,7 +2380,6 @@ void ApplySettingsAction(int id) {
         return;
     }
     switch (id) {
-    case kSetShowHint: g_settings.showHint = !g_settings.showHint; saveAndToast(g_settings.showHint ? L"已开启底部操作提示条" : L"已关闭底部操作提示条"); break;
     case kSetShowCrosshair: g_settings.showCrosshair = !g_settings.showCrosshair; saveAndToast(g_settings.showCrosshair ? L"已开启中心准星" : L"已关闭中心准星"); break;
     case kSetShowRayBeam: g_settings.showRayBeam = !g_settings.showRayBeam; saveAndToast(g_settings.showRayBeam ? L"已开启射线光束" : L"已关闭射线光束"); break;
     case kSetShowHoverBorder: g_settings.showHoverBorder = !g_settings.showHoverBorder; saveAndToast(g_settings.showHoverBorder ? L"已开启悬停描边" : L"已关闭悬停描边"); break;
@@ -2309,8 +2387,8 @@ void ApplySettingsAction(int id) {
     case kSetShotScene:
     case kSetShotWindow:
         g_settings.screenshotMode = (id == kSetShotFull) ? 0 : (id == kSetShotScene ? 1 : 2);
-        saveAndToast(g_settings.screenshotMode == 0 ? L"F12 截图：全屏桌面" :
-                     (g_settings.screenshotMode == 1 ? L"F12 截图：场景画面" : L"F12 截图：目标窗口"));
+        saveAndToast(g_settings.screenshotMode == 0 ? L"截图键：全屏桌面" :
+                     (g_settings.screenshotMode == 1 ? L"截图键：场景画面" : L"截图键：目标窗口"));
         break;
     case kSetFirstPerson:
         g_settings.firstPerson = !g_settings.firstPerson;
@@ -2377,10 +2455,16 @@ void ApplySettingsAction(int id) {
         g_settings.moveDown = d.moveDown;
         g_settings.exitKey = d.exitKey;
         g_settings.screenshotKey = d.screenshotKey;
+        g_settings.confineKey = d.confineKey;
+        g_settings.enterCardKey = d.enterCardKey;
+        g_settings.resetLayoutKey = d.resetLayoutKey;
+        g_settings.toggleViewKey = d.toggleViewKey;
         SaveUserSettings(g_settings);
-        Logf(L"[settings] restored default key bindings (exitKey=%ls, shotKey=%ls)",
-             ps::FormatBinding(g_settings.exitKey).c_str(), ps::FormatBinding(g_settings.screenshotKey).c_str());
-        ShowSettingsToast(L"已恢复默认键位（退出键 = Esc，截图 = F12）");
+        Logf(L"[settings] restored default key bindings (exitKey=%ls, shotKey=%ls, confineKey=%ls, enterKey=%ls, resetKey=%ls, viewKey=%ls)",
+             ps::FormatBinding(g_settings.exitKey).c_str(), ps::FormatBinding(g_settings.screenshotKey).c_str(),
+             ps::FormatBinding(g_settings.confineKey).c_str(), ps::FormatBinding(g_settings.enterCardKey).c_str(),
+             ps::FormatBinding(g_settings.resetLayoutKey).c_str(), ps::FormatBinding(g_settings.toggleViewKey).c_str());
+        ShowSettingsToast(L"已恢复默认键位（含 Enter / R / V 场景键）");
         break;
     }
     case kSetBackScene:
@@ -2475,12 +2559,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RecoverStaleTopmostAtStartup();
     LoadUserSettings(g_settings);
     g_firstPerson = g_settings.firstPerson;
-    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls",
+    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls confineKey=%ls enterKey=%ls resetKey=%ls viewKey=%ls",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
          g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
          g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0,
          g_settings.screenshotMode, ps::FormatBinding(g_settings.exitKey).c_str(),
-         ps::FormatBinding(g_settings.screenshotKey).c_str());
+         ps::FormatBinding(g_settings.screenshotKey).c_str(), ps::FormatBinding(g_settings.confineKey).c_str(),
+         ps::FormatBinding(g_settings.enterCardKey).c_str(), ps::FormatBinding(g_settings.resetLayoutKey).c_str(),
+         ps::FormatBinding(g_settings.toggleViewKey).c_str());
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -2544,8 +2630,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ImmAssociateContext(g_shell, nullptr);
 
     AddTrayIcon();
-    g_hintSrv = BuildHintSrv();
-    Logf(L"[hint] BuildHintSrv=%p", g_hintSrv);
     if (g_standalone) {
         g_shellShown = false;
         ShowWindow(g_shell, SW_HIDE);
@@ -2828,14 +2912,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
         float mdx = 0.0f, mdy = 0.0f;
         if (g_mode == InputMode::Scene && !g_selfTest) {
-        // 按键边沿（轮询，不受输入法影响）：Enter 归位 / R 重置 / V 切换视角
+        // 3D 场景快捷操作（默认 Enter 进入选中窗口 / R 重置布局 / V 切换视角），均可在设置里改绑
         {
-            static bool prevEnter = false, prevR = false, prevV = false;
-            const bool enterNow = KeyDown(VK_RETURN), rNow = KeyDown('R'), vNow = KeyDown('V');
+            static bool prevEnter = false, prevReset = false, prevView = false;
+            const bool enterNow = KeyHeldExactAsync(g_settings.enterCardKey);
+            const bool resetNow = KeyHeldExactAsync(g_settings.resetLayoutKey);
+            const bool viewNow = KeyHeldExactAsync(g_settings.toggleViewKey);
             if (enterNow && !prevEnter) g_enterKey = true;
-            if (rNow && !prevR) g_resetKey = true;
-            if (vNow && !prevV) g_toggleView = true;
-            prevEnter = enterNow; prevR = rNow; prevV = vNow;
+            if (resetNow && !prevReset) g_resetKey = true;
+            if (viewNow && !prevView) g_toggleView = true;
+            prevEnter = enterNow; prevReset = resetNow; prevView = viewNow;
         }
 
         // ---------------- 1. 鼠标转头（操作主体的朝向；拖卡时也保留，可继续调实体前后俯仰）----------------
@@ -3017,6 +3103,46 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             // 箭头所在像素 = 卡片画面里真正被点中的像素，不会再出现“光标在这、选中在另一边”。
             const long rawDx = g_rawDx.exchange(0);
             const long rawDy = g_rawDy.exchange(0);
+            const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
+            const XMMATRIX vp = CamViewProj(cam, viewTanHalfX, tanHalfY);
+
+            // 自定义“光标限窗”键：再按一次切换 开/关；只限制在当前选中/命中过的可抓窗口内。
+            if (g_rayConfine.exchange(false)) {
+                if (!g_rayConfineOn) {
+                    Card* lock = nullptr;
+                    if (g_rayLastHitHwnd) lock = g_scene.Find(g_rayLastHitHwnd);
+                    if (!lock && g_rayTarget) lock = g_scene.Find(g_rayTarget);
+                    if (!lock && g_raySelectedHwnd) lock = g_scene.Find(g_raySelectedHwnd);
+                    if (lock && lock->capturable && IsWindow(lock->hwnd)) {
+                        g_rayConfineOn = true;
+                        g_rayConfineHwnd = lock->hwnd;
+                        Logf(L"[ray] confine ON hwnd=%p \"%s\" key=%ls", lock->hwnd,
+                             lock->title.substr(0, 24).c_str(), ps::FormatBinding(g_settings.confineKey).c_str());
+                    } else {
+                        Logf(L"[ray] confine key ignored: no capturable selected card");
+                    }
+                } else {
+                    g_rayConfineOn = false;
+                    g_rayConfineHwnd = nullptr;
+                    Logf(L"[ray] confine OFF");
+                }
+            }
+
+            bool confineOn = false;
+            ScreenQuad confineQuad{};
+            Card* confineCard = nullptr;
+            if (g_rayConfineOn && g_rayConfineHwnd) {
+                confineCard = g_scene.Find(g_rayConfineHwnd);
+                if (confineCard && IsWindow(confineCard->hwnd) &&
+                    ProjectCardScreenQuad(*confineCard, vp, w, h, confineQuad)) {
+                    confineOn = true;
+                } else {
+                    g_rayConfineOn = false;
+                    g_rayConfineHwnd = nullptr;
+                    Logf(L"[ray] confine auto-off (card or window gone)");
+                }
+            }
+
             const float mapSpeed = Clampf(g_settings.rayPointerSpeed, 0.2f, 3.0f);
             g_rayTargetX += static_cast<float>(rawDx) * mapSpeed;
             g_rayTargetY += static_cast<float>(rawDy) * mapSpeed;
@@ -3024,6 +3150,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (g_rayTargetX > static_cast<float>(w - 1)) g_rayTargetX = static_cast<float>(w - 1);
             if (g_rayTargetY < 0.0f) g_rayTargetY = 0.0f;
             if (g_rayTargetY > static_cast<float>(h - 1)) g_rayTargetY = static_cast<float>(h - 1);
+            if (confineOn) ClampPointToScreenQuad(g_rayTargetX, g_rayTargetY, confineQuad);
             const float smoothMs = Clampf(g_settings.rayPointerSmoothMs, 0.0f, 200.0f);
             if (smoothMs < 0.5f) {
                 g_rayPosX = g_rayTargetX;
@@ -3034,6 +3161,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 g_rayPosX += (g_rayTargetX - g_rayPosX) * alpha;
                 g_rayPosY += (g_rayTargetY - g_rayPosY) * alpha;
             }
+            if (confineOn) ClampPointToScreenQuad(g_rayPosX, g_rayPosY, confineQuad);
             int px = static_cast<int>(lroundf(g_rayPosX));
             int py = static_cast<int>(lroundf(g_rayPosY));
             if (px < 0) px = 0;
@@ -3043,7 +3171,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_rayPx = px;
             g_rayPy = py;
 
-            const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
             const float ndcx = 2.0f * static_cast<float>(g_rayPx) / static_cast<float>(w) - 1.0f;
             const float ndcy = 1.0f - 2.0f * static_cast<float>(g_rayPy) / static_cast<float>(h);
             const XMMATRIX invRot = XMMatrixRotationX(-cam.pitch) * XMMatrixRotationY(cam.yaw);
@@ -3052,6 +3179,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 XMVectorSet(ndcx * viewTanHalfX, ndcy * tanHalfY, 1.0f, 0.0f), invRot)));
 
             pick = g_scene.Pick(cam.pos, rayDir);
+            if (confineOn && confineCard) {
+                // 锁定状态下强制命中锁定的卡片，避免重叠弹层/近处卡片把目标抢走
+                const int lockIdx = g_scene.IndexOf(confineCard->hwnd);
+                const XMVECTOR n = XMLoadFloat3(&confineCard->normal);
+                const float denom = XMVectorGetX(XMVector3Dot(XMLoadFloat3(&rayDir), n));
+                if (lockIdx >= 0 && fabsf(denom) > 1e-6f) {
+                    const float t = XMVectorGetX(XMVector3Dot(
+                        XMVectorSubtract(XMLoadFloat3(&confineCard->center), XMLoadFloat3(&cam.pos)), n)) / denom;
+                    if (t > 0.0f) {
+                        pick.index = lockIdx;
+                        pick.t = t;
+                        XMStoreFloat3(&pick.point, XMVectorAdd(XMLoadFloat3(&cam.pos), XMVectorScale(XMLoadFloat3(&rayDir), t)));
+                    }
+                }
+            }
             Card* hitCard = g_scene.At(pick.index);
             hoverCard = hitCard;
 
@@ -3115,6 +3257,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         g_ptrLastX = clx;
                         g_ptrLastY = cly;
                         g_rayHasHit = true;
+                        g_rayLastHitHwnd = hitCard->hwnd;
                         onCard = true;
                     }
                 }
@@ -3540,13 +3683,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 g_renderer.DrawHudQuad(g_settingsSrv, full, white);
             }
         } else {
-        // 壳底部常驻提示条（NDC 叠层，不改变卡片/抓帧/交互）
-        if (g_hintSrv && g_settings.showHint) {
-            const XMFLOAT3 hintQuad[4] = {{-0.43f, -0.925f, 0.1f}, {0.43f, -0.925f, 0.1f},
-                                          {0.43f, -0.985f, 0.1f}, {-0.43f, -0.985f, 0.1f}};
-            const float hintWhite[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            g_renderer.DrawHudQuad(g_hintSrv, hintQuad, hintWhite);
-        }
         if (g_mode == InputMode::Scene && g_settings.showCrosshair)
             g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
         // 射线指针模式：光束终点 + 卡片内虚拟光标箭头，两者和真实输入落点共用同一个客户区坐标
@@ -3573,7 +3709,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         // 可见光标必须最后画（内部会切到 NDC identity 矩阵）
         if (g_mode == InputMode::RayPointer && g_rayCursorValid)
-            g_renderer.DrawRayCursor(g_rayCursorNdcX, g_rayCursorNdcY, 40.0f);
+            g_renderer.DrawRayCursor(g_rayCursorNdcX, g_rayCursorNdcY, 40.0f, g_rayConfineOn);
         }
         if (wantSceneShot) {
             std::vector<uint8_t> bgra;
@@ -3616,7 +3752,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     RestoreAllTrackedTopmost(L"shutdown");
     RemoveTrayIcon();
-    if (g_hintSrv) { g_hintSrv->Release(); g_hintSrv = nullptr; }
     if (g_settingsSrv) { g_settingsSrv->Release(); g_settingsSrv = nullptr; }
     g_input.Release();
     g_entityBridge.Stop();

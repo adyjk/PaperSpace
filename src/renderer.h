@@ -48,7 +48,7 @@ public:
     // 屏幕中心十字准星（NDC 空间，必须在 EndFrame 前、最后调用；会改写 CB 为 identity）
     void DrawCrosshair(float halfLenPx, float thicknessPx);
     // 射线模式卡片内虚拟光标箭头：尖端锚在 NDC (ndcX, ndcY)，heightPx 为物理像素高度，永远画在最上层
-    void DrawRayCursor(float ndcX, float ndcY, float heightPx);
+    void DrawRayCursor(float ndcX, float ndcY, float heightPx, bool confined = false);
     void EndFrame();
     // 截取当前帧 backbuffer（必须在 Present 之前调用），输出 top-down BGRA 紧密行。
     bool CaptureBackBuffer(std::vector<uint8_t>& bgra, UINT& outW, UINT& outH);

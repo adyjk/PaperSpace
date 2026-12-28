@@ -713,7 +713,7 @@ void Renderer::DrawCrosshair(float halfLenPx, float thicknessPx) {
     DrawQuad(vbar, nullptr, rgba);
 }
 
-void Renderer::DrawRayCursor(float ndcX, float ndcY, float heightPx) {
+void Renderer::DrawRayCursor(float ndcX, float ndcY, float heightPx, bool confined) {
     if (!device_ || !context_ || !ps_) return;
     XMFLOAT4X4 ident;
     XMStoreFloat4x4(&ident, XMMatrixIdentity());
@@ -738,9 +738,9 @@ void Renderer::DrawRayCursor(float ndcX, float ndcY, float heightPx) {
         }
     };
     const float outline[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    const float fill[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float fill[4] = {1.0f, confined ? 0.72f : 1.0f, confined ? 0.20f : 1.0f, 1.0f};
     drawPoly(1.28f, outline);   // 黑描边
-    drawPoly(1.0f, fill);       // 白箭头
+    drawPoly(1.0f, fill);       // 白箭头（锁定窗口时变橙色提示）
 }
 
 void Renderer::DrawHudQuad(ID3D11ShaderResourceView* srv, const XMFLOAT3 corners[4], const float rgba[4]) {
