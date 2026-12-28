@@ -41,6 +41,7 @@ struct Card {
     // 悬浮弹层小卡（右键菜单 / 下拉 / 剪贴板等）：不占卡片墙槽位，贴在父卡或焦点卡前
     bool               isPopup = false;
     HWND               popupParent{};  // 快照里的 owner root；空 = 无 owner 弹层，挂到当前焦点卡
+    HWND               popupGroup{};   // 同组标识（owner 链根）；同组只保留面积最大的那个
     HWND               popupAnchor{};  // 实际跟随的父卡 hwnd
     bool               popupSystemOverlay = false; // true=系统浮层(剪贴板等，贴右下角)；false=菜单/owned(按父窗相对位置)
 };

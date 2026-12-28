@@ -4,6 +4,8 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <cwctype>
 
 #include "common.h"
@@ -186,7 +188,7 @@ void ClassifyAndPushMain(EnumCtx& ctx, HWND hwnd, const std::wstring& title) {
 }
 
 void PushPopup(EnumCtx& ctx, HWND hwnd, const RECT& frame, std::wstring title, HWND parent,
-               bool systemOverlay) {
+               bool systemOverlay, HWND groupKey = nullptr) {
     WindowInfo wi;
     wi.hwnd = hwnd;
     wi.title = std::move(title);
@@ -195,6 +197,7 @@ void PushPopup(EnumCtx& ctx, HWND hwnd, const RECT& frame, std::wstring title, H
     wi.capturable = true;
     wi.isPopup = true;
     wi.parentHwnd = parent;
+    wi.groupKey = groupKey ? groupKey : hwnd;
     wi.systemOverlay = systemOverlay;
     ctx.out->push_back(std::move(wi));
 }
@@ -257,10 +260,13 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const int fh = frame.bottom - frame.top;
     if (fw < 16 || fh < 12) return TRUE;
     if (!Intersects(frame, ctx.primary)) return TRUE;
-    const long long area = static_cast<long long>(fw) * fh;
-    // 全屏/半屏级的大浮层不当小卡（通知中心等大面板）；小浮窗/菜单/剪贴板都远小于该阈值
-    if (area > screenArea * 60 / 100) return TRUE;
 
+    // 系统浮层（Win+V 剪贴板 / 输入体验 / 音量面板等）先于面积阈值判定。
+    //
+    // 实测（2026-12-28）：TextInputHost.exe 的 Windows.UI.Core.CoreWindow 是**全屏**宿主
+    //   1920x1080 @ (0,0)，剪贴板面板是它用 DirectComposition 画在里面的，不是独立顶层窗。
+    // 若把面积阈值放在前面，这个全屏宿主会被当成"通知中心级别的大面板"直接拒掉，
+    // 剪贴板就永远进不了场景（日志里 system overlay 一次都没出现过）。
     if (systemOverlay) {
         // 无 owner 的系统浮层：挂到当前焦点卡（由 SceneGraph 根据 RayTarget/悬停/前台决定锚点）
         const wchar_t* fallback = (procBase == L"textinputhost.exe") ? L"剪贴板" : L"系统面板";
@@ -270,6 +276,10 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         PushPopup(ctx, hwnd, frame, std::move(t), nullptr, true);
         return TRUE;
     }
+
+    const long long area = static_cast<long long>(fw) * fh;
+    // 全屏/半屏级的大浮层不当小卡（通知中心等大面板）；小浮窗/菜单/剪贴板都远小于该阈值
+    if (area > screenArea * 60 / 100) return TRUE;
 
     const HWND directOwner = GetWindow(hwnd, GW_OWNER);
     const bool isClassicMenu = EqualsNoCase(cls, L"#32768");
@@ -292,6 +302,9 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         const bool rootIsXamlHost = GetClassNameW(root, rootCls, _countof(rootCls)) &&
                                     IsXamlPopupHostClass(rootCls);
         if (rootIsXamlHost) {
+            // 同一 XAML 宿主派生的多个顶层窗口属于同一个菜单组（主菜单 + "更多选项"条），
+            // 用宿主本身当组键，SceneGraph 据此只保留组内面积最大的那个。
+            const HWND groupKey = root;
             // 沿链上溯到的候选（若仍是 XAML 宿主则继续上溯），找到应用主窗就用它当锚点
             HWND up = GetWindow(root, GW_OWNER);
             while (up) {
@@ -311,6 +324,10 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
                 // 就是挂在桌面/explorer 上的，无应用主窗可依。
                 parent = nullptr;
             }
+            std::wstring t = title;
+            if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
+            PushPopup(ctx, hwnd, frame, std::move(t), parent, false, groupKey);
+            return TRUE;
         } else {
             if (!IsWindowVisible(root)) return TRUE;
             wchar_t rcls[160] = {};
@@ -354,6 +371,38 @@ std::vector<WindowInfo> WindowWatcher::Snapshot() const {
     std::vector<WindowInfo> out;
     ctx.out = &out;
     EnumWindows(&EnumProc, reinterpret_cast<LPARAM>(&ctx));
+
+    // 同组过滤：Win11 XAML 菜单会开多个顶层窗口（主菜单 + "更多选项"条），同属一个 groupKey。
+    // 只保留组内面积最大的那个，其余附属窗口整个丢掉——场景（SceneGraph）和抓帧（CapturePool）
+    // 共用这份列表，在这里过滤保证两边一致，附属窗口不会白建 WGC 会话。
+    {
+        std::unordered_map<HWND, const WindowInfo*> groupPrimary;
+        auto areaOf = [](const WindowInfo& w) -> long long {
+            return static_cast<long long>(w.frame.right - w.frame.left) * (w.frame.bottom - w.frame.top);
+        };
+        for (const auto& w : out) {
+            if (!w.isPopup) continue;
+            HWND key = w.groupKey ? w.groupKey : w.hwnd;
+            auto it = groupPrimary.find(key);
+            if (it == groupPrimary.end()) groupPrimary.emplace(key, &w);
+            else if (areaOf(w) > areaOf(*it->second)) it->second = &w;
+        }
+        std::unordered_set<HWND> keep;
+        for (const auto& kv : groupPrimary) keep.insert(kv.second->hwnd);
+
+        std::vector<WindowInfo> filtered;
+        filtered.reserve(out.size());
+        for (auto& w : out) {
+            if (w.isPopup && !keep.count(w.hwnd)) {
+                Logf(L"[window] drop popup companion hwnd=%p group=%p (%dx%d)", w.hwnd,
+                     w.groupKey ? w.groupKey : w.hwnd,
+                     w.frame.right - w.frame.left, w.frame.bottom - w.frame.top);
+                continue;
+            }
+            filtered.push_back(std::move(w));
+        }
+        out.swap(filtered);
+    }
     return out;
 }
 

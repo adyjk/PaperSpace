@@ -1,3 +1,6 @@
+#include <unordered_map>
+#include <unordered_set>
+
 #include "scene_graph.h"
 
 #include <algorithm>
@@ -231,6 +234,13 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
     }
 
     // ---------------- 弹层浮卡（右键菜单 / 下拉 / 剪贴板等）----------------
+    //
+    // Win11 的 XAML 右键菜单会同时开**两个**顶层窗口：主菜单（约 515x558）和一条
+    // 附属的"更多选项"条（约 515x136），同属一个 owner 链（explorer.exe 的 XAML 岛）。
+    // 两个都建成卡就会在场景里出现两份菜单。
+    // 这里按 owner 链分组，每组只保留面积最大的那个作为弹层卡，其余附属窗口丢弃。
+    // 同组附属窗口（Win11 菜单的"更多选项"条等）已在 WindowWatcher::Snapshot 源头过滤掉，
+    // 这里收到的都是各组的主窗口。
     for (const auto& w : windows) {
         if (!w.isPopup) continue;
         const int fw = w.frame.right - w.frame.left;
@@ -245,6 +255,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             existing->frame = w.frame;
             existing->aspect = aspect;
             existing->popupParent = w.parentHwnd;
+            existing->popupGroup = w.groupKey;
             existing->popupSystemOverlay = w.systemOverlay;
             existing->pinned = true;
             continue;
@@ -261,6 +272,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
         c.dragging = false;
         c.isPopup = true;
         c.popupParent = w.parentHwnd;
+        c.popupGroup = w.groupKey;
         c.popupSystemOverlay = w.systemOverlay;
         c.halfW = 0.10f;
         c.halfH = 0.10f;

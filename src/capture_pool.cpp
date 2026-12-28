@@ -73,9 +73,15 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
 
         // 尺寸和帧池不一致：说明窗口正在拖拽/缩放。只记 pending，尺寸变化就重新计时；
         // 稳定满 kResizeSettleMs 后由 Tick() 统一 Recreate，期间继续展示最后一帧好帧（不再每帧重建丢帧）。
+        //
+        // 弹层（staticPopup）例外：Win11 XAML 菜单是动态布局的，item.Size() 在窗口刚创建时
+        // 往往还是旧值/0，实际尺寸要等布局完成才稳定。若按普通路径走，这第一帧会被丢弃，
+        // 而冻结分支在尺寸检查之后，永远等不到"尺寸一致"的帧 → srv 始终为空 → 卡渲染成空白。
+        // 实测症状：[stats] frames=1 srv=0，卡片是空的。
+        // 所以弹层不走丢弃路径：直接按帧的实际尺寸建纹理冻结。
         {
             std::lock_guard<std::mutex> lock(e->mtx);
-            if (contentSize.Width > 0 && contentSize.Height > 0 &&
+            if (!e->staticPopup && contentSize.Width > 0 && contentSize.Height > 0 &&
                 (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height)) {
                 LARGE_INTEGER qpc;
                 QueryPerformanceCounter(&qpc);
@@ -100,7 +106,11 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
         if (!tex) return;
 
         std::lock_guard<std::mutex> lock(e->mtx);
-        if (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height) return;  // 期间 Tick 已重建
+        // 弹层不因尺寸不匹配丢帧（见上）；主卡仍按原逻辑丢弃"期间 Tick 已重建"的帧
+        if (!e->staticPopup &&
+            (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height)) {
+            return;
+        }
 
         // 弹层静图：只保留第一帧（复制到自己的 DEFAULT 纹理），随后由 Tick 关掉 WGC 会话
         if (e->staticPopup && !e->staticDone) {

@@ -26,6 +26,9 @@ struct WindowInfo {
     bool         capturable = false; // Normal / Popup 为 true
     bool         isPopup = false;    // 顶层弹层：不参与卡片墙排槽，浮在父卡/焦点卡前
     HWND         parentHwnd{};       // 有 owner 的弹层 = root owner 主窗口；空 = 无 owner 系统浮层，挂到当前焦点卡
+    // 同组标识：同一 owner 链（Win11 XAML 弹层宿主）派生出的多个顶层窗口属于"同一个菜单"，
+    // 只保留面积最大的作为场景卡，其余是附属窗口（如"更多选项"条），否则场景里会出现两份菜单。
+    HWND         groupKey{};          // = owner 链根（XAML 宿主）；无 owner 时 = hwnd 自身
     bool         systemOverlay = false; // 系统壳浮层（剪贴板 / 输入体验等），WGC 抓不到时显示占位标题
 };
 
