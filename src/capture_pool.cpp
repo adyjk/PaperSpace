@@ -9,6 +9,8 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -439,6 +441,161 @@ void CapturePool::Shutdown() {
     impl_->winrtDevice = nullptr;
     impl_->device = nullptr;
     impl_->context = nullptr;
+}
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+bool CapturePrimaryMonitorBgra(HWND shell, ID3D11Device* device, ID3D11DeviceContext* context,
+                               std::vector<BYTE>& bgra, UINT& outW, UINT& outH) {
+    if (!device || !context) return false;
+
+    ComPtr<IDXGIDevice> dxgi;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) return false;
+    winrt::com_ptr<IInspectable> insp;
+    HRESULT hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), insp.put());
+    if (FAILED(hr)) { LogHr(L"CaptureMonitor CreateDirect3D11Device", hr); return false; }
+    WGD3D::IDirect3DDevice winrtDev = insp.as<WGD3D::IDirect3DDevice>();
+    if (!winrtDev) return false;
+
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!mon) mon = MonitorFromWindow(shell, MONITOR_DEFAULTTOPRIMARY);
+    if (!mon) return false;
+
+    DWORD prevAffinity = WDA_NONE;
+    bool affinityChanged = false;
+    if (shell && IsWindow(shell)) {
+        GetWindowDisplayAffinity(shell, &prevAffinity);
+        if (!SetWindowDisplayAffinity(shell, WDA_EXCLUDEFROMCAPTURE)) {
+            Logf(L"[shot] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed err=%lu", GetLastError());
+        } else {
+            affinityChanged = true;
+            Sleep(120);   // 给 DWM 一帧时间把 3D 壳从合成捕获中排除
+        }
+    }
+
+    bool ok = false;
+    WGC::Direct3D11CaptureFramePool pool{nullptr};
+    WGC::GraphicsCaptureSession session{nullptr};
+    WGC::GraphicsCaptureItem item{nullptr};
+    try {
+        auto interop = winrt::get_activation_factory<WGC::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        winrt::check_hresult(interop->CreateForMonitor(
+            mon, winrt::guid_of<WGC::GraphicsCaptureItem>(), winrt::put_abi(item)));
+        if (!item) throw winrt::hresult_error(E_FAIL, L"CreateForMonitor returned null item");
+
+        const auto size = item.Size();
+        if (size.Width <= 0 || size.Height <= 0) throw winrt::hresult_error(E_FAIL, L"empty monitor size");
+        pool = WGC::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDev, kPixelFormat, 2, size);
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        int gotFrames = 0;
+        ComPtr<ID3D11Texture2D> frozen;
+        UINT fw = 0, fh = 0;
+        winrt::event_token token = pool.FrameArrived([&](const WGC::Direct3D11CaptureFramePool& sender,
+                                                           const winrt::Windows::Foundation::IInspectable&) {
+            try {
+                auto frame = sender.TryGetNextFrame();
+                if (!frame) return;
+                ComPtr<ID3D11Texture2D> tex;
+                {
+                    auto surface = frame.Surface();
+                    auto access = surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                    winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(&tex)));
+                }
+                frame.Close();
+                if (!tex) return;
+                D3D11_TEXTURE2D_DESC src{};
+                tex->GetDesc(&src);
+                D3D11_TEXTURE2D_DESC dd{};
+                dd.Width = src.Width; dd.Height = src.Height;
+                dd.MipLevels = 1; dd.ArraySize = 1; dd.Format = src.Format;
+                dd.SampleDesc = src.SampleDesc;
+                dd.Usage = D3D11_USAGE_DEFAULT;
+                dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                ComPtr<ID3D11Texture2D> copy;
+                if (FAILED(device->CreateTexture2D(&dd, nullptr, &copy)) || !copy) return;
+                ComPtr<ID3D11DeviceContext> ctx;
+                device->GetImmediateContext(&ctx);
+                if (!ctx) return;
+                ctx->CopyResource(copy.Get(), tex.Get());
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    frozen = std::move(copy);
+                    fw = src.Width; fh = src.Height;
+                    ++gotFrames;
+                }
+                cv.notify_all();
+            } catch (...) {
+            }
+        });
+        session = pool.CreateCaptureSession(item);
+        try { session.IsCursorCaptureEnabled(true); } catch (...) {}
+        try {
+            if (WGC::GraphicsCaptureSession::IsSupported()) session.IsBorderRequired(false);
+        } catch (...) {}
+        session.StartCapture();
+
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return gotFrames >= 1; });
+        }
+        if (session) session.Close();
+        try { if (pool) pool.FrameArrived(token); } catch (...) {}
+        if (pool) pool.Close();
+
+        ComPtr<ID3D11Texture2D> tex;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            tex = frozen;
+        }
+        if (tex && fw > 0 && fh > 0) {
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            D3D11_TEXTURE2D_DESC sd = d;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            sd.MiscFlags = 0;
+            sd.ArraySize = 1; sd.MipLevels = 1;
+            sd.SampleDesc.Count = 1; sd.SampleDesc.Quality = 0;
+            ComPtr<ID3D11Texture2D> staging;
+            hr = device->CreateTexture2D(&sd, nullptr, &staging);
+            if (SUCCEEDED(hr) && staging) {
+                context->CopyResource(staging.Get(), tex.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+                if (SUCCEEDED(hr)) {
+                    const UINT w = fw, h = fh;
+                    const size_t rowBytes = static_cast<size_t>(w) * 4;
+                    bgra.resize(rowBytes * h);
+                    for (UINT y = 0; y < h; ++y) {
+                        std::memcpy(bgra.data() + static_cast<size_t>(y) * rowBytes,
+                                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                                    rowBytes);
+                    }
+                    context->Unmap(staging.Get(), 0);
+                    outW = w; outH = h;
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) Logf(L"[shot] monitor capture got no frame (got=%d)", gotFrames);
+    } catch (const winrt::hresult_error& ex) {
+        Logf(L"[shot] monitor capture failed hr=0x%08X msg=%s", static_cast<unsigned>(ex.code().value),
+             ex.message().c_str());
+        try { if (session) session.Close(); if (pool) pool.Close(); } catch (...) {}
+    } catch (...) {
+        Logf(L"[shot] monitor capture failed unknown");
+        try { if (session) session.Close(); if (pool) pool.Close(); } catch (...) {}
+    }
+
+    if (affinityChanged && shell && IsWindow(shell)) {
+        SetWindowDisplayAffinity(shell, prevAffinity ? prevAffinity : WDA_NONE);
+    }
+    return ok;
 }
 
 }  // namespace ps

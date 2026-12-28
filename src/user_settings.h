@@ -23,6 +23,7 @@ struct UserSettings {
     bool showCrosshair = true;     // 3D 中心准星
     bool showRayBeam = true;       // 射线模式光束
     bool showHoverBorder = true;   // 悬停卡片蓝色描边
+    int screenshotMode = 0;        // F12 截图范围：0=全屏桌面(排除 3D 壳)，1=场景画面(壳 backbuffer)，2=目标窗口(射线目标原始分辨率)
     // 操控手感
     bool firstPerson = false;      // 第一人称（关闭 = 第三人称魔方主体）
     float mouseSensDeg = 0.06f;    // 度 / 物理像素

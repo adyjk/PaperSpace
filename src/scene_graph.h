@@ -4,6 +4,7 @@
 #include <DirectXMath.h>
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "window_watcher.h"
@@ -39,8 +40,9 @@ struct Card {
 
     // 悬浮弹层小卡（右键菜单 / 下拉 / 剪贴板等）：不占卡片墙槽位，贴在父卡或焦点卡前
     bool               isPopup = false;
-    HWND               popupParent{};  // 快照里的 owner root；空 = 无 owner 系统浮层，挂到当前焦点卡
+    HWND               popupParent{};  // 快照里的 owner root；空 = 无 owner 弹层，挂到当前焦点卡
     HWND               popupAnchor{};  // 实际跟随的父卡 hwnd
+    bool               popupSystemOverlay = false; // true=系统浮层(剪贴板等，贴右下角)；false=菜单/owned(按父窗相对位置)
 };
 
 struct PickResult {
@@ -88,6 +90,7 @@ private:
     void ApplySize(Card& c);
     void UpdatePopups();   // 每帧按父卡当前位姿重算浮层小卡（跟着父卡拖动/缩放）
     std::vector<Card> cards_;
+    std::unordered_map<HWND, int> pendingNew_;   // 新主窗口连续出现计数：>=2 快照才入墙，避免瞬态弹层引重排
     float layoutScale_ = 1.0f;   // 整墙自适应缩放：初始视野内放不下所有行时按比例缩小卡片与间距
 };
 

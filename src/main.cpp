@@ -1671,6 +1671,7 @@ enum : int {
     kSetTabBase = 10,
     kSetShowHint = 20, kSetShowCrosshair = 21, kSetShowRayBeam = 22, kSetShowHoverBorder = 23,
     kSetFirstPerson = 24, kSetFixStray = 25, kSetKeepTray = 26,
+    kSetShotFull = 27, kSetShotScene = 28, kSetShotWindow = 29,
     kSetSensMinus = 30, kSetSensPlus = 31, kSetSpeedMinus = 32, kSetSpeedPlus = 33,
     kSetRaySpeedMinus = 34, kSetRaySpeedPlus = 35, kSetRaySmoothMinus = 36, kSetRaySmoothPlus = 37,
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42,
@@ -1895,6 +1896,26 @@ void RebuildSettingsSrv() {
             drawRowLabels(y, rows[i].t, rows[i].d);
             drawToggle(y, rows[i].id, rows[i].val);
             addHit(rowX, y, rowW, rowH, rows[i].id);
+        }
+        {
+            const int y = drawRowBg(4);
+            drawRowLabels(y, L"F12 截图范围", L"全屏桌面=真实桌面(含菜单/剪贴板，自动排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
+            const wchar_t* opts[3] = {L"全屏桌面", L"场景画面", L"目标窗口"};
+            const int ids[3] = {kSetShotFull, kSetShotScene, kSetShotWindow};
+            const int bw = 104, bh = 42, gap = 8;
+            const int by = y + (rowH - bh) / 2;
+            int bx = controlRight - (bw * 3 + gap * 2);
+            for (int i = 0; i < 3; ++i) {
+                const bool active = (g_settings.screenshotMode == i);
+                const bool hov = hovered(ids[i]);
+                roundRect(bx, by, bw, bh, 10,
+                          active ? RGB(24, 78, 108) : (hov ? RGB(44, 62, 88) : RGB(31, 43, 62)),
+                          active ? cAccent : RGB(55, 74, 100));
+                drawText(opts[i], bx, by, bw, bh, 16, active ? FW_SEMIBOLD : FW_NORMAL,
+                         active ? cAccent : cText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                addHit(bx, by, bw, bh, ids[i]);
+                bx += bw + gap;
+            }
         }
     } else if (g_settingsTab == 1) {
         auto addStepperHits = [&](int y, int minusId, int plusId) {
@@ -2222,6 +2243,13 @@ void ApplySettingsAction(int id) {
     case kSetShowCrosshair: g_settings.showCrosshair = !g_settings.showCrosshair; saveAndToast(g_settings.showCrosshair ? L"已开启中心准星" : L"已关闭中心准星"); break;
     case kSetShowRayBeam: g_settings.showRayBeam = !g_settings.showRayBeam; saveAndToast(g_settings.showRayBeam ? L"已开启射线光束" : L"已关闭射线光束"); break;
     case kSetShowHoverBorder: g_settings.showHoverBorder = !g_settings.showHoverBorder; saveAndToast(g_settings.showHoverBorder ? L"已开启悬停描边" : L"已关闭悬停描边"); break;
+    case kSetShotFull:
+    case kSetShotScene:
+    case kSetShotWindow:
+        g_settings.screenshotMode = (id == kSetShotFull) ? 0 : (id == kSetShotScene ? 1 : 2);
+        saveAndToast(g_settings.screenshotMode == 0 ? L"F12 截图：全屏桌面" :
+                     (g_settings.screenshotMode == 1 ? L"F12 截图：场景画面" : L"F12 截图：目标窗口"));
+        break;
     case kSetFirstPerson:
         g_settings.firstPerson = !g_settings.firstPerson;
         g_firstPerson = g_settings.firstPerson;
@@ -2369,10 +2397,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RecoverStaleTopmostAtStartup();
     LoadUserSettings(g_settings);
     g_firstPerson = g_settings.firstPerson;
-    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d",
+    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
          g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
-         g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0);
+         g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0,
+         g_settings.screenshotMode);
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -2674,15 +2703,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             continue;
         }
 
-        // F12 截图：场景模式截 PaperSpace 当前画面；射线模式截当前目标窗口原始分辨率（WGC 帧）
+        // F12 截图：按设置选择 0=全屏桌面(排除 3D 壳) / 1=场景画面(壳 backbuffer) / 2=目标窗口(射线目标原始分辨率)
         bool wantSceneShot = false;
+        bool wantFullShot = false;
         {
             const bool f12 = KeyDown(VK_F12);
             const bool f12Edge = f12 && !g_prevF12;
             g_prevF12 = f12;
+            bool shotTriggered = false;
             if (g_mode == InputMode::RayPointer) {
-                if (g_rayShot.exchange(false) || f12Edge) {
-                    if (g_rayTarget && IsWindow(g_rayTarget)) {
+                shotTriggered = g_rayShot.exchange(false) || f12Edge;
+            } else if (g_mode == InputMode::Scene) {
+                shotTriggered = f12Edge;
+            }
+            if (shotTriggered && !g_selfTest) {
+                const int mode = g_settings.screenshotMode;
+                if (mode == 2) {
+                    if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
                         std::vector<BYTE> bgra;
                         UINT sw = 0, sh = 0;
                         if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
@@ -2693,11 +2730,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                             Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
                         }
                     } else {
-                        Logf(L"[shot] ray screenshot ignored (no active target)");
+                        Logf(L"[shot] screenshot mode=target_window outside ray mode -> fallback scene");
+                        wantSceneShot = true;
                     }
+                } else if (mode == 1) {
+                    wantSceneShot = true;
+                } else {
+                    wantFullShot = true;
                 }
-            } else if (g_mode == InputMode::Scene && f12Edge && !g_selfTest) {
-                wantSceneShot = true;
             }
         }
 
@@ -3462,6 +3502,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         g_loopPhase.store(4);   // present
         g_renderer.EndFrame();
+        if (wantFullShot) {
+            std::vector<BYTE> bgra;
+            UINT sw = 0, sh = 0;
+            if (ps::CapturePrimaryMonitorBgra(g_shell, g_renderer.Device(), g_renderer.Context(), bgra, sw, sh)) {
+                SaveScreenshot(g_shell, L"desktop", bgra, sw, sh);
+            } else {
+                Logf(L"[shot] full desktop capture failed");
+            }
+        }
     }
 
     g_watchdogStop.store(true);

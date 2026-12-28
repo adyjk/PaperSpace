@@ -36,20 +36,26 @@ const wchar_t* const kExcludedClasses[] = {
     L"EdgeUiInputTopWndClass",
 };
 
-// 不作为悬浮小卡捕获的噪声弹层（提示气泡、IME 候选/UI、阴影、开始菜单输入岛等）。
+// 不作为悬浮小卡捕获的噪声弹层（提示气泡、IME 候选/UI、阴影等）。
+// 注意：XAML 弹层宿主（XamlExplorerHostIslandWindow 等）已移到白名单，按弹层/系统浮层处理。
 const wchar_t* const kJunkPopupClasses[] = {
     L"tooltips_class32",
     L"SysShadow",
     L"IME",
     L"MSCTFIME UI",
     L"Default IME",
-    L"XamlExplorerHostIslandWindow",
-    L"Xaml_WindowedPopupClass",
-    L"Windows.UI.Composition.DesktopWindowContentBridge",
 };
 
 bool EqualsNoCase(const wchar_t* a, const wchar_t* b) {
     return _wcsicmp(a, b) == 0;
+}
+
+// Win11 / WinUI 的 XAML 弹层宿主：常带标题“主机弹出窗口”，且没有 WS_EX_TOOLWINDOW，
+// 必须在普通主窗口判定之前拦截，否则会被当普通主卡塞进卡片墙并触发整墙重排。
+bool IsXamlPopupHostClass(const wchar_t* cls) {
+    return EqualsNoCase(cls, L"XamlExplorerHostIslandWindow") ||
+           EqualsNoCase(cls, L"Xaml_WindowedPopupClass") ||
+           EqualsNoCase(cls, L"Windows.UI.Composition.DesktopWindowContentBridge");
 }
 
 bool IsExcludedClass(const wchar_t* cls) {
@@ -187,9 +193,13 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     std::wstring procBase;
     GetProcessBaseName(pid, procBase);
     const bool coreWindow = EqualsNoCase(cls, L"Windows.UI.Core.CoreWindow");
-    const bool systemOverlay = coreWindow && IsSystemOverlayProcess(procBase);
+    const bool xamlHost = IsXamlPopupHostClass(cls);
+    const bool systemOverlayProc = IsSystemOverlayProcess(procBase);
+    const bool systemOverlay = (coreWindow || xamlHost) && systemOverlayProc;
     if (coreWindow && !systemOverlay) return TRUE;   // 开始菜单/搜索/其他 CoreWindow 仍不抓
     if (IsExcludedClass(cls)) return TRUE;
+    // junk class 在进入普通主窗口路径之前就排除；XAML 宿主已移出 junk 白名单，下面走弹层路径。
+    if (!systemOverlay && !xamlHost && IsJunkPopupClass(cls)) return TRUE;
 
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const bool tool = (ex & WS_EX_TOOLWINDOW) != 0;
@@ -206,15 +216,15 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const long long screenH = static_cast<long long>(ctx.primary.bottom - ctx.primary.top);
     const long long screenArea = screenW > 0 && screenH > 0 ? screenW * screenH : 1;
 
-    // 普通主窗口路径：非工具窗 + 有标题（保持原有行为）
-    if (!tool && !systemOverlay && titleLen > 0) {
+    // 普通主窗口路径：非工具窗 + 有标题 + 不是系统浮层/XAML 弹层宿主（保持原有行为）
+    if (!tool && !systemOverlay && !xamlHost && titleLen > 0) {
         ClassifyAndPushMain(ctx, hwnd, std::move(title));
         return TRUE;
     }
 
-    // ---------------- 弹层 / 悬浮窗路径 ----------------
+    // ---------------- 弹层 / 悬浮窗路径（必须先于主窗口判定） ----------------
     if (IsIconic(hwnd)) return TRUE;
-    if (!systemOverlay && IsJunkPopupClass(cls)) return TRUE;
+    if (!systemOverlay && !xamlHost && IsJunkPopupClass(cls)) return TRUE;
 
     RECT frame{};
     if (!GetFrameRect(hwnd, &frame)) return TRUE;
@@ -238,7 +248,8 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
 
     const HWND directOwner = GetWindow(hwnd, GW_OWNER);
     const bool isClassicMenu = EqualsNoCase(cls, L"#32768");
-    if (!tool && !directOwner && !isClassicMenu) return TRUE;   // 其它无 owner 的普通顶层窗交给主路径/忽略
+    // XAML 宿主即使无 owner（Win11 右键菜单常见）也必须走弹层路径，后续按焦点卡做窗口相对定位。
+    if (!tool && !directOwner && !isClassicMenu && !xamlHost) return TRUE;   // 其它无 owner 的普通顶层窗交给主路径/忽略
 
     HWND parent = nullptr;
     const HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
@@ -252,14 +263,14 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         if (rex & WS_EX_TOOLWINDOW) return TRUE;
         if (GetWindowTextLengthW(root) <= 0) return TRUE;
         parent = root;
-    } else if (isClassicMenu) {
-        parent = nullptr;   // 无 owner 的传统菜单：按系统浮层处理，挂到焦点卡
+    } else if (isClassicMenu || xamlHost) {
+        parent = nullptr;   // 无 owner 的传统菜单/XAML 弹层：挂到焦点卡，但按窗口坐标相对定位
     } else {
         return TRUE;        // 无 owner 的工具窗/托盘隐藏窗等不抓
     }
 
     std::wstring t = title;
-    if (t.empty()) t = isClassicMenu ? L"菜单" : L"悬浮窗";
+    if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
     PushPopup(ctx, hwnd, frame, std::move(t), parent, false);
     return TRUE;
 }

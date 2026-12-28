@@ -152,8 +152,17 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
                                 }),
                  cards_.end());
 
-    // ---------------- 普通主卡：更新已有卡 + 新卡入槽 ----------------
+    // ---------------- 普通主卡：更新已有卡 + 新卡连续出现 ≥2 快照才入槽 ----------------
     // 新窗口一律插到最前（slot 0 = 左上角、初始准星正对的格子），现有卡片顺延一格。
+    // 防抖：瞬态菜单/剪贴板/浮层即使误入主窗口列表，也不会在 1 个 125ms 快照内把整墙撞得重排。
+    {
+        std::unordered_map<HWND, int> alive;
+        for (const auto& w : windows) if (!w.isPopup) alive[w.hwnd] = 0;
+        for (auto it = pendingNew_.begin(); it != pendingNew_.end();) {
+            if (alive.find(it->first) == alive.end()) it = pendingNew_.erase(it);
+            else ++it;
+        }
+    }
     bool needLayout = false;
     std::vector<size_t> newIdx;
     for (size_t wi = 0; wi < windows.size(); ++wi) {
@@ -169,6 +178,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             existing->capturable = w.capturable;
             existing->frame = w.frame;
             existing->isPopup = false;
+            pendingNew_.erase(w.hwnd);
             if (fabsf(aspect - existing->aspect) > 0.01f) {   // 窗口被改大小时卡片跟着换比例
                 existing->aspect = aspect;
                 ApplySize(*existing);
@@ -176,6 +186,13 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             }
             continue;
         }
+        const int seen = ++pendingNew_[w.hwnd];
+        if (seen < 2) {
+            Logf(L"[scene] defer new card hwnd=%p seen=%d/2 \"%s\"", w.hwnd, seen,
+                 w.title.substr(0, 24).c_str());
+            continue;
+        }
+        pendingNew_.erase(w.hwnd);
         newIdx.push_back(wi);
     }
     if (!newIdx.empty()) {
@@ -228,6 +245,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             existing->frame = w.frame;
             existing->aspect = aspect;
             existing->popupParent = w.parentHwnd;
+            existing->popupSystemOverlay = w.systemOverlay;
             existing->pinned = true;
             continue;
         }
@@ -243,6 +261,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
         c.dragging = false;
         c.isPopup = true;
         c.popupParent = w.parentHwnd;
+        c.popupSystemOverlay = w.systemOverlay;
         c.halfW = 0.10f;
         c.halfH = 0.10f;
         Logf(L"[scene] new popup hwnd=%p parent=%p system=%d \"%s\"", c.hwnd, c.popupParent,
@@ -327,8 +346,8 @@ void SceneGraph::UpdatePopups() {
         const float parentCardH = 2.0f * a->halfH * a->scale;
         const float zOff = std::max(0.012f, parentCardH * 0.083f);
         XMFLOAT3 center = a->center;
-        if (p.popupParent != nullptr) {
-            // 有 owner 的弹层：按桌面屏幕 rect 相对父窗口 client rect 中心的偏移，换算到父卡平面
+        if (!p.popupSystemOverlay) {
+            // 有 owner 的弹层 / 无 owner 的菜单（XAML 宿主）：按屏幕 rect 相对锚点窗口 client rect 的偏移换算
             const float pcx = static_cast<float>(p.frame.left + p.frame.right) * 0.5f;
             const float pcy = static_cast<float>(p.frame.top + p.frame.bottom) * 0.5f;
             const float dx = (pcx - acx) * worldPerPxX;

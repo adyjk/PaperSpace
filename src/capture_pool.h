@@ -37,4 +37,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// 一次性抓取主显示器当前桌面合成画面（top-down BGRA）。
+// 抓之前临时对 shell 设置 WDA_EXCLUDEFROMCAPTURE，让 PaperSpace 3D 壳从 WGC 显示器捕获里消失，
+// 抓完恢复原显示亲和性；用于 F12 的“全屏桌面”截图（菜单/任务栏/剪贴板都能入镜）。
+bool CapturePrimaryMonitorBgra(HWND shell, ID3D11Device* device, ID3D11DeviceContext* context,
+                               std::vector<BYTE>& bgra, UINT& outW, UINT& outH);
+
 }  // namespace ps
