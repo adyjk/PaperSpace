@@ -28,7 +28,6 @@
 #include "common.h"
 #include "crosshair_input.h"
 #include "entity_bridge.h"
-#include "audio_engine.h"
 #include "interactor.h"
 #include "renderer.h"
 #include "scene_graph.h"
@@ -83,7 +82,6 @@ HWND           g_shell = nullptr;
 Renderer       g_renderer;
 CrosshairInput g_input;
 SceneGraph     g_scene;
-AudioEngine    g_audio;
 Interactor     g_interactor;   // 用户与模型共用同一套拾取/悬停/按下/拖动/松开逻辑
 bool           g_running = true;
 bool           g_shellShown = true;
@@ -1486,10 +1484,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         MessageBoxW(g_shell, L"Renderer init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
         return 2;
     }
-    // 3D 距离衰减环境声：每张窗口卡片一个柔和持续音，越靠近相机越响
-    const bool audioOk = g_audio.Start();
-    Logf(L"[audio] init ok=%d", audioOk ? 1 : 0);
-
     // 壳不接收文本输入：解绑输入法上下文，中文输入法（微软拼音等）不会再弹 V 模式候选框/吞按键
     ImmAssociateContext(g_shell, nullptr);
 
@@ -1784,8 +1778,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         // ---------------- 3. 相机（由主体派生）→ 统一交互层（用户 + 模型同一条 Pick） ----------------
         const Camera cam = MakeCamera(pl);
-        // 声音随 3D 距离衰减：窗口卡片离相机越近越响、越远越轻；壳隐藏（桌面逻辑）时静音
-        g_audio.Update(g_scene.Cards(), cam.pos, cam.yaw, g_shellShown);
         // 验收钩子：--ray-test=<标题子串> 启动约 3 秒后自动对匹配卡片进入射线指针模式
         if (!g_rayTest.empty() && !g_rayTestDone && GetTickCount64() - g_startTick > 3000) {
             for (Card& c : g_scene.Cards()) {
@@ -2400,7 +2392,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RemoveTrayIcon();
     if (g_hintSrv) { g_hintSrv->Release(); g_hintSrv = nullptr; }
     g_input.Release();
-    g_audio.Stop();
     g_entityBridge.Stop();
     pool.Shutdown();
     g_renderer.Shutdown();
