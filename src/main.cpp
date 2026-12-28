@@ -1936,7 +1936,7 @@ void RebuildSettingsSrv() {
         }
         {
             const int y = drawRowBg(4);
-            drawRowLabels(y, L"F12 截图范围", L"全屏桌面=真实桌面(含菜单/剪贴板，自动排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
+            drawRowLabels(y, L"操作模式 F12 截图", L"3D 场景内 F12 固定截场景画面；进入卡片操作后按此设置：全屏桌面=真实桌面(含菜单/剪贴板，排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
             const wchar_t* opts[3] = {L"全屏桌面", L"场景画面", L"目标窗口"};
             const int ids[3] = {kSetShotFull, kSetShotScene, kSetShotWindow};
             const int bw = 104, bh = 42, gap = 8;
@@ -2775,26 +2775,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 shotTriggered = f12Edge;
             }
             if (shotTriggered && !g_selfTest) {
-                const int mode = g_settings.screenshotMode;
-                if (mode == 2) {
-                    if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
-                        std::vector<BYTE> bgra;
-                        UINT sw = 0, sh = 0;
-                        if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
-                            wchar_t title[256]{};
-                            GetWindowTextW(g_rayTarget, title, 256);
-                            SaveScreenshot(g_shell, L"window_" + SafeFilenamePart(title), bgra, sw, sh);
-                        } else {
-                            Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
-                        }
-                    } else {
-                        Logf(L"[shot] screenshot mode=target_window outside ray mode -> fallback scene");
-                        wantSceneShot = true;
-                    }
-                } else if (mode == 1) {
+                if (g_mode == InputMode::Scene) {
+                    // 3D 场景内 F12 固定截 PaperSpace 场景画面，不再走桌面截图设置。
                     wantSceneShot = true;
                 } else {
-                    wantFullShot = true;
+                    const int mode = g_settings.screenshotMode;
+                    if (mode == 2) {
+                        if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
+                            std::vector<BYTE> bgra;
+                            UINT sw = 0, sh = 0;
+                            if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
+                                wchar_t title[256]{};
+                                GetWindowTextW(g_rayTarget, title, 256);
+                                SaveScreenshot(g_shell, L"window_" + SafeFilenamePart(title), bgra, sw, sh);
+                            } else {
+                                Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
+                            }
+                        } else {
+                            Logf(L"[shot] screenshot mode=target_window outside ray mode -> fallback scene");
+                            wantSceneShot = true;
+                        }
+                    } else if (mode == 1) {
+                        wantSceneShot = true;
+                    } else {
+                        wantFullShot = true;
+                    }
                 }
             }
         }
