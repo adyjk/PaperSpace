@@ -881,38 +881,27 @@ void RayDetachFocus() {
     g_rayFocusTid = 0;
 }
 
-// 让目标窗口立刻能接收键盘/IME，不必先点击：
-// 先尝试不抢前台的 AttachThreadInput + SetFocus；若目标窗口没有真正拿到焦点
-// （跨进程窗口常见），则回退为“无感前台”：把目标设为前台，再把置顶壳压回最上面，
-// 壳仍是画面最上层，键盘/IME 由目标窗口原生接收。
+// 把壳插到当前射线目标窗口的正上方，而不是整条置顶带的最顶：
+// 既能保证点击目标窗口后它盖不住场景，又不会压住输入法候选窗/下拉框等属于目标的置顶弹窗。
+void RayRaiseShell() {
+    const HWND after = (g_rayTarget && IsWindow(g_rayTarget)) ? g_rayTarget : HWND_TOPMOST;
+    SetWindowPos(g_shell, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// 让目标窗口成为真正的前台窗口：
+// 中文/英文输入法切换（Shift、Ctrl+Space、Win+Space）、IME 组合与候选窗都依附前台窗口；
+// 只 AttachThreadInput + SetFocus 而让壳占着前台，输入法状态会切不过去或候选不跟随。
+// 目标成为前台后立刻把壳压回目标上方（SWP_NOACTIVATE 不抢前台），画面仍由场景在最上层。
 void RayFocusTarget(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
-    const DWORD myTid = GetCurrentThreadId();
-    const DWORD targetTid = GetWindowThreadProcessId(hwnd, nullptr);
-    if (GetForegroundWindow() == hwnd) {
-        SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        Logf(L"[ray] focus target=%p method=already_fg ok=1 fg=%p", hwnd, GetForegroundWindow());
-        return;
+    const bool wasFg = GetForegroundWindow() == hwnd;
+    if (!wasFg) {
+        ForceWindowForeground(hwnd);
     }
-    bool attached = false;
-    if (targetTid && targetTid != myTid) {
-        attached = AttachThreadInput(myTid, targetTid, TRUE) != 0;
-    }
-    SetFocus(hwnd);
-    GUITHREADINFO gi{};
-    gi.cbSize = sizeof(gi);
-    const bool guiOk = targetTid && GetGUIThreadInfo(targetTid, &gi);
-    const bool gotFocus = guiOk && gi.hwndFocus == hwnd;
-    if (attached) AttachThreadInput(myTid, targetTid, FALSE);
-    if (gotFocus) {
-        Logf(L"[ray] focus target=%p method=attach_setfocus ok=1 fg=%p", hwnd, GetForegroundWindow());
-        return;
-    }
-    ForceWindowForeground(hwnd);
-    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    const bool fgOk = GetForegroundWindow() == hwnd;
-    Logf(L"[ray] focus target=%p method=foreground_fallback ok=%d fg=%p shell=%p",
-         hwnd, fgOk ? 1 : 0, GetForegroundWindow(), g_shell);
+    RayRaiseShell();
+    const HWND fgNow = GetForegroundWindow();
+    Logf(L"[ray] focus target=%p method=%ls ok=%d fg=%p",
+         hwnd, wasFg ? L"already_fg" : L"foreground", fgNow == hwnd ? 1 : 0, fgNow);
 }
 
 void RayRestoreTargetTopmost(HWND hwnd) {
@@ -974,12 +963,12 @@ void RayActivateTarget(HWND hwnd, Card* card) {
     }
     // 新目标临时置顶、壳立刻压到它上面；退出时按原始状态恢复
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     g_rayTarget = hwnd;
     g_ptrKeyHwnd = hwnd;
-    RayFocusTarget(hwnd);   // 首次进入/切换目标即把键盘/IME 焦点交给目标，无需先点击
+    RayRaiseShell();
+    RayFocusTarget(hwnd);   // 首次进入/切换目标即把目标设为前台并交接键盘/IME，无需先点击
     // 目标获得焦点时可能被系统提升到置顶带顶部；焦点交接后立刻再把壳压回它上面
-    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    RayRaiseShell();
     ClipCursor(nullptr);   // 旧目标窗口的裁剪范围必须先解除，才能把系统光标钉到新目标
     Logf(L"[ray] active target -> %p \"%s\" (old=%p) orig_topmost=%d",
          hwnd, card ? card->title.substr(0, 24).c_str() : L"", old,
@@ -2008,19 +1997,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             const HWND fgNow = GetForegroundWindow();
             if (fgNow != g_rayLastFg) {
                 g_rayLastFg = fgNow;
-                SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                // 目标窗口保持壳下面、其它普通窗口上面（切换目标后旧前台可能残留，这里统一再压一次）
                 if (g_rayTarget && IsWindow(g_rayTarget)) {
                     SetWindowPos(g_rayTarget, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+                RayRaiseShell();
                 Logf(L"[ray] foreground -> %p (shell=%d target=%d) shell re-asserted topmost",
                      fgNow, fgNow == g_shell ? 1 : 0, fgNow == g_rayTarget ? 1 : 0);
             }
             // 点击已在前台的目标窗口时，前台 HWND 不变，但系统仍会把目标窗口提到置顶带顶部；
-            // 只在“前台变化”时压壳会漏掉这种点击，真实窗口就会盖到场景上。射线模式每帧把壳压回最上面。
+            // 每帧把壳插回目标窗口正上方：仍保证目标盖不住场景，也不会压住 IME 候选窗等目标弹窗。
             if (g_rayTarget && IsWindow(g_rayTarget)) {
-                SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                RayRaiseShell();
             }
             g_prevLButton = lb;
             g_prevRButton = KeyDown(VK_RBUTTON);

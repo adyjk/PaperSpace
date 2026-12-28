@@ -1,0 +1,114 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>PSIT READY</title>
+<style>
+  html,body{margin:0;padding:0;background:#f3f5f8;color:#111;font:18px sans-serif;height:100%}
+  .box{position:absolute;border-radius:12px;display:flex;align-items:center;justify-content:center;
+       font-weight:700;user-select:none;box-sizing:border-box;border:3px solid #333}
+  #btn{left:40px;top:40px;width:300px;height:110px;background:#7ec8ff;cursor:pointer}
+  #dbl{left:380px;top:40px;width:300px;height:110px;background:#ffd27e;cursor:pointer}
+  #rclick{left:720px;top:40px;width:300px;height:110px;background:#ff9e9e;cursor:pointer}
+  #hover{left:40px;top:180px;width:300px;height:120px;background:#b8f0b8}
+  #hover:hover{background:#39d353}
+  #drag{left:380px;top:180px;width:300px;height:120px;background:#d4b8ff;cursor:crosshair}
+  #range{position:absolute;left:720px;top:205px;width:300px;height:40px}
+  #scroll{position:absolute;left:40px;top:330px;width:300px;height:250px;background:#fff;border:3px solid #333;
+          overflow:auto;padding:8px;box-sizing:border-box;font:14px monospace;white-space:pre}
+  #input{position:absolute;left:380px;top:330px;width:300px;height:56px;font-size:24px;padding:4px 8px;box-sizing:border-box}
+  #text{position:absolute;left:720px;top:330px;width:300px;height:250px;background:#fff;border:3px solid #333;
+        padding:10px;box-sizing:border-box;user-select:text;font:16px sans-serif;line-height:1.5}
+  #offscreen{left:380px;top:660px;width:300px;height:100px;background:#c0c0c0;cursor:pointer}
+  #status{position:absolute;left:1050px;top:40px;width:340px;font:13px monospace;white-space:pre-wrap}
+</style></head>
+<body>
+<div id="btn" class="box">CLICK</div>
+<div id="dbl" class="box">DOUBLE CLICK</div>
+<div id="rclick" class="box">RIGHT CLICK</div>
+<div id="hover" class="box">HOVER</div>
+<div id="drag" class="box">DRAG HERE</div>
+<input id="range" type="range" min="0" max="100" value="20">
+<div id="scroll"><div style="width:900px">LINE 01 - scroll test long line for horizontal scroll 0123456789
+LINE 02
+LINE 03
+LINE 04
+LINE 05
+LINE 06
+LINE 07
+LINE 08
+LINE 09
+LINE 10
+LINE 11
+LINE 12
+LINE 13
+LINE 14
+LINE 15
+LINE 16
+LINE 17
+LINE 18
+LINE 19
+LINE 20
+LINE 21
+LINE 22
+LINE 23
+LINE 24
+LINE 25</div></div>
+<input id="input" placeholder="type here">
+<div id="text">The quick brown fox jumps over the lazy dog. Select some of this text by dragging from here to the right. Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu.</div>
+<div id="offscreen" class="box">OFFSCREEN BUTTON</div>
+<pre id="status"></pre>
+<script>
+const S={loads:0,click:0,dblClicks:0,dbl:0,rclick:0,hover:0,hoverLeave:0,drags:0,dragDx:0,dragDy:0,
+         wheel:0,scrollY:0,scrollX:0,input:'',keys:0,sel:0,off:0,range:20,xy:'',target:''};
+const R={};
+function rectOf(id){const r=document.getElementById(id).getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height,cx:r.left+r.width/2,cy:r.top+r.height/2};}
+['btn','dbl','rclick','hover','drag','range','scroll','input','text','offscreen'].forEach(id=>R[id]=rectOf(id));
+function post(t, extra){
+  const o=Object.assign({t, state:S}, extra||{});
+  fetch('/ev?d='+encodeURIComponent(JSON.stringify(o)),{keepalive:true}).catch(()=>{});
+  const st=document.getElementById('status');
+  if(st) st.textContent=JSON.stringify(S,null,0);
+}
+S.loads=Number(sessionStorage.getItem('psit_loads')||0)+1;
+sessionStorage.setItem('psit_loads',String(S.loads));
+document.title='PSIT READY '+S.loads;
+post('load',{rects:R, dpr:window.devicePixelRatio, iw:window.innerWidth, ih:window.innerHeight,
+              ow:window.outerWidth, oh:window.outerHeight, sx:window.screenX, sy:window.screenY,
+              sw:window.screen.width, sh:window.screen.height, innerH:window.innerHeight});
+
+let lastMove=0;
+document.addEventListener('mousemove',e=>{
+  const now=Date.now(); if(now-lastMove<80) return; lastMove=now;
+  const t=e.target&&e.target.id?e.target.id:(e.target&&e.target.tagName)||'';
+  S.xy=Math.round(e.clientX)+','+Math.round(e.clientY); S.target=t;
+  post('move',{x:e.clientX,y:e.clientY,tx:e.screenX,ty:e.screenY,target:t});
+});
+document.addEventListener('wheel',e=>{S.wheel++; post('wheel',{dy:e.deltaY,dx:e.deltaX,x:e.clientX,y:e.clientY,target:e.target.id||''});},{passive:true});
+const btn=document.getElementById('btn');
+btn.addEventListener('click',e=>{S.click++; post('btn-click',{x:e.clientX,y:e.clientY});});
+const dbl=document.getElementById('dbl');
+dbl.addEventListener('click',e=>{S.dblClicks++; post('dbl-click',{x:e.clientX,y:e.clientY});});
+dbl.addEventListener('dblclick',e=>{S.dbl++; post('dbl-dblclick',{x:e.clientX,y:e.clientY});});
+const rc=document.getElementById('rclick');
+rc.addEventListener('contextmenu',e=>{e.preventDefault(); S.rclick++; post('rclick',{x:e.clientX,y:e.clientY});});
+rc.addEventListener('mousedown',e=>{post('rclick-down',{button:e.button});});
+const hv=document.getElementById('hover');
+hv.addEventListener('mouseenter',e=>{S.hover++; post('hover-enter',{x:e.clientX,y:e.clientY});});
+hv.addEventListener('mouseleave',e=>{S.hoverLeave++; post('hover-leave',{x:e.clientX,y:e.clientY});});
+const drag=document.getElementById('drag');
+let dragging=false, dsx=0, dsy=0;
+drag.addEventListener('pointerdown',e=>{dragging=true; dsx=e.clientX; dsy=e.clientY; drag.setPointerCapture(e.pointerId); post('drag-down',{x:e.clientX,y:e.clientY});});
+drag.addEventListener('pointermove',e=>{ if(dragging) post('drag-move',{x:e.clientX,y:e.clientY}); });
+drag.addEventListener('pointerup',e=>{ if(!dragging) return; dragging=false; S.drags++; S.dragDx=Math.round(e.clientX-dsx); S.dragDy=Math.round(e.clientY-dsy); post('drag-up',{x:e.clientX,y:e.clientY,dx:S.dragDx,dy:S.dragDy}); });
+drag.addEventListener('pointercancel',e=>{dragging=false; post('drag-cancel',{});});
+const range=document.getElementById('range');
+range.addEventListener('input',e=>{S.range=Number(range.value); post('range',{v:S.range});});
+const sc=document.getElementById('scroll');
+sc.addEventListener('scroll',()=>{S.scrollY=Math.round(sc.scrollTop); S.scrollX=Math.round(sc.scrollLeft); post('scroll',{sy:S.scrollY,sx:S.scrollX});});
+const inp=document.getElementById('input');
+inp.addEventListener('input',()=>{S.input=inp.value; post('input',{v:inp.value});});
+inp.addEventListener('keydown',e=>{S.keys++; post('keydown',{key:e.key});});
+const txt=document.getElementById('text');
+txt.addEventListener('mouseup',e=>{ setTimeout(()=>{ const sel=String(window.getSelection()); S.sel=sel.length; post('selection',{len:sel.length,text:sel.slice(0,40)}); },0); });
+const off=document.getElementById('offscreen');
+off.addEventListener('click',e=>{S.off++; post('off-click',{x:e.clientX,y:e.clientY});});
+</script>
+</body></html>
