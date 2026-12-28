@@ -92,14 +92,19 @@ void SceneGraph::PlaceAtSlot(Card& c, int slot) {
 // 平墙布局：按每行最高卡片算行高；整块墙以初始视点高度 kBaseCenterY 为垂直中心上下对称铺开，
 // 行数/列数在初始视野里放不下时按比例缩小（layoutScale_），保证所有卡片一进来就在画面里。
 void SceneGraph::RelayoutSlots() {
-    if (cards_.empty()) return;
-    int maxSlot = 0;
-    for (const auto& c : cards_) maxSlot = std::max(maxSlot, c.slot);
-    const int cols = std::min(static_cast<int>(kCols), static_cast<int>(cards_.size()));
+    int mainCount = 0, maxSlot = 0;
+    for (const auto& c : cards_) {
+        if (c.isPopup) continue;
+        ++mainCount;
+        maxSlot = std::max(maxSlot, c.slot);
+    }
+    if (mainCount == 0) return;
+    const int cols = std::min(static_cast<int>(kCols), mainCount);
     const int rows = maxSlot / kCols + 1;
 
     std::vector<float> rowH(static_cast<size_t>(rows), kBaseCardH);
     for (const auto& c : cards_) {
+        if (c.isPopup) continue;
         const int r = c.slot / kCols;
         float w, h;
         CardDims(c.aspect, w, h);
@@ -123,6 +128,7 @@ void SceneGraph::RelayoutSlots() {
     }
 
     for (auto& c : cards_) {
+        if (c.isPopup) continue;
         ApplySize(c);
         if (c.pinned || c.dragging) continue;
         const int col = c.slot % kCols;
@@ -132,12 +138,12 @@ void SceneGraph::RelayoutSlots() {
         c.up     = {0.0f, 1.0f, 0.0f};
         c.normal = {0.0f, 0.0f, -1.0f};
     }
-    Logf(L"[scene] layout cards=%zu rows=%d cols=%d layoutScale=%.2f totalH=%.2fm (view H=%.2fm)",
-         cards_.size(), rows, cols, s, totalH * s, 2.0f * kHalfViewH);
+    Logf(L"[scene] layout cards=%d rows=%d cols=%d layoutScale=%.2f totalH=%.2fm (view H=%.2fm)",
+         mainCount, rows, cols, s, totalH * s, 2.0f * kHalfViewH);
 }
 
-void SceneGraph::Sync(const std::vector<WindowInfo>& windows) {
-    // 移除已消失/不再列出的卡
+void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
+    // 移除已消失/不再列出的卡（含弹层：IsWindowVisible 变假后下一帧快照即销毁）
     cards_.erase(std::remove_if(cards_.begin(), cards_.end(),
                                 [&](const Card& c) {
                                     for (const auto& w : windows)
@@ -146,12 +152,13 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows) {
                                 }),
                  cards_.end());
 
-    // 更新已有卡 + 新卡入槽。新窗口一律插到最前（slot 0 = 左上角、初始准星正对的格子），
-    // 现有卡片顺延一格：槽位排在队尾时新卡会落到当前视野下面（第 2/3 行，屏幕外）看不见。
+    // ---------------- 普通主卡：更新已有卡 + 新卡入槽 ----------------
+    // 新窗口一律插到最前（slot 0 = 左上角、初始准星正对的格子），现有卡片顺延一格。
     bool needLayout = false;
     std::vector<size_t> newIdx;
     for (size_t wi = 0; wi < windows.size(); ++wi) {
         const auto& w = windows[wi];
+        if (w.isPopup) continue;
         const int fw = w.frame.right - w.frame.left;
         const int fh = w.frame.bottom - w.frame.top;
         const float aspect = (fw > 0 && fh > 0) ? (static_cast<float>(fw) / static_cast<float>(fh)) : (16.0f / 9.0f);
@@ -161,6 +168,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows) {
             existing->kind = w.kind;
             existing->capturable = w.capturable;
             existing->frame = w.frame;
+            existing->isPopup = false;
             if (fabsf(aspect - existing->aspect) > 0.01f) {   // 窗口被改大小时卡片跟着换比例
                 existing->aspect = aspect;
                 ApplySize(*existing);
@@ -176,8 +184,10 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows) {
         for (size_t k : newIdx) if (windows[k].capturable) ordered.push_back(k);
         const int nLive = static_cast<int>(ordered.size());
         for (size_t k : newIdx) if (!windows[k].capturable) ordered.push_back(k);
-        int nextSlot = static_cast<int>(cards_.size()) + nLive;   // 顺延后旧卡占 nLive..nLive+size-1
-        for (auto& c : cards_) c.slot += nLive;
+        int mainCount = 0;
+        for (const auto& c : cards_) if (!c.isPopup) ++mainCount;
+        int nextSlot = mainCount + nLive;   // 顺延后旧主卡占 nLive..nLive+mainCount-1
+        for (auto& c : cards_) if (!c.isPopup) c.slot += nLive;
         for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
             const auto& w = windows[ordered[static_cast<size_t>(i)]];
             const int fw = w.frame.right - w.frame.left;
@@ -202,11 +212,129 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows) {
         }
         needLayout = true;
     }
+
+    // ---------------- 弹层浮卡（右键菜单 / 下拉 / 剪贴板等）----------------
+    for (const auto& w : windows) {
+        if (!w.isPopup) continue;
+        const int fw = w.frame.right - w.frame.left;
+        const int fh = w.frame.bottom - w.frame.top;
+        const float aspect = (fw > 0 && fh > 0) ? (static_cast<float>(fw) / static_cast<float>(fh)) : (16.0f / 9.0f);
+        Card* existing = Find(w.hwnd);
+        if (existing) {
+            existing->isPopup = true;
+            existing->title = w.title;
+            existing->kind = w.kind;
+            existing->capturable = w.capturable;
+            existing->frame = w.frame;
+            existing->aspect = aspect;
+            existing->popupParent = w.parentHwnd;
+            existing->pinned = true;
+            continue;
+        }
+        Card c;
+        c.hwnd = w.hwnd;
+        c.title = w.title;
+        c.kind = w.kind;
+        c.capturable = w.capturable;
+        c.aspect = aspect;
+        c.frame = w.frame;
+        c.scale = 1.0f;
+        c.pinned = true;
+        c.dragging = false;
+        c.isPopup = true;
+        c.popupParent = w.parentHwnd;
+        c.halfW = 0.10f;
+        c.halfH = 0.10f;
+        Logf(L"[scene] new popup hwnd=%p parent=%p system=%d \"%s\"", c.hwnd, c.popupParent,
+             w.systemOverlay ? 1 : 0, c.title.substr(0, 24).c_str());
+        cards_.push_back(std::move(c));
+    }
+
+    // 解析每个弹层挂到哪张主卡：有 owner → 父卡；无 owner 系统浮层 → 当前焦点/射线目标卡，兜底第一张可抓主卡
+    auto findMain = [&](HWND h) -> Card* {
+        if (!h) return nullptr;
+        for (auto& c : cards_) if (!c.isPopup && c.hwnd == h) return &c;
+        return nullptr;
+    };
+    HWND activeMain = activeHwnd;
+    for (auto& c : cards_) {
+        if (c.isPopup && c.hwnd == activeMain) {
+            activeMain = c.popupParent ? c.popupParent : c.popupAnchor;
+            break;
+        }
+    }
+    Card* activeCard = findMain(activeMain);
+    Card* firstMain = nullptr;
+    for (auto& c : cards_) if (!c.isPopup && c.capturable) { firstMain = &c; break; }
+    if (!firstMain) for (auto& c : cards_) if (!c.isPopup) { firstMain = &c; break; }
+    for (auto& p : cards_) {
+        if (!p.isPopup) continue;
+        Card* anchor = p.popupParent ? findMain(p.popupParent) : nullptr;
+        if (!anchor && activeCard) anchor = activeCard;
+        if (!anchor) anchor = firstMain;
+        p.popupAnchor = anchor ? anchor->hwnd : nullptr;
+    }
+
     if (needLayout) RelayoutSlots();
+    UpdatePopups();
+}
+
+void SceneGraph::UpdatePopups() {
+    for (auto& p : cards_) {
+        if (!p.isPopup) continue;
+        Card* a = nullptr;
+        for (auto& c : cards_) if (!c.isPopup && c.hwnd == p.popupAnchor) { a = &c; break; }
+        if (!a) {
+            for (auto& c : cards_) if (!c.isPopup && c.capturable) { a = &c; break; }
+            if (!a) for (auto& c : cards_) if (!c.isPopup) { a = &c; break; }
+            if (a) p.popupAnchor = a->hwnd;
+        }
+        if (!a) continue;
+        const float afw = static_cast<float>(a->frame.right - a->frame.left);
+        const float afh = static_cast<float>(a->frame.bottom - a->frame.top);
+        const float pfw = static_cast<float>(p.frame.right - p.frame.left);
+        const float pfh = static_cast<float>(p.frame.bottom - p.frame.top);
+        if (afw <= 1.0f || afh <= 1.0f || pfw <= 1.0f || pfh <= 1.0f) continue;
+
+        // 卡片上 1 像素对应的世界尺寸（父卡被滚轮缩放后，浮层按同比例缩放，保持画面像素对齐、不拉伸）
+        const float worldPerPxX = (2.0f * a->halfW * a->scale) / afw;
+        const float worldPerPxY = (2.0f * a->halfH * a->scale) / afh;
+        p.halfW = pfw * worldPerPxX * 0.5f;
+        p.halfH = pfh * worldPerPxY * 0.5f;
+        p.scale = 1.0f;
+        p.right = a->right;
+        p.up = a->up;
+        p.normal = a->normal;
+
+        // 沿父卡法线朝相机前移 2.8cm：天然浮在父卡前，Pick 时 t 更小自动优先命中
+        const float zOff = 0.028f;
+        XMFLOAT3 center = a->center;
+        if (p.popupParent != nullptr) {
+            // 有 owner 的弹层：按桌面屏幕 rect 相对父窗口 frame 中心的偏移，换算到父卡平面 world 坐标
+            const float acx = static_cast<float>(a->frame.left + a->frame.right) * 0.5f;
+            const float acy = static_cast<float>(a->frame.top + a->frame.bottom) * 0.5f;
+            const float pcx = static_cast<float>(p.frame.left + p.frame.right) * 0.5f;
+            const float pcy = static_cast<float>(p.frame.top + p.frame.bottom) * 0.5f;
+            const float dx = (pcx - acx) * worldPerPxX;
+            const float dy = -(pcy - acy) * worldPerPxY;   // 屏幕 y 向下，世界 up 向上
+            center.x += a->right.x * dx + a->up.x * dy + a->normal.x * zOff;
+            center.y += a->right.y * dx + a->up.y * dy + a->normal.y * zOff;
+            center.z += a->right.z * dx + a->up.z * dy + a->normal.z * zOff;
+        } else {
+            // 无 owner 系统浮层（Win+V 剪贴板等）：水平居中贴到当前焦点卡，底边靠近父卡下缘，像从下方弹出
+            const float bottomLift = a->halfH * a->scale - p.halfH - 0.025f;
+            const float dy = std::max(0.0f, bottomLift);
+            center.x += a->up.x * dy + a->normal.x * zOff;
+            center.y += a->up.y * dy + a->normal.y * zOff;
+            center.z += a->up.z * dy + a->normal.z * zOff;
+        }
+        p.center = center;
+    }
 }
 
 void SceneGraph::ResetLayout() {
     for (auto& c : cards_) {
+        if (c.isPopup) continue;   // 弹层浮卡位置由父卡/焦点卡实时推导，不参与重置
         PlaceAtSlot(c, c.slot);
         c.scale = 1.0f;
         c.dragging = false;
@@ -216,7 +344,8 @@ void SceneGraph::ResetLayout() {
         c.hoverBy[0] = c.hoverBy[1] = 0.0f;
     }
     RelayoutSlots();
-    Logf(L"[scene] layout reset (%zu cards)", cards_.size());
+    UpdatePopups();
+    Logf(L"[scene] layout reset");
 }
 
 void SceneGraph::Update(float dt, int hoveredUser, int hoveredModel) {
@@ -233,6 +362,7 @@ void SceneGraph::Update(float dt, int hoveredUser, int hoveredModel) {
         }
         c.hover = c.hoverBy[0] > c.hoverBy[1] ? c.hoverBy[0] : c.hoverBy[1];
     }
+    UpdatePopups();   // 父卡被拖动/缩放时，弹层小卡每帧跟随
 }
 
 bool SceneGraph::TryClaim(int index, CardClaim who) {

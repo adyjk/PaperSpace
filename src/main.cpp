@@ -1543,6 +1543,7 @@ ID3D11ShaderResourceView* GreyLabelSrv(const Card& c) {
     case WindowKind::Minimized:           bg[0] = 0.30f; bg[1] = 0.30f; bg[2] = 0.34f; break;
     case WindowKind::Protected:           bg[0] = 0.45f; bg[1] = 0.16f; bg[2] = 0.16f; break;
     case WindowKind::ExclusiveFullscreen: bg[0] = 0.16f; bg[1] = 0.24f; bg[2] = 0.45f; break;
+    case WindowKind::Popup:               bg[0] = 0.14f; bg[1] = 0.18f; bg[2] = 0.28f; break;
     default:                              bg[0] = 0.32f; bg[1] = 0.26f; bg[2] = 0.14f; break;
     }
     const int W = 512;
@@ -2556,11 +2557,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (dt > 0.05f) dt = 0.05f;
         if (dt < 0.0f) dt = 0.0f;
 
-        if (now - lastSnapshot >= freq.QuadPart / 2) {
+        if (now - lastSnapshot >= freq.QuadPart / 8) {
             g_loopPhase.store(2);   // snapshot
             lastSnapshot = now;
             windows = watcher.Snapshot();
-            g_scene.Sync(windows);
+            // 无 owner 系统浮层（Win+V 剪贴板等）挂到当前正在交互的卡：射线目标 > 3D 悬停卡 > 前台窗口
+            HWND activeAnchor = nullptr;
+            if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
+                activeAnchor = g_rayTarget;
+            } else {
+                const int uh = g_interactor.State(InputSource::User).hover;
+                if (Card* hc = g_scene.At(uh); hc && !hc->isPopup) activeAnchor = hc->hwnd;
+                if (!activeAnchor) {
+                    const HWND fg = GetForegroundWindow();
+                    if (fg && fg != g_shell) activeAnchor = fg;
+                }
+            }
+            g_scene.Sync(windows, activeAnchor);
             // 自检 A：新卡首帧走同一渲染管线读回（启动时已测过初始卡）
             for (size_t ci = 0; ci < g_scene.Cards().size(); ++ci) {
                 const Card& c = g_scene.Cards()[ci];
@@ -3252,7 +3265,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             } else {
                 const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                 ID3D11ShaderResourceView* lsrv = nullptr;
-                if (!c.capturable) lsrv = GreyLabelSrv(c);   // 灰卡：底色 + 标题栏条 + 标题文字
+                // 灰卡/受保护等画占位；弹层小卡若 WGC 暂未出帧（如系统剪贴板权限限制）也画带标题的占位卡
+                if (!c.capturable || c.isPopup) lsrv = GreyLabelSrv(c);
                 if (lsrv) {
                     g_renderer.DrawQuad(quad, lsrv, white, c.normal);
                 } else {
@@ -3262,6 +3276,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         case WindowKind::Minimized:           rgba[0] = 0.30f; rgba[1] = 0.30f; rgba[2] = 0.34f; break;
                         case WindowKind::Protected:           rgba[0] = 0.45f; rgba[1] = 0.16f; rgba[2] = 0.16f; break;
                         case WindowKind::ExclusiveFullscreen: rgba[0] = 0.16f; rgba[1] = 0.24f; rgba[2] = 0.45f; break;
+                        case WindowKind::Popup:               rgba[0] = 0.14f; rgba[1] = 0.18f; rgba[2] = 0.28f; break;
                         default:                              rgba[0] = 0.32f; rgba[1] = 0.26f; rgba[2] = 0.14f; break;
                         }
                     }

@@ -36,6 +36,11 @@ struct Card {
     bool               dragging = false;
     bool               pinned = false; // 被拖离槽位（重排时不回槽位；R 重置清除）
     CardClaim          claim = CardClaim::Free;    // 当前持有者（按下到松开的整个拖动期间）
+
+    // 悬浮弹层小卡（右键菜单 / 下拉 / 剪贴板等）：不占卡片墙槽位，贴在父卡或焦点卡前
+    bool               isPopup = false;
+    HWND               popupParent{};  // 快照里的 owner root；空 = 无 owner 系统浮层，挂到当前焦点卡
+    HWND               popupAnchor{};  // 实际跟随的父卡 hwnd
 };
 
 struct PickResult {
@@ -50,7 +55,7 @@ struct PickResult {
 class SceneGraph {
 public:
     SceneGraph();
-    void Sync(const std::vector<WindowInfo>& windows);  // 增删卡（新卡占最小空槽位）
+    void Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd = nullptr);  // 增删卡（新卡占最小空槽位）；弹层作为浮层小卡
     void ResetLayout();                                 // R 键：全部回到槽位、scale=1
     void RelayoutSlots();                               // 按每行最高卡片重排行中心（未拖动过的卡）
     void Update(float dt, int hoveredUser, int hoveredModel);   // 双来源悬停动画
@@ -81,6 +86,7 @@ public:
 private:
     void PlaceAtSlot(Card& c, int slot);
     void ApplySize(Card& c);
+    void UpdatePopups();   // 每帧按父卡当前位姿重算浮层小卡（跟着父卡拖动/缩放）
     std::vector<Card> cards_;
     float layoutScale_ = 1.0f;   // 整墙自适应缩放：初始视野内放不下所有行时按比例缩小卡片与间距
 };
