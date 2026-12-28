@@ -144,7 +144,10 @@ HHOOK              g_rayMouseHook = nullptr;   // 低级鼠标钩子：虚拟光
 std::atomic<bool>  g_rayOnCard{false};         // 当前虚拟光标是否落在某个可抓帧卡片上（真实点击应送达）
 bool               g_rayBlanked = false;       // 已用 SetSystemCursor 把系统光标全局换空白
 bool               g_rayHasHit = false;        // 上一帧射线是否落在目标卡片上
-bool               g_rayTargetWasTopmost = false;   // 进入前目标本身是否已是置顶窗（退出时原样恢复）
+HWND               g_rayLastFg = nullptr;      // 本帧之前记录的射线模式前台窗口（每次进入/退出重置，避免残留导致壳不再置顶）
+std::unordered_map<HWND, bool> g_rayOrigTopmost;   // 本次射线会话中碰过的窗口：进入前的真实置顶状态
+HWND               g_rayFocusHwnd = nullptr;   // 当前通过 AttachThreadInput 附着并持有键盘焦点的目标窗口
+DWORD              g_rayFocusTid = 0;          // 当前附着的目标线程 ID（退出/切目标时解除附着）
 XMFLOAT3           g_rayDrawA{}, g_rayDrawB{};
 bool               g_rayDrawValid = false;
 std::wstring       g_rayTest;                  // --ray-test=<标题子串>：启动后自动对该卡片进入射线模式（验收用）
@@ -868,6 +871,58 @@ bool ForceWindowForeground(HWND hwnd) {
     return GetForegroundWindow() == hwnd;
 }
 
+bool IsWindowTopmost(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+void RayDetachFocus() {
+    g_rayFocusHwnd = nullptr;
+    g_rayFocusTid = 0;
+}
+
+// 让目标窗口立刻能接收键盘/IME，不必先点击：
+// 先尝试不抢前台的 AttachThreadInput + SetFocus；若目标窗口没有真正拿到焦点
+// （跨进程窗口常见），则回退为“无感前台”：把目标设为前台，再把置顶壳压回最上面，
+// 壳仍是画面最上层，键盘/IME 由目标窗口原生接收。
+void RayFocusTarget(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const DWORD myTid = GetCurrentThreadId();
+    const DWORD targetTid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (GetForegroundWindow() == hwnd) {
+        SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Logf(L"[ray] focus target=%p method=already_fg ok=1 fg=%p", hwnd, GetForegroundWindow());
+        return;
+    }
+    bool attached = false;
+    if (targetTid && targetTid != myTid) {
+        attached = AttachThreadInput(myTid, targetTid, TRUE) != 0;
+    }
+    SetFocus(hwnd);
+    GUITHREADINFO gi{};
+    gi.cbSize = sizeof(gi);
+    const bool guiOk = targetTid && GetGUIThreadInfo(targetTid, &gi);
+    const bool gotFocus = guiOk && gi.hwndFocus == hwnd;
+    if (attached) AttachThreadInput(myTid, targetTid, FALSE);
+    if (gotFocus) {
+        Logf(L"[ray] focus target=%p method=attach_setfocus ok=1 fg=%p", hwnd, GetForegroundWindow());
+        return;
+    }
+    ForceWindowForeground(hwnd);
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    const bool fgOk = GetForegroundWindow() == hwnd;
+    Logf(L"[ray] focus target=%p method=foreground_fallback ok=%d fg=%p shell=%p",
+         hwnd, fgOk ? 1 : 0, GetForegroundWindow(), g_shell);
+}
+
+void RayRestoreTargetTopmost(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    auto it = g_rayOrigTopmost.find(hwnd);
+    const bool wasTopmost = (it != g_rayOrigTopmost.end()) && it->second;
+    SetWindowPos(hwnd, wasTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 bool RegisterRayRawInput(bool on) {
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;   // Generic Desktop
@@ -911,18 +966,24 @@ void RayActivateTarget(HWND hwnd, Card* card) {
     if (!hwnd || hwnd == g_rayTarget) return;
     HWND old = g_rayTarget;
     if (old && IsWindow(old)) {
-        // 无条件降回普通层：即使它进入前就是置顶（或之前遗留置顶），也不能在切换后留在上面
-        SetWindowPos(old, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // 恢复旧目标的原始层级：原本置顶的保持置顶，原本普通窗的降回普通层
+        RayRestoreTargetTopmost(old);
     }
-    // 新目标临时置顶、壳立刻压到它上面；退出时无条件降回普通层
+    if (g_rayOrigTopmost.find(hwnd) == g_rayOrigTopmost.end()) {
+        g_rayOrigTopmost[hwnd] = IsWindowTopmost(hwnd);
+    }
+    // 新目标临时置顶、壳立刻压到它上面；退出时按原始状态恢复
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     g_rayTarget = hwnd;
-    g_rayTargetWasTopmost = false;
     g_ptrKeyHwnd = hwnd;
+    RayFocusTarget(hwnd);   // 首次进入/切换目标即把键盘/IME 焦点交给目标，无需先点击
+    // 目标获得焦点时可能被系统提升到置顶带顶部；焦点交接后立刻再把壳压回它上面
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     ClipCursor(nullptr);   // 旧目标窗口的裁剪范围必须先解除，才能把系统光标钉到新目标
-    Logf(L"[ray] active target -> %p \"%s\" (old=%p)",
-         hwnd, card ? card->title.substr(0, 24).c_str() : L"", old);
+    Logf(L"[ray] active target -> %p \"%s\" (old=%p) orig_topmost=%d",
+         hwnd, card ? card->title.substr(0, 24).c_str() : L"", old,
+         g_rayOrigTopmost[hwnd] ? 1 : 0);
 }
 
 void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
@@ -931,7 +992,8 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     if (IsIconic(c->hwnd)) ShowWindow(c->hwnd, SW_RESTORE);
     g_mode = InputMode::RayPointer;
     g_rayTarget = nullptr;   // 统一由 RayActivateTarget 登记/切换
-    g_rayTargetWasTopmost = false;
+    g_rayOrigTopmost.clear();
+    RayDetachFocus();
     g_rayOnCard.store(false);
     g_ptrKeyHwnd = c->hwnd;
     g_ptrDragHwnd = nullptr;
@@ -940,6 +1002,7 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     g_prevRButton = KeyDown(VK_RBUTTON);
     g_wheelAccum = 0;
     g_rayHasHit = false;
+    g_rayLastFg = nullptr;   // 新一次射线会话：必须重新评估前台变化并压回壳
     g_rawDx.store(0);
     g_rawDy.store(0);
     g_rayEsc.store(false);
@@ -989,16 +1052,18 @@ void ExitRayPointer() {
     RegisterRayRawInput(false);
     SetShellHitThrough(false);
     ClipCursor(nullptr);
-    // 目标窗口无论进入前是否置顶，退出射线模式都无条件降回普通层——避免任何窗口留在置顶层形成浮窗。
+    // 目标窗口按进入前的原始状态恢复（原本置顶的恢复置顶，普通窗口降回普通层）
     if (g_rayTarget && IsWindow(g_rayTarget)) {
-        SetWindowPos(g_rayTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        RayRestoreTargetTopmost(g_rayTarget);
     }
-    g_rayTargetWasTopmost = false;
+    g_rayOrigTopmost.clear();
+    RayDetachFocus();
     if (g_rayBlanked) SetBlankSystemCursors(false);
     g_rayTarget = nullptr;
     g_ptrDragHwnd = nullptr;
     g_ptrLeftDown = false;
     g_rayHasHit = false;
+    g_rayLastFg = nullptr;   // 退出后清空，下一次进入同一目标也能重新触发置顶
     g_rayDrawValid = false;
     g_rayCursorValid = false;
     g_rayEsc.store(false);
@@ -1939,11 +2004,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 else Logf(L"[ray] physical LMB down (suppressed: virtual cursor not on card)");
             }
             if (!lb && g_prevLButton) Logf(L"[ray] physical LMB up");
-            // 前台变化追踪：点击会让目标窗口成为前台；每次变化后立刻把壳重新压回最顶层（不抢激活）
-            static HWND s_lastFgRay = nullptr;
+            // 前台变化追踪：点击/焦点交接会让目标窗口成为前台；每次变化后立刻把壳重新压回最顶层（不抢激活）
             const HWND fgNow = GetForegroundWindow();
-            if (fgNow != s_lastFgRay) {
-                s_lastFgRay = fgNow;
+            if (fgNow != g_rayLastFg) {
+                g_rayLastFg = fgNow;
                 SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 // 目标窗口保持壳下面、其它普通窗口上面（切换目标后旧前台可能残留，这里统一再压一次）
                 if (g_rayTarget && IsWindow(g_rayTarget)) {
@@ -1952,6 +2016,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
                 Logf(L"[ray] foreground -> %p (shell=%d target=%d) shell re-asserted topmost",
                      fgNow, fgNow == g_shell ? 1 : 0, fgNow == g_rayTarget ? 1 : 0);
+            }
+            // 点击已在前台的目标窗口时，前台 HWND 不变，但系统仍会把目标窗口提到置顶带顶部；
+            // 只在“前台变化”时压壳会漏掉这种点击，真实窗口就会盖到场景上。射线模式每帧把壳压回最上面。
+            if (g_rayTarget && IsWindow(g_rayTarget)) {
+                SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             g_prevLButton = lb;
             g_prevRButton = KeyDown(VK_RBUTTON);
@@ -2246,17 +2315,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             const XMVECTOR vUp = XMVectorSet(-sinf(cam.yaw) * sp, cp, -cosf(cam.yaw) * sp, 0.0f);
             const XMVECTOR vTowardCam = XMVectorNegate(XMVector3Normalize(LookDir(cam.yaw, cam.pitch)));
 
-            // 世界空间棚灯方向 -> 相机基 (right, up, towardCam)：转视角时高光在珠面真实滑动
-            float keyL[3], fillL[3];
-            const auto toCamSpace = [&](float wx, float wy, float wz, float out[3]) {
-                const XMVECTOR w = XMVector3Normalize(XMVectorSet(wx, wy, wz, 0.0f));
-                out[0] = XMVectorGetX(XMVector3Dot(w, vRight));
-                out[1] = XMVectorGetX(XMVector3Dot(w, vUp));
-                out[2] = XMVectorGetX(XMVector3Dot(w, vTowardCam));
-            };
-            toCamSpace(-0.08f,  0.50f, -0.86f, keyL);   // 球心上方暖白点光（相机侧）
-            toCamSpace(-0.06f, -0.08f, -0.995f, fillL); // 球心稍下青色点光（相机侧）
-
             // 无滑滚动：只在珠子实际移动时，按相机平面内的位移弧长滚过 s / R，静止则姿态完全不动。
             // 滚动轴在相机平面内垂直于运动方向，所以屏幕/卡片墙上往哪边移就往哪边滚。
             XMFLOAT4 rollRows[3]{};
@@ -2296,7 +2354,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 XMStoreFloat3(&q[1], XMVectorAdd(XMVectorAdd(c, vr), vu));       // 右上
                 XMStoreFloat3(&q[2], XMVectorSubtract(XMVectorAdd(c, vr), vu));  // 右下
                 XMStoreFloat3(&q[3], XMVectorSubtract(XMVectorSubtract(c, vr), vu));  // 左下
-                g_renderer.DrawGlassOrb(q, rgba, rollRows, pulse, g_entity.animTime, halo, keyL, fillL);
+                g_renderer.DrawGlassOrb(q, rgba, rollRows, pulse, g_entity.animTime, halo);
             };
 
             // 指向射线 = 真实拾取：终点是 Interactor 里同一条 Pick 的命中点（遮挡时自然打到前面那张卡）。
@@ -2383,8 +2441,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RegisterRayRawInput(false);
     if (g_mode == InputMode::RayPointer || g_rayBlanked) {
         if (g_rayTarget && IsWindow(g_rayTarget)) {
-            SetWindowPos(g_rayTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            RayRestoreTargetTopmost(g_rayTarget);
         }
+        g_rayOrigTopmost.clear();
+        RayDetachFocus();
         ClipCursor(nullptr);
         SetShellHitThrough(false);
         if (g_rayBlanked) SetBlankSystemCursors(false);

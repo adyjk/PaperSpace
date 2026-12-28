@@ -36,10 +36,9 @@ public:
                   const DirectX::XMFLOAT3& normal = DirectX::XMFLOAT3(0.0f, 0.0f, 1.0f));
     // 宇宙玻璃珠（模型实体）：物理菲涅尔 / 环境柔光箱反射 / 球面折射 + 内部星河 + 呼吸光晕
     // corners 顺序同 DrawQuad：左上、右上、右下、左下；roll 为 3x3 滚动姿态（相机空间，行主序 3 个 float4）
-    // 珠内星河由 roll 变换，光源/玻璃高光不随滚动变化
-    // keyL / fillL 为世界空间光源方向在相机基 (right, up, towardCam) 下的分量
+    // 珠内星河由 roll 变换，环境反射不随滚动变化
     void DrawGlassOrb(const DirectX::XMFLOAT3 corners[4], const float rgba[4], const DirectX::XMFLOAT4 roll[3],
-                      float pulse, float animTime, bool halo, const float keyL[3], const float fillL[3]);
+                      float pulse, float animTime, bool halo);
     // 屏幕中心十字准星（NDC 空间，必须在 EndFrame 前、最后调用；会改写 CB 为 identity）
     void DrawCrosshair(float halfLenPx, float thicknessPx);
     // 射线模式卡片内虚拟光标箭头：尖端锚在 NDC (ndcX, ndcY)，heightPx 为物理像素高度，永远画在最上层
@@ -91,7 +90,7 @@ private:
     ComPtr<ID3D11RasterizerState>  raster_;
     ComPtr<ID3D11BlendState>       blendAlpha_;
     ComPtr<ID3D11Buffer>           cb_;        // b0: row_major float4x4 viewProj
-    ComPtr<ID3D11Buffer>           orbCb_;     // b1: tint + param + keyLight + fillLight + roll 3x3 (7 x float4)
+    ComPtr<ID3D11Buffer>           orbCb_;     // b1: tint + param + roll 3x3 (5 x float4)
     ComPtr<ID3D11Buffer>           sceneCb_;   // b2: 128B 统一场景光
     ComPtr<ID3D11Buffer>           vb_;        // 动态，每 quad 6 顶点
     ComPtr<ID3D11Texture2D>        whiteTex_;

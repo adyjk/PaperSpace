@@ -89,8 +89,6 @@ float4 PSBackdrop(VSOut i) : SV_TARGET {
 cbuffer OrbParams : register(b1) {
     float4 gOrbTint;    // rgb = owner color (only tints the bands / rim, never the deep sky)
     float4 gOrbParam;   // y = halo mode (0/1), z = pulse, w = anim time (glitter twinkle)
-    float4 gOrbKey;     // xyz = key point-light direction (camera space), w = unused
-    float4 gOrbFill;    // xyz = fill point-light direction (camera space), w = unused
     float4 gOrbRot0;    // 3x3 bead roll orientation, camera space (rows)
     float4 gOrbRot1;
     float4 gOrbRot2;
@@ -99,14 +97,6 @@ cbuffer OrbParams : register(b1) {
 // Camera-space direction -> bead body space (only the embedded galaxy rotates with rolling)
 float3 BeadSpace(float3 v) {
     return float3(dot(gOrbRot0.xyz, v), dot(gOrbRot1.xyz, v), dot(gOrbRot2.xyz, v));
-}
-
-// Analytic point-light specular disc: small and hard, only the core clips to white.
-// radius ~0.15-0.18 rad, feather ~0.025 rad -> ~11% of bead diameter, matching the reference frame.
-float3 SpecPoint(float3 R, float3 L, float radius, float feather, float3 radiance) {
-    float ang = acos(saturate(dot(R, normalize(L))));
-    float core = 1.0 - smoothstep(radius - feather, radius + feather, ang);
-    return radiance * core;
 }
 
 float3 hash33(float3 p) {
@@ -287,13 +277,10 @@ float4 PSOrb(VSOut i) : SV_TARGET {
     col += (rightEnv * float3(0.85, 2.80, 2.10) * rightCaustic * 1.30
           + leftEnv  * float3(1.10, 1.20, 1.30) * leftWarm * 0.32) * rimBand * envStrength;
 
-    // Two small hard point-light discs: both near-white, fixed to the world lights,
-    // never rolling with the bead interior. Environment reflection scales with envStrength (A9).
+    // Environment reflection only (no artificial point-light discs on the bead).
     float3 R = reflect(I, N);
     float F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
     col += SampleEnvCam(R) * F * envStrength * 0.3;
-    col += SpecPoint(R, gOrbKey.xyz,  gSunColor.w,        0.026, gSunColor.rgb * 1.55)
-         + SpecPoint(R, gOrbFill.xyz, gSunColor.w * 0.80, 0.022, gSunColor.rgb * 1.45);
 
     float edge = smoothstep(1.0, 0.94, r2);
     return float4(ToSRGB(col), edge);
@@ -389,7 +376,7 @@ bool Renderer::CreatePipeline() {
     if (FAILED(hr)) { LogHr(L"CreateBuffer(CB)", hr); return false; }
 
     D3D11_BUFFER_DESC obd{};
-    obd.ByteWidth      = sizeof(float) * 28;  // 7 x float4 (tint + param + key + fill + roll 3x3)
+    obd.ByteWidth      = sizeof(float) * 20;  // 5 x float4 (tint + param + roll 3x3)
     obd.Usage          = D3D11_USAGE_DYNAMIC;
     obd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
     obd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -581,19 +568,11 @@ void Renderer::SetProbeCards(const float dirs[kMaxProbeCards][4], const float co
 
 void Renderer::BakeEnvProbe() {
     if (!envCubeTex_) return;
-    const float* sun = sceneLight_;             // xyz camera space (unused here), w intensity
-    const float* sunCol = sceneLight_ + 4;      // rgb
+    // 环境探针只保留房间环境光 + 卡片墙的真实窗口色块；不再烘焙虚假的太阳/主光斑，
+    // 避免对着空白背景时出现莫名其妙的亮斑。
     const float* skyTop = sceneLight_ + 8;
     const float* skyBot = sceneLight_ + 12;
-    const float* rot = sceneLight_ + 16;        // camera -> world 3x3 (row-major)
     const float envStrength = sceneLight_[28];
-
-    // World-space key direction = M * gSunDir.xyz (rows of gEnvRot are camera->world basis rows)
-    const float sunW[3] = {
-        rot[0] * sun[0] + rot[1] * sun[1] + rot[2]  * sun[2],
-        rot[4] * sun[0] + rot[5] * sun[1] + rot[6]  * sun[2],
-        rot[8] * sun[0] + rot[9] * sun[1] + rot[10] * sun[2]
-    };
 
     constexpr int N = 64;
     constexpr size_t facePx = static_cast<size_t>(N) * N;
@@ -627,10 +606,6 @@ void Renderer::BakeEnvProbe() {
                     (skyTop[2] * skyTop[3] * (0.5f + 0.5f * d[1]) +
                      skyBot[2] * skyBot[3] * (0.5f - 0.5f * d[1])) * kRoomScale
                 };
-                const float sd = d[0]*sunW[0] + d[1]*sunW[1] + d[2]*sunW[2];
-                const float keyGlow = powf(sd > 0.0f ? sd : 0.0f, 8.0f) * sun[3] * 0.55f * kRoomScale;
-                for (int c = 0; c < 3; ++c) rgb[c] += sunCol[c] * keyGlow;
-
                 // Card wall: bright direction patches from the actual open windows.
                 for (int i = 0; i < kMaxProbeCards; ++i) {
                     if (probeCols_[i][3] < 0.5f) continue;
@@ -863,12 +838,10 @@ void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv
 }
 
 void Renderer::DrawGlassOrb(const XMFLOAT3 corners[4], const float rgba[4], const XMFLOAT4 roll[3],
-                            float pulse, float animTime, bool halo, const float keyL[3], const float fillL[3]) {
-    const float params[28] = {
+                            float pulse, float animTime, bool halo) {
+    const float params[20] = {
         rgba[0], rgba[1], rgba[2], 1.0f,
         0.0f, halo ? 1.0f : 0.0f, pulse, animTime,
-        keyL[0], keyL[1], keyL[2], 0.0f,    // key point-light dir (envStrength lives in SceneLight b2)
-        fillL[0], fillL[1], fillL[2], 0.0f, // fill point-light dir
         roll[0].x, roll[0].y, roll[0].z, 0.0f,
         roll[1].x, roll[1].y, roll[1].z, 0.0f,
         roll[2].x, roll[2].y, roll[2].z, 0.0f
