@@ -30,13 +30,14 @@ struct UserSettings {
     float moveSpeed = 1.0f;        // m/s
     float rayPointerSpeed = 1.0f;  // 射线指针映射倍率：鼠标物理位移 → 虚拟光标位移（1.0 = 1:1）
     float rayPointerSmoothMs = 0.0f; // 射线指针映射平滑时间常数（毫秒）；0 = 关闭（最跟手）
-    // 操作键位（六个方向，均支持修饰键组合）
+    // 操作键位（六个方向 + 退出当前模式，均支持修饰键组合）
     KeyBinding moveForward{0, 'W'};
     KeyBinding moveBack{0, 'S'};
     KeyBinding moveLeft{0, 'A'};
     KeyBinding moveRight{0, 'D'};
     KeyBinding moveUp{kBindingModCtrl, 0};     // 默认：按住 Ctrl
     KeyBinding moveDown{kBindingModAlt, 0};    // 默认：按住 Alt
+    KeyBinding exitKey{0, 0x1B};               // 默认：Esc，退出射线/卡片指针模式回到 3D 场景
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）

@@ -81,6 +81,8 @@ bool LoadUserSettings(UserSettings& s) {
     s.moveRight = ReadBinding(path, L"move_right", d.moveRight);
     s.moveUp = ReadBinding(path, L"move_up", d.moveUp);
     s.moveDown = ReadBinding(path, L"move_down", d.moveDown);
+    s.exitKey = ReadBinding(path, L"exit_mode", d.exitKey);
+    if (s.exitKey.vk == 0) s.exitKey = d.exitKey;   // 退出键必须带主键，不能只绑修饰键
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     if (s.mouseSensDeg < 0.02f) s.mouseSensDeg = 0.02f;
@@ -127,6 +129,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"move_right", s.moveRight);
     putBinding(L"move_up", s.moveUp);
     putBinding(L"move_down", s.moveDown);
+    putBinding(L"exit_mode", s.exitKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     return true;
@@ -147,6 +150,7 @@ std::wstring KeyName(uint32_t vk) {
         return buf;
     }
     switch (vk) {
+    case VK_ESCAPE: return L"Esc";
     case VK_SPACE: return L"Space";
     case VK_RETURN: return L"Enter";
     case VK_TAB: return L"Tab";

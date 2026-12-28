@@ -157,7 +157,8 @@ bool               g_rayCursorValid = false;
 float              g_rayCursorNdcX = 0.0f, g_rayCursorNdcY = 0.0f;
 std::atomic<long>  g_rawDx{0};
 std::atomic<long>  g_rawDy{0};
-std::atomic<bool>  g_rayEsc{false};            // 低级键盘钩子：ESC 被吞掉并置位 → 退出射线模式
+std::atomic<bool>  g_rayEsc{false};            // 低级键盘钩子：退出组合键被吞掉并置位 → 退出射线模式
+std::atomic<uint32_t> g_rayExitDownVk{0};      // 已吞掉 keydown 的退出键主键，keyup 时一并吞掉
 std::atomic<bool>  g_rayShot{false};           // 低级键盘钩子：F12 被吞掉并置位 → 截当前目标窗口
 bool               g_rayF12Down = false;       // 防止 F12 长按重复触发截图
 bool               g_prevF12 = false;          // 场景模式 F12 边沿检测
@@ -226,6 +227,22 @@ ModelIntent   g_modelIntent;
 
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// 退出键使用“精确修饰键匹配”：默认 Esc 不会被 Ctrl/Shift+Esc 误触发（让这些组合仍可传给目标窗口），
+// 组合键也只有在修饰键完全一致时才算按下。
+bool ExitModsExactMatch(const ps::KeyBinding& b, bool ctrlHeld, bool altHeld, bool shiftHeld) {
+    const unsigned cur = (ctrlHeld ? ps::kBindingModCtrl : 0u) |
+                         (altHeld ? ps::kBindingModAlt : 0u) |
+                         (shiftHeld ? ps::kBindingModShift : 0u);
+    return b.vk != 0 && cur == b.mods;
+}
+
+bool ExitKeyHeldAsync() {
+    const ps::KeyBinding& b = g_settings.exitKey;
+    if (b.vk == 0) return false;
+    if (!ExitModsExactMatch(b, KeyDown(VK_CONTROL), KeyDown(VK_MENU), KeyDown(VK_SHIFT))) return false;
+    return KeyDown(static_cast<int>(b.vk));
+}
 
 bool SaveScreenshot(HWND owner, const std::wstring& prefix, const std::vector<uint8_t>& bgra, UINT w, UINT h) {
     if (!bgra.empty() && w > 0 && h > 0) {
@@ -922,7 +939,7 @@ void EnterPointerMode(Card* c) {
     SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetWindowPos(c->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     const BOOL fgOk = SetForegroundWindow(c->hwnd);
-    g_prevEscPtr = KeyDown(VK_ESCAPE);
+    g_prevEscPtr = ExitKeyHeldAsync();
     Logf(L"[pointer] enter card hwnd=%p \"%s\" (real input passthrough: target TOPMOST, shell NOTOPMOST); "
          L"SetForegroundWindow=%d fg=%p ok=%d",
          c->hwnd, c->title.substr(0, 24).c_str(), fgOk ? 1 : 0, GetForegroundWindow(),
@@ -952,8 +969,8 @@ void ExitPointerMode() {
     g_prevLButton = true;
     g_prevRButton = false;
     g_wheelAccum = 0;
-    g_prevEscPtr = KeyDown(VK_ESCAPE);
-    Logf(L"[pointer] ESC -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
+    g_prevEscPtr = ExitKeyHeldAsync();
+    Logf(L"[pointer] exitKey -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
     LogModeSwitch(L"card_pointer", L"3D", L"esc_from_card_pointer");
 }
 
@@ -1098,9 +1115,16 @@ LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
         if (k && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
-            if (k->vkCode == VK_ESCAPE) {
-                g_rayEsc.store(true);
-                return 1;   // 吞掉 ESC，不让它进目标窗口（否则浏览器会停加载/关弹窗）
+            const ps::KeyBinding& eb = g_settings.exitKey;
+            if (eb.vk != 0 && k->vkCode == static_cast<DWORD>(eb.vk)) {
+                const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (ExitModsExactMatch(eb, ctrlDown, altDown, shiftDown)) {
+                    g_rayExitDownVk.store(k->vkCode);
+                    g_rayEsc.store(true);
+                    return 1;   // 吞掉退出组合键，不让它进目标窗口
+                }
             }
             if (k->vkCode == VK_F12) {
                 if (!g_rayF12Down) {
@@ -1109,9 +1133,15 @@ LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
                 }
                 return 1;   // 吞掉 F12，避免浏览器打开 DevTools 等
             }
-        } else if (k && (wp == WM_KEYUP || wp == WM_SYSKEYUP) && k->vkCode == VK_F12) {
-            g_rayF12Down = false;
-            return 1;
+        } else if (k && (wp == WM_KEYUP || wp == WM_SYSKEYUP)) {
+            if (g_rayExitDownVk.load() == k->vkCode) {
+                g_rayExitDownVk.store(0);
+                return 1;   // 与上面吞掉的 keydown 配对吞 keyup
+            }
+            if (k->vkCode == VK_F12) {
+                g_rayF12Down = false;
+                return 1;
+            }
         }
     }
     return CallNextHookEx(g_rayKbHook, code, wp, lp);
@@ -1191,6 +1221,7 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     g_rawDx.store(0);
     g_rawDy.store(0);
     g_rayEsc.store(false);
+    g_rayExitDownVk.store(0);
     g_rayShot.store(false);
     g_rayF12Down = false;
     // 虚拟光标在场景屏幕空间的起点 = 选中卡片中心的投影；之后 RawInput 位移自由移动这个虚拟光标，
@@ -1259,6 +1290,7 @@ void ExitRayPointer() {
     g_rayDrawValid = false;
     g_rayCursorValid = false;
     g_rayEsc.store(false);
+    g_rayExitDownVk.store(0);
     g_rayShot.store(false);
     g_rayF12Down = false;
     BringShellFront();
@@ -1266,7 +1298,7 @@ void ExitRayPointer() {
     g_prevLButton = true;
     g_prevRButton = false;
     g_wheelAccum = 0;
-    Logf(L"[ray] ESC -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
+    Logf(L"[ray] exitKey -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
     LogModeSwitch(L"ray_pointer", L"3D", L"esc_from_ray_pointer");
 }
 
@@ -1333,16 +1365,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYUP:
         if (wp == VK_ESCAPE) {
             if (msg == WM_KEYDOWN) {
-                if (g_mode == InputMode::CardPointer) {
-                    ExitPointerMode();   // 指针模式下第一下 ESC：退回 3D 准星（不隐藏壳、不退出）
-                } else if (g_mode == InputMode::RayPointer) {
-                    // 射线模式前台是目标窗口，ESC 由低级键盘钩子捕获后走 ExitRayPointer；这里忽略
-                } else if (g_mode == InputMode::Settings) {
-                    if (g_keyCaptureActive) CancelKeyCapture(L"esc_keydown");   // 录制中 ESC 只取消改绑
-                    else LeaveSettingsToScene();   // 设置页 ESC：回到 3D 场景
-                } else {
-                    EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页，不再直接回桌面/退出
+                if (g_mode == InputMode::Settings) {
+                    if (g_keyCaptureActive) {
+                        const bool hasMods = KeyDown(VK_CONTROL) || KeyDown(VK_MENU) || KeyDown(VK_SHIFT);
+                        if (!hasMods) CancelKeyCapture(L"esc_keydown");   // 纯 ESC 取消；带修饰键的 ESC 留给录制组合键
+                    } else {
+                        LeaveSettingsToScene();   // 设置页 ESC 固定保留：回到 3D 场景
+                    }
+                } else if (g_mode == InputMode::Scene) {
+                    EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页（固定保留）
                 }
+                // 射线/卡片指针模式：退出键由 RayKeyboardProc / 帧循环轮询 exitKey 处理，
+                // 不再硬编码 ESC（改绑后 ESC 可原样传给目标窗口）
             }
             return 0;
         }
@@ -1674,18 +1708,19 @@ enum : int {
     kSetShotFull = 27, kSetShotScene = 28, kSetShotWindow = 29,
     kSetSensMinus = 30, kSetSensPlus = 31, kSetSpeedMinus = 32, kSetSpeedPlus = 33,
     kSetRaySpeedMinus = 34, kSetRaySpeedPlus = 35, kSetRaySmoothMinus = 36, kSetRaySmoothPlus = 37,
-    kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42,
+    kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42, kSetResetKeys = 43,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
-    kSetKeyBase = 60,   // 60..65 = 前/后/左/右/上/下 改绑
+    kSetKeyBase = 60,   // 60..66 = 前/后/左/右/上/下/退出当前模式 改绑
 };
+constexpr int kKeyActionCount = 7;   // 0..5 六方向 + 6 退出当前模式
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
     {L"场景显示", L"提示 / 准星 / 光束", L"控制场景内叠加的辅助显示，改动立即生效。"},
     {L"操控手感", L"灵敏度 / 映射 / 速度", L"调整转头与移动手感，以及射线指针的映射速度与平滑（0 = 最跟手）。"},
-    {L"操作键位", L"六方向 / 支持组合键", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；ESC 取消，录制中屏蔽场景操作。"},
+    {L"操作键位", L"方向 + 退出 / 支持组合键", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；纯 ESC 取消，带修饰键的 ESC 可绑定为组合键。"},
     {L"窗口与桌面", L"窗口层级 / 退出行为", L"退出到桌面前先经过这里；可一键修复被临时置顶的窗口。"},
-    {L"布局与重置", L"卡片布局 / 默认设置", L"重置卡片位置，或把全部自定义项恢复为默认值。"},
+    {L"布局与重置", L"卡片布局 / 默认设置 / 键位", L"重置卡片位置、恢复默认键位，或把全部自定义项恢复为默认值。"},
 };
 
 int SettingsHitAt(int vx, int vy) {
@@ -1700,10 +1735,11 @@ void ShowSettingsToast(const std::wstring& msg) {
     g_settingsToastUntil = GetTickCount64() + 2600;
 }
 
-// 0..5 = 前进/后退/左移/右移/上升/下降
+// 0..5 = 前进/后退/左移/右移/上升/下降，6 = 退出当前模式
 const wchar_t* KeyActionName(int action) {
-    static const wchar_t* kNames[6] = {L"前进", L"后退", L"左移", L"右移", L"上升", L"下降"};
-    return (action >= 0 && action < 6) ? kNames[action] : L"移动";
+    static const wchar_t* kNames[kKeyActionCount] = {
+        L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式"};
+    return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
 ps::KeyBinding* GetKeyBindingRef(int action) {
@@ -1714,6 +1750,7 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 3: return &g_settings.moveRight;
     case 4: return &g_settings.moveUp;
     case 5: return &g_settings.moveDown;
+    case 6: return &g_settings.exitKey;
     default: return nullptr;
     }
 }
@@ -1965,24 +2002,25 @@ void RebuildSettingsSrv() {
         }
     } else if (g_settingsTab == 2) {
         struct KeyRow { const wchar_t* t; const wchar_t* d; };
-        const KeyRow rows[6] = {
+        const KeyRow rows[kKeyActionCount] = {
             {L"前进", L"向相机朝向水平前进"},
             {L"后退", L"向相机朝向水平后退"},
             {L"左移", L"向相机左侧水平平移"},
             {L"右移", L"向相机右侧水平平移"},
             {L"上升", L"垂直上升（默认按住 Ctrl）"},
             {L"下降", L"垂直下降（默认按住 Alt）"},
+            {L"退出当前模式", L"射线/卡片指针模式下退出回 3D 场景；默认 Esc，可绑组合键（设置页 ESC 固定返回）"},
         };
-        const int kRowY0 = 278, kRowStep = 76, kRowH = 66;
-        for (int i = 0; i < 6; ++i) {
+        const int kRowY0 = 274, kRowStep = 68, kRowH = 60;
+        for (int i = 0; i < kKeyActionCount; ++i) {
             const int y = kRowY0 + i * kRowStep;
             const int id = kSetKeyBase + i;
             const bool rec = g_keyCaptureActive && g_keyCaptureAction == i;
             const bool hov = hovered(id);
             roundRect(rowX, y, rowW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
                       rec ? RGB(245, 158, 11) : RGB(36, 50, 72));
-            drawText(rows[i].t, rowX + 28, y + 7, 420, 30, 22, FW_SEMIBOLD, cText);
-            drawText(rows[i].d, rowX + 28, y + 36, 600, 24, 15, FW_NORMAL, cMuted);
+            drawText(rows[i].t, rowX + 28, y + 3, 420, 28, 21, FW_SEMIBOLD, cText);
+            drawText(rows[i].d, rowX + 28, y + 30, 700, 24, 14, FW_NORMAL, cMuted);
             const int bw = 104, bh = 40, by = y + (kRowH - bh) / 2;
             const int bx = controlRight - bw;
             const int cw = 240, cx = bx - 12 - cw;
@@ -2029,6 +2067,11 @@ void RebuildSettingsSrv() {
         }
         {
             const int y = drawRowBg(2);
+            drawRowLabels(y, L"恢复默认键位", L"前进/后退/左移/右移/上升/下降/退出当前模式恢复为 W/S/A/D/Ctrl/Alt/Esc");
+            drawAction(y, kSetResetKeys, L"恢复默认键位");
+        }
+        {
+            const int y = drawRowBg(3);
             drawRowLabels(y, L"设置保存位置", L"%LOCALAPPDATA%\\PaperSpace\\settings.ini  ·  自动保存");
             drawText(L"自动保存", controlRight - 180, y, 180, rowH, 18, FW_NORMAL, cGreen,
                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -2095,7 +2138,7 @@ void RebuildSettingsSrv() {
 
 bool IsBindableCaptureKey(int vk) {
     if (vk <= 0 || vk >= 255) return false;
-    if (vk == VK_ESCAPE) return false;                                  // 取消键
+    // VK_ESCAPE 允许在按住 Ctrl/Alt/Shift 时作为组合键主键录制；纯 ESC 在 PollKeyCapture 里当取消。
     if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON ||
         vk == VK_XBUTTON1 || vk == VK_XBUTTON2) return false;           // 鼠标键
     if (vk >= 0x10 && vk <= 0x12) return false;                         // Shift/Ctrl/Alt（修饰键单独处理）
@@ -2108,7 +2151,7 @@ bool IsBindableCaptureKey(int vk) {
 }
 
 bool FindBindingConflict(const ps::KeyBinding& nb, int action, int& otherAction) {
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kKeyActionCount; ++i) {
         if (i == action) continue;
         const ps::KeyBinding* bp = GetKeyBindingRef(i);
         if (!bp) continue;
@@ -2131,7 +2174,7 @@ bool FindBindingConflict(const ps::KeyBinding& nb, int action, int& otherAction)
 }
 
 void StartKeyCapture(int action) {
-    if (action < 0 || action > 5) return;
+    if (action < 0 || action >= kKeyActionCount) return;
     g_keyCaptureActive = true;
     g_keyCaptureAction = action;
     g_keyCaptureHeldMods = 0;
@@ -2154,13 +2197,7 @@ void CancelKeyCapture(const wchar_t* why) {
 }
 
 void PollKeyCapture() {
-    if (!g_keyCaptureActive || g_keyCaptureAction < 0 || g_keyCaptureAction > 5) return;
-
-    // ESC 边沿：取消
-    const bool escNow = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-    const bool escEdge = escNow && !g_keyCapturePrev[VK_ESCAPE];
-    g_keyCapturePrev[VK_ESCAPE] = escNow;
-    if (escEdge) { CancelKeyCapture(L"esc_poll"); return; }
+    if (!g_keyCaptureActive || g_keyCaptureAction < 0 || g_keyCaptureAction >= kKeyActionCount) return;
 
     const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -2168,7 +2205,7 @@ void PollKeyCapture() {
     const uint8_t modsNow = static_cast<uint8_t>(
         (ctrl ? ps::kBindingModCtrl : 0) | (alt ? ps::kBindingModAlt : 0) | (shift ? ps::kBindingModShift : 0));
 
-    // 扫描主键按下边沿（修饰键/鼠标/系统键已过滤）
+    // 扫描主键按下边沿（修饰键/鼠标/系统键已过滤；ESC 仅在带修饰键时作为组合键主键）
     int newVk = 0;
     for (int vk = 1; vk < 255; ++vk) {
         if (!IsBindableCaptureKey(vk)) continue;
@@ -2177,8 +2214,15 @@ void PollKeyCapture() {
         g_keyCapturePrev[vk] = down;
         if (edge && newVk == 0) newVk = vk;
     }
+    if (newVk == VK_ESCAPE && modsNow == 0) { CancelKeyCapture(L"esc_poll"); return; }
 
     auto applyBinding = [&](const ps::KeyBinding& nb) {
+        if (g_keyCaptureAction == 6 && nb.vk == 0) {
+            ShowSettingsToast(L"退出键必须包含主键，不能只绑修饰键");
+            g_keyCaptureHeldMods = 0;
+            RebuildSettingsSrv();
+            return false;
+        }
         int conflict = -1;
         if (FindBindingConflict(nb, g_keyCaptureAction, conflict)) {
             ShowSettingsToast(std::wstring(L"冲突：键位已用于「") + KeyActionName(conflict) + L"」");
@@ -2234,7 +2278,7 @@ void ApplySettingsAction(int id) {
         RebuildSettingsSrv();
         return;
     }
-    if (id >= kSetKeyBase && id < kSetKeyBase + 6) {
+    if (id >= kSetKeyBase && id < kSetKeyBase + kKeyActionCount) {
         StartKeyCapture(id - kSetKeyBase);
         return;
     }
@@ -2305,6 +2349,20 @@ void ApplySettingsAction(int id) {
         Logf(L"[settings] restored default settings");
         ShowSettingsToast(L"已恢复默认设置");
         break;
+    case kSetResetKeys: {
+        const UserSettings d;
+        g_settings.moveForward = d.moveForward;
+        g_settings.moveBack = d.moveBack;
+        g_settings.moveLeft = d.moveLeft;
+        g_settings.moveRight = d.moveRight;
+        g_settings.moveUp = d.moveUp;
+        g_settings.moveDown = d.moveDown;
+        g_settings.exitKey = d.exitKey;
+        SaveUserSettings(g_settings);
+        Logf(L"[settings] restored default key bindings (exitKey=%ls)", ps::FormatBinding(g_settings.exitKey).c_str());
+        ShowSettingsToast(L"已恢复默认键位（退出键 = Esc）");
+        break;
+    }
     case kSetBackScene:
         LeaveSettingsToScene();
         return;
@@ -2397,11 +2455,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RecoverStaleTopmostAtStartup();
     LoadUserSettings(g_settings);
     g_firstPerson = g_settings.firstPerson;
-    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d",
+    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
          g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
          g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0,
-         g_settings.screenshotMode);
+         g_settings.screenshotMode, ps::FormatBinding(g_settings.exitKey).c_str());
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -2918,10 +2976,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // ---------------- 指针模式：光标 = 桌面指针，事件转发给卡片对应真实窗口 ----------------
         // 指针模式下前台是真实窗口（键盘原生送过去），壳收不到 WM_KEYDOWN → ESC 用轮询边沿判定
         if (g_mode == InputMode::CardPointer) {
-            const bool escNow = KeyDown(VK_ESCAPE);
-            const bool escEdge = escNow && !g_prevEscPtr;
-            g_prevEscPtr = escNow;
-            if (escEdge) ExitPointerMode();
+            const bool exitDown = ExitKeyHeldAsync();
+            const bool exitEdge = exitDown && !g_prevEscPtr;
+            g_prevEscPtr = exitDown;
+            if (exitEdge) ExitPointerMode();
         }
         if (g_mode == InputMode::RayPointer && g_rayEsc.exchange(false)) ExitRayPointer();
 
