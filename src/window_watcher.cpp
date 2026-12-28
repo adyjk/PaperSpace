@@ -52,10 +52,35 @@ bool EqualsNoCase(const wchar_t* a, const wchar_t* b) {
 
 // Win11 / WinUI 的 XAML 弹层宿主：常带标题“主机弹出窗口”，且没有 WS_EX_TOOLWINDOW，
 // 必须在普通主窗口判定之前拦截，否则会被当普通主卡塞进卡片墙并触发整墙重排。
+//
+// 本机实测（2026-12-28，枚举 + 真实右键菜单）发现这些类名，精确匹配会全部漏掉：
+//   Microsoft.UI.Content.PopupWindowSiteBridge   ← Win11 右键菜单的真实宿主，171x320 / 171x68
+//   XamlExplorerHostIslandWindow_WASDK           ← 上述弹层的 owner（root owner）
+//   XamlExplorerHostIslandWindow
+//   Xaml_WindowedPopupClass
+//   Windows.UI.Composition.DesktopWindowContentBridge
+// 厂商后缀会随版本变（_WASDK 等），所以这里用前缀/包含匹配而不是全等。
+bool ClassNameContains(const wchar_t* cls, const wchar_t* needle) {
+    if (!cls || !needle) return false;
+    const size_t n = wcslen(needle);
+    if (!n) return false;
+    // 大小写不敏感的子串匹配
+    for (const wchar_t* p = cls; *p; ++p) {
+        size_t i = 0;
+        while (i < n && p[i] && towlower(p[i]) == towlower(needle[i])) ++i;
+        if (i == n) return true;
+    }
+    return false;
+}
+
+// XAML/WinUI 弹层宿主：宿主本身与其子窗口（SiteBridge）都要认出来。
 bool IsXamlPopupHostClass(const wchar_t* cls) {
-    return EqualsNoCase(cls, L"XamlExplorerHostIslandWindow") ||
-           EqualsNoCase(cls, L"Xaml_WindowedPopupClass") ||
-           EqualsNoCase(cls, L"Windows.UI.Composition.DesktopWindowContentBridge");
+    return ClassNameContains(cls, L"XamlExplorerHostIslandWindow") ||
+           ClassNameContains(cls, L"Xaml_WindowedPopupClass") ||
+           ClassNameContains(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") ||
+           // Win11 右键菜单/下拉的真实可见宿主：explorer.exe 承载，标题“主机弹出窗口”
+           ClassNameContains(cls, L"PopupWindowSiteBridge") ||
+           ClassNameContains(cls, L"PopupWindowBridge");
 }
 
 bool IsExcludedClass(const wchar_t* cls) {
@@ -255,21 +280,52 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
     if (root && root != hwnd && root != ctx.shell) {
         // 有 owner：要求最终 root owner 看起来像一扇正常应用主窗（可见、非工具窗、有标题、不在排除类）
-        if (!IsWindowVisible(root)) return TRUE;
-        wchar_t rcls[128] = {};
-        if (!GetClassNameW(root, rcls, _countof(rcls))) return TRUE;
-        if (EqualsNoCase(rcls, L"Windows.UI.Core.CoreWindow") || IsExcludedClass(rcls)) return TRUE;
-        const LONG_PTR rex = GetWindowLongPtrW(root, GWL_EXSTYLE);
-        if (rex & WS_EX_TOOLWINDOW) return TRUE;
-        if (GetWindowTextLengthW(root) <= 0) return TRUE;
-        parent = root;
+        //
+        // Win11 XAML 弹层实测（2026-12-28）：右键菜单的真实宿主是
+        //   Microsoft.UI.Content.PopupWindowSiteBridge（explorer.exe，标题“主机弹出窗口”），
+        //   它的 GW_OWNER / GA_ROOTOWNER 都是 XamlExplorerHostIslandWindow_WASDK —— 一个
+        //   WS_EX_TOOLWINDOW、无标题的 XAML 岛宿主。按老规则（root 必须是有标题的正常主窗）
+        //   它会被整条拒掉，弹层只能退回主卡路径。
+        // 因此：root 若是 XAML 弹层宿主，则沿 owner 链继续上溯，找真正的应用主窗；
+        // 找不到就按“无 owner 弹层”处理（挂焦点卡 + 屏幕相对定位）。
+        wchar_t rootCls[160] = {};
+        const bool rootIsXamlHost = GetClassNameW(root, rootCls, _countof(rootCls)) &&
+                                    IsXamlPopupHostClass(rootCls);
+        if (rootIsXamlHost) {
+            // 沿链上溯到的候选（若仍是 XAML 宿主则继续上溯），找到应用主窗就用它当锚点
+            HWND up = GetWindow(root, GW_OWNER);
+            while (up) {
+                wchar_t ucls[160] = {};
+                if (!GetClassNameW(up, ucls, _countof(ucls))) break;
+                if (IsXamlPopupHostClass(ucls)) { up = GetWindow(up, GW_OWNER); continue; }
+                const LONG_PTR ex = GetWindowLongPtrW(up, GWL_EXSTYLE);
+                if (IsWindowVisible(up) && !(ex & WS_EX_TOOLWINDOW) && GetWindowTextLengthW(up) > 0 &&
+                    !IsExcludedClass(ucls) && !EqualsNoCase(ucls, L"Windows.UI.Core.CoreWindow")) {
+                    parent = up;
+                    break;
+                }
+                up = GetWindow(up, GW_OWNER);
+            }
+            if (!parent) {
+                // 找不到应用主窗：按无 owner 弹层处理（挂焦点卡），不能拒掉——右键菜单本身
+                // 就是挂在桌面/explorer 上的，无应用主窗可依。
+                parent = nullptr;
+            }
+        } else {
+            if (!IsWindowVisible(root)) return TRUE;
+            wchar_t rcls[160] = {};
+            if (!GetClassNameW(root, rcls, _countof(rcls))) return TRUE;
+            if (EqualsNoCase(rcls, L"Windows.UI.Core.CoreWindow") || IsExcludedClass(rcls)) return TRUE;
+            const LONG_PTR rex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+            if (rex & WS_EX_TOOLWINDOW) return TRUE;
+            if (GetWindowTextLengthW(root) <= 0) return TRUE;
+            parent = root;
+        }
     } else if (isClassicMenu || xamlHost) {
         parent = nullptr;   // 无 owner 的传统菜单/XAML 弹层：挂到焦点卡，但按窗口坐标相对定位
     } else {
         return TRUE;        // 无 owner 的工具窗/托盘隐藏窗等不抓
-    }
-
-    std::wstring t = title;
+    }    std::wstring t = title;
     if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
     PushPopup(ctx, hwnd, frame, std::move(t), parent, false);
     return TRUE;
