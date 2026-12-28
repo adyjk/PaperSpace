@@ -738,6 +738,36 @@ void Renderer::DrawCrosshair(float halfLenPx, float thicknessPx) {
     DrawQuad(vbar, nullptr, rgba);
 }
 
+void Renderer::DrawRayCursor(float ndcX, float ndcY, float heightPx) {
+    if (!device_ || !context_ || !ps_) return;
+    XMFLOAT4X4 ident;
+    XMStoreFloat4x4(&ident, XMMatrixIdentity());
+    UploadMatrix(ident);                                   // 顶点直接给 NDC
+    context_->OMSetDepthStencilState(dsNone_.Get(), 0);    // 光标永远画在最上层
+    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+
+    // 经典箭头轮廓，热点(尖端)在 (0,0)，x 向右、y 向下，按像素高度缩放
+    const float k = heightPx / 21.0f;
+    static const float px[7] = {0.0f, 0.0f, 4.2f, 7.6f, 10.8f, 7.4f, 12.5f};
+    static const float py[7] = {0.0f, 17.0f, 13.2f, 20.5f, 19.0f, 11.8f, 11.8f};
+    const float fx = 1.0f / (static_cast<float>(width_) * 0.5f);
+    const float fy = 1.0f / (static_cast<float>(height_) * 0.5f);
+    auto point = [&](int i, float scale) -> XMFLOAT3 {
+        return {ndcX + px[i] * k * scale * fx, ndcY - py[i] * k * scale * fy, 0.0f};
+    };
+    auto drawPoly = [&](float scale, const float rgba[4]) {
+        const XMFLOAT3 a = point(0, scale);
+        for (int i = 1; i + 1 < 7; ++i) {
+            const XMFLOAT3 tri[4] = {a, point(i, scale), point(i + 1, scale), point(i + 1, scale)};
+            DrawQuad(tri, nullptr, rgba);
+        }
+    };
+    const float outline[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float fill[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    drawPoly(1.28f, outline);   // 黑描边
+    drawPoly(1.0f, fill);       // 白箭头
+}
+
 void Renderer::DrawHudQuad(ID3D11ShaderResourceView* srv, const XMFLOAT3 corners[4], const float rgba[4]) {
     if (!device_ || !context_ || !ps_) return;
     XMFLOAT4X4 ident;
@@ -1013,7 +1043,12 @@ bool Renderer::SelfCheckCardPipeline(const wchar_t* phase, int cardId, HWND card
 void Renderer::EndFrame() {
     ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
     context_->PSSetShaderResources(0, 2, none);
-    swapChain_->Present(1, 0);  // vsync
+    const HRESULT hr = swapChain_->Present(1, 0);  // vsync
+    static int failLogged = 0;
+    if (FAILED(hr) && failLogged < 8) {
+        ++failLogged;
+        LogHr(L"Present", hr);
+    }
 }
 
 }  // namespace ps

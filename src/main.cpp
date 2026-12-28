@@ -28,6 +28,7 @@
 #include "common.h"
 #include "crosshair_input.h"
 #include "entity_bridge.h"
+#include "audio_engine.h"
 #include "interactor.h"
 #include "renderer.h"
 #include "scene_graph.h"
@@ -82,6 +83,7 @@ HWND           g_shell = nullptr;
 Renderer       g_renderer;
 CrosshairInput g_input;
 SceneGraph     g_scene;
+AudioEngine    g_audio;
 Interactor     g_interactor;   // 用户与模型共用同一套拾取/悬停/按下/拖动/松开逻辑
 bool           g_running = true;
 bool           g_shellShown = true;
@@ -120,7 +122,7 @@ const wchar_t* LoopPhaseName(int p) {
 }
 
 // 场景内指针模式：壳保持显示，光标作为桌面指针直接落在卡片上，鼠标/键盘事件转发给卡片对应的真实窗口
-enum class InputMode { Scene, CardPointer };
+enum class InputMode { Scene, CardPointer, RayPointer };
 InputMode g_mode = InputMode::Scene;
 HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽锁定）
 HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
@@ -129,6 +131,27 @@ int       g_ptrLastX = -1, g_ptrLastY = -1;   // 最近一次发给目标窗口�
 int       g_ptrDragOffX = 0, g_ptrDragOffY = 0;   // 锁定的子窗口客户区原点 相对 顶层客户区原点 的偏移
 bool      g_ptrLeftDown = false;     // 指针模式下真实左键是否已按下（避免重复 SendInput）
 bool      g_prevEscPtr = false;      // 指针模式下 ESC 边沿（壳不在前台时收不到 WM_KEYDOWN，改用轮询）
+
+// ---------------- 射线指针模式（RayPointer：壳照常全屏显示但命中穿透，真实光标钉到壳后面的目标窗口） ----------------
+HWND               g_rayTarget = nullptr;      // 被选中的真实窗口（已置前台，仍在置顶壳后面）
+int                g_rayPx = 0, g_rayPy = 0;   // 旧版虚拟瞄准点（保留兼容，不再参与输入映射）
+int                g_rayClientX = 0, g_rayClientY = 0;   // 目标窗口客户区像素坐标（真实输入落点/可见光标位置唯一来源）
+bool               g_rayCursorValid = false;
+float              g_rayCursorNdcX = 0.0f, g_rayCursorNdcY = 0.0f;
+std::atomic<long>  g_rawDx{0};
+std::atomic<long>  g_rawDy{0};
+std::atomic<bool>  g_rayEsc{false};            // 低级键盘钩子：ESC 被吞掉并置位 → 退出射线模式
+HHOOK              g_rayKbHook = nullptr;
+HHOOK              g_rayMouseHook = nullptr;   // 低级鼠标钩子：虚拟光标在空白区时吞掉点击，避免误点到上一个目标窗口
+std::atomic<bool>  g_rayOnCard{false};         // 当前虚拟光标是否落在某个可抓帧卡片上（真实点击应送达）
+bool               g_rayBlanked = false;       // 已用 SetSystemCursor 把系统光标全局换空白
+bool               g_rayHasHit = false;        // 上一帧射线是否落在目标卡片上
+bool               g_rayTargetWasTopmost = false;   // 进入前目标本身是否已是置顶窗（退出时原样恢复）
+XMFLOAT3           g_rayDrawA{}, g_rayDrawB{};
+bool               g_rayDrawValid = false;
+std::wstring       g_rayTest;                  // --ray-test=<标题子串>：启动后自动对该卡片进入射线模式（验收用）
+bool               g_rayTestDone = false;
+ULONGLONG          g_startTick = 0;
 
 // 真实鼠标事件（SendInput）：Chromium/WebView2 对 PostMessage 合成鼠标做真实输入校验，
 // 合成消息会被忽略；指针模式下目标窗口浮在壳之上，原生鼠标直达，只需补真实按键注入。
@@ -543,8 +566,9 @@ Camera MakeCamera(const Player& pl) {
 // 抢到前台才能收到 WM_MOUSEWHEEL（滚轮消息按前台/光标下窗口路由）。
 void BringShellFront() {
     ShowWindow(g_shell, SW_SHOW);
+    // 壳是“全屏置顶 3D 壳”：恢复前台时保持 WS_EX_TOPMOST，不能先置顶再取消，
+    // 否则残留的置顶目标窗口会盖在 3D 十字准星场景上面（用户看到的“十字键时才有浮窗”）。
     SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
     if (GetForegroundWindow() != g_shell) {
         INPUT in[2]{};
@@ -621,7 +645,14 @@ void RemoveTrayIcon() {
     Logf(L"[selfcheck] TRAY_REMOVE{ok=1}");
 }
 
+void ExitPointerMode();
+void ExitRayPointer();
+
 void ToggleShell() {
+    // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
+    // 壳一隐藏就变成用户看到的“浮窗”。
+    if (g_mode == InputMode::RayPointer) ExitRayPointer();
+    else if (g_mode == InputMode::CardPointer) ExitPointerMode();
     RestoreTopWindow();
     const bool wasShown = g_shellShown;
     g_shellShown = !g_shellShown;
@@ -647,6 +678,7 @@ void ToggleShell() {
 // 退出 3D 十字键控制 → 回到普通桌面鼠标逻辑：壳隐藏、光标恢复正常，程序仍在后台
 // （桌面逻辑下：再按一次 ESC 才退出程序；Ctrl+Alt+Space 随时回到 3D）
 void EnterDesktopLogic(const wchar_t* why) {
+    if (g_mode == InputMode::RayPointer) ExitRayPointer();
     RestoreTopWindow();
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
@@ -758,17 +790,260 @@ void ExitPointerMode() {
     LogModeSwitch(L"card_pointer", L"3D", L"esc_from_card_pointer");
 }
 
+// ================= 射线指针模式（RayPointer） =================
+// 用户选的卡片窗口被叫到前台，但仍盖在置顶壳后面（看不见它的真实窗口）；壳切成
+// WS_EX_LAYERED|WS_EX_TRANSPARENT：D3D 画面照旧显示，系统命中测试跳过壳落到目标窗口。
+// 场景里的“光标”= 一条从相机射出的射线（物理鼠标位移由 RawInput 读取后移动射线）；
+// 射线命中卡片的点经 UV→真实窗口客户区坐标，用 SetCursorPos 把真实系统光标钉在那里 →
+// 目标窗口收到系统级真实鼠标移动/点击/滚轮，键盘与 IME 因它已在前台也原样直达；
+// 窗口自己画的光标/悬停由 WGC 抓帧回到卡片上。系统箭头用全局空白光标藏掉，退出恢复。
+std::wstring CursorBlankFlagPath() {
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    return std::wstring(tmp) + L"paperspace_cursor_blank.flag";
+}
+
+void SetBlankSystemCursors(bool blank) {
+    if (blank) {
+        const DWORD ids[] = {32512 /*OCR_NORMAL*/, 32513 /*IBEAM*/, 32514 /*WAIT*/, 32515 /*CROSS*/, 32516 /*UP*/,
+                             32642 /*SIZENWSE*/, 32643 /*SIZENESW*/, 32644 /*SIZEWE*/, 32645 /*SIZENS*/,
+                             32646 /*SIZEALL*/, 32648 /*NO*/, 32649 /*HAND*/, 32650 /*APPSTARTING*/, 32651 /*HELP*/};
+        BYTE andMask[32 * 4];
+        BYTE xorMask[32 * 4];
+        memset(andMask, 0xFF, sizeof(andMask));   // AND=1：保留屏幕
+        memset(xorMask, 0x00, sizeof(xorMask));   // XOR=0：不反色 → 完全不可见
+        int ok = 0;
+        for (DWORD id : ids) {
+            HCURSOR cur = CreateCursor(GetModuleHandleW(nullptr), 0, 0, 32, 32, andMask, xorMask);
+            if (!cur) continue;
+            if (SetSystemCursor(cur, id)) ++ok;   // 成功时由系统接管并销毁句柄
+            else DestroyCursor(cur);
+        }
+        g_rayBlanked = true;
+        HANDLE h = CreateFileW(CursorBlankFlagPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        Logf(L"[ray] blank system cursors ok=%d err=%lu", ok, GetLastError());
+    } else {
+        const BOOL ok = SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        DeleteFileW(CursorBlankFlagPath().c_str());
+        g_rayBlanked = false;
+        Logf(L"[ray] system cursors restored ok=%d", ok ? 1 : 0);
+    }
+}
+
+void SetShellHitThrough(bool on) {
+    const LONG_PTR ex = GetWindowLongPtrW(g_shell, GWL_EXSTYLE);
+    const LONG_PTR n = on ? (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST)
+                          : ((ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED | WS_EX_TRANSPARENT)) | WS_EX_TOPMOST);
+    SetLastError(0);
+    SetWindowLongPtrW(g_shell, GWL_EXSTYLE, n);
+    BOOL alphaOk = FALSE;
+    if (on) alphaOk = SetLayeredWindowAttributes(g_shell, 0, 255, LWA_ALPHA);
+    // 重新压回最顶层但不激活壳：保证目标窗口被点击激活后也盖不住 3D 画面
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const LONG_PTR actual = GetWindowLongPtrW(g_shell, GWL_EXSTYLE);
+    const int hasL = (actual & WS_EX_LAYERED) ? 1 : 0;
+    const int hasT = (actual & WS_EX_TRANSPARENT) ? 1 : 0;
+    const int hasTop = (actual & WS_EX_TOPMOST) ? 1 : 0;
+    if (on) {
+        Logf(L"[ray] hit-through ON exStyle=0x%llX alphaOk=%d layered=%d transparent=%d topmost=%d fg==shell:%d err=%lu",
+             static_cast<unsigned long long>(actual), alphaOk ? 1 : 0, hasL, hasT, hasTop,
+             GetForegroundWindow() == g_shell ? 1 : 0, GetLastError());
+    } else {
+        Logf(L"[ray] hit-through OFF exStyle=0x%llX layered=%d transparent=%d topmost=%d err=%lu",
+             static_cast<unsigned long long>(actual), hasL, hasT, hasTop, GetLastError());
+    }
+}
+
+bool ForceWindowForeground(HWND hwnd) {
+    if (GetForegroundWindow() == hwnd) return true;
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) return true;
+    const HWND fg = GetForegroundWindow();
+    const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD myTid = GetCurrentThreadId();
+    if (fgTid && fgTid != myTid) AttachThreadInput(myTid, fgTid, TRUE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (fgTid && fgTid != myTid) AttachThreadInput(myTid, fgTid, FALSE);
+    return GetForegroundWindow() == hwnd;
+}
+
+bool RegisterRayRawInput(bool on) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;   // Generic Desktop
+    rid.usUsage = 0x02;       // Mouse
+    rid.dwFlags = on ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    rid.hwndTarget = on ? g_shell : nullptr;
+    SetLastError(0);
+    const BOOL ok = RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    Logf(L"[ray] rawinput %s ok=%d err=%lu", on ? L"register" : L"unregister", ok ? 1 : 0, GetLastError());
+    return ok;
+}
+
+LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+        const KBDLLHOOKSTRUCT* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if (k && k->vkCode == VK_ESCAPE) {
+            g_rayEsc.store(true);
+            return 1;   // 吞掉 ESC，不让它进目标窗口（否则浏览器会停加载/关弹窗）
+        }
+    }
+    return CallNextHookEx(g_rayKbHook, code, wp, lp);
+}
+
+LRESULT CALLBACK RayMouseProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && !g_rayOnCard.load()) {
+        switch (wp) {
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+        case WM_MOUSEWHEEL:  case WM_MOUSEHWHEEL:
+            return 1;   // 虚拟光标没落在卡片上：不把按键/滚轮漏给真实桌面上的旧目标窗口
+        default: break;
+        }
+    }
+    return CallNextHookEx(g_rayMouseHook, code, wp, lp);
+}
+
+// 射线模式切换活动目标窗口：旧目标降回普通层（如果原本不是置顶），新目标临时置顶，
+// 壳立刻重新压到最上面。这样虚拟光标滑到别的卡片上时，输入也跟着切到那个窗口。
+void RayActivateTarget(HWND hwnd, Card* card) {
+    if (!hwnd || hwnd == g_rayTarget) return;
+    HWND old = g_rayTarget;
+    if (old && IsWindow(old)) {
+        // 无条件降回普通层：即使它进入前就是置顶（或之前遗留置顶），也不能在切换后留在上面
+        SetWindowPos(old, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    // 新目标临时置顶、壳立刻压到它上面；退出时无条件降回普通层
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_rayTarget = hwnd;
+    g_rayTargetWasTopmost = false;
+    g_ptrKeyHwnd = hwnd;
+    ClipCursor(nullptr);   // 旧目标窗口的裁剪范围必须先解除，才能把系统光标钉到新目标
+    Logf(L"[ray] active target -> %p \"%s\" (old=%p)",
+         hwnd, card ? card->title.substr(0, 24).c_str() : L"", old);
+}
+
+void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
+    if (!c || !c->hwnd || !IsWindow(c->hwnd)) return;
+    if (!c->capturable) { ActivateWindow(c->hwnd); return; }   // 最小化灰卡等不能抓帧的，仍走原地激活
+    if (IsIconic(c->hwnd)) ShowWindow(c->hwnd, SW_RESTORE);
+    g_mode = InputMode::RayPointer;
+    g_rayTarget = nullptr;   // 统一由 RayActivateTarget 登记/切换
+    g_rayTargetWasTopmost = false;
+    g_rayOnCard.store(false);
+    g_ptrKeyHwnd = c->hwnd;
+    g_ptrDragHwnd = nullptr;
+    g_ptrLeftDown = false;
+    g_prevLButton = true;
+    g_prevRButton = KeyDown(VK_RBUTTON);
+    g_wheelAccum = 0;
+    g_rayHasHit = false;
+    g_rawDx.store(0);
+    g_rawDy.store(0);
+    g_rayEsc.store(false);
+    // 虚拟光标在场景屏幕空间的起点 = 选中卡片中心的投影；之后 RawInput 位移自由移动这个虚拟光标，
+    // 可以滑到别的卡片/窗口上（不再锁死在当前目标窗口客户区里）。
+    {
+        const float tanHalfY = tanHalfX * static_cast<float>(h) / static_cast<float>(w);
+        const XMMATRIX vp = CamViewProj(cam, tanHalfX, tanHalfY);
+        const XMVECTOR clip = XMVector3Transform(XMLoadFloat3(&c->center), vp);
+        const float cw = XMVectorGetW(clip);
+        float ndcx = 0.0f, ndcy = 0.0f;
+        if (fabsf(cw) > 1e-6f) {
+            ndcx = XMVectorGetX(clip) / cw;
+            ndcy = XMVectorGetY(clip) / cw;
+        }
+        g_rayPx = static_cast<int>(lroundf((ndcx * 0.5f + 0.5f) * static_cast<float>(w)));
+        g_rayPy = static_cast<int>(lroundf((1.0f - (ndcy * 0.5f + 0.5f)) * static_cast<float>(h)));
+        if (g_rayPx < 0) g_rayPx = 0;
+        if (g_rayPx > w - 1) g_rayPx = w - 1;
+        if (g_rayPy < 0) g_rayPy = 0;
+        if (g_rayPy > h - 1) g_rayPy = h - 1;
+    }
+    g_rayCursorValid = false;
+    g_input.Release();   // 解除 3D 准星的鼠标裁剪
+    SetBlankSystemCursors(true);   // 隐藏真实系统光标；场景里只显示程序绘制的虚拟光标
+    const bool rawOk = RegisterRayRawInput(true);
+    g_rayKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, RayKeyboardProc, GetModuleHandleW(nullptr), 0);
+    g_rayMouseHook = SetWindowsHookExW(WH_MOUSE_LL, RayMouseProc, GetModuleHandleW(nullptr), 0);
+    if (!g_rayKbHook) Logf(L"[ray] keyboard hook failed err=%lu", GetLastError());
+    if (!g_rayMouseHook) Logf(L"[ray] mouse hook failed err=%lu", GetLastError());
+    // 不调用 SetForegroundWindow(target)：壳保持最顶层并在前台；目标窗口在壳下面临时置顶；
+    // 虚拟光标滑到哪张卡，RayActivateTarget 就把哪张卡的窗口置顶并钉系统光标进去。
+    SetShellHitThrough(true);
+    RayActivateTarget(c->hwnd, c);
+    Logf(L"[ray] enter target=%p \"%s\" rawOk=%d hook=%p fg=%p (shell=%p fgIsShell=%d) virtual=(%d,%d)",
+         c->hwnd, c->title.substr(0, 24).c_str(), rawOk ? 1 : 0, g_rayKbHook, GetForegroundWindow(),
+         g_shell, GetForegroundWindow() == g_shell ? 1 : 0, g_rayPx, g_rayPy);
+    LogModeSwitch(L"3D", L"ray_pointer", L"enter_ray_pointer");
+}
+
+void ExitRayPointer() {
+    if (g_mode != InputMode::RayPointer) return;
+    g_mode = InputMode::Scene;
+    if (g_rayKbHook) { UnhookWindowsHookEx(g_rayKbHook); g_rayKbHook = nullptr; }
+    if (g_rayMouseHook) { UnhookWindowsHookEx(g_rayMouseHook); g_rayMouseHook = nullptr; }
+    g_rayOnCard.store(false);
+    RegisterRayRawInput(false);
+    SetShellHitThrough(false);
+    ClipCursor(nullptr);
+    // 目标窗口无论进入前是否置顶，退出射线模式都无条件降回普通层——避免任何窗口留在置顶层形成浮窗。
+    if (g_rayTarget && IsWindow(g_rayTarget)) {
+        SetWindowPos(g_rayTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    g_rayTargetWasTopmost = false;
+    if (g_rayBlanked) SetBlankSystemCursors(false);
+    g_rayTarget = nullptr;
+    g_ptrDragHwnd = nullptr;
+    g_ptrLeftDown = false;
+    g_rayHasHit = false;
+    g_rayDrawValid = false;
+    g_rayCursorValid = false;
+    g_rayEsc.store(false);
+    BringShellFront();
+    g_input.Capture(g_shell);
+    g_prevLButton = true;
+    g_prevRButton = false;
+    g_wheelAccum = 0;
+    Logf(L"[ray] ESC -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
+    LogModeSwitch(L"ray_pointer", L"3D", L"esc_from_ray_pointer");
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HOTKEY:
-        if (wp == kHotkeyToggle) ToggleShell();
+        // 射线模式下前台是目标窗口、热键会进目标；此处只处理 3D/桌面逻辑下的呼出/隐藏
+        if (wp == kHotkeyToggle && g_mode != InputMode::RayPointer) ToggleShell();
         return 0;
+    case WM_INPUT: {
+        // 射线模式：物理鼠标位移走 RawInput（与光标被 SetCursorPos 钉住无关），累积后移动虚拟瞄准点
+        RAWINPUT ri{};
+        UINT sz = sizeof(ri);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) !=
+            static_cast<UINT>(-1)) {
+            if (ri.header.dwType == RIM_TYPEMOUSE) {
+                const RAWMOUSE& rm = ri.data.mouse;
+                if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                    g_rawDx.fetch_add(rm.lLastX);
+                    g_rawDy.fetch_add(rm.lLastY);
+                }
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     case WM_MOUSEACTIVATE:
         // 指针模式下真实键盘已经交给前台的目标窗口：鼠标点壳时不要激活壳，否则前台被抢回来键盘就断了
         if (g_mode == InputMode::CardPointer) return MA_NOACTIVATE;
         break;
     case kMsgShowShell:
         // 已有实例在“桌面逻辑”（壳隐藏）或后台时，再次双击 exe：把它拉回 3D 壳并抢回前台
+        // 若当时正处于射线模式，必须先做完整退出清理（恢复目标层级/系统光标/输入钩子）
+        if (g_mode == InputMode::RayPointer) ExitRayPointer();
+        else if (g_mode == InputMode::CardPointer) ExitPointerMode();
         if (!g_shellShown) {
             ToggleShell();
         } else {
@@ -803,13 +1078,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_KEYDOWN) {
                 if (g_mode == InputMode::CardPointer) {
                     ExitPointerMode();   // 指针模式下第一下 ESC：退回 3D 准星（不隐藏壳、不退出）
+                } else if (g_mode == InputMode::RayPointer) {
+                    // 射线模式前台是目标窗口，ESC 由低级键盘钩子捕获后走 ExitRayPointer；这里忽略
                 } else {
                     EnterDesktopLogic(L"ESC in 3D");   // 3D 第一下：桌面逻辑；桌面逻辑下再按才退出程序
                 }
             }
             return 0;
         }
-        if (g_mode == InputMode::CardPointer) {
+        if (g_mode == InputMode::CardPointer || g_mode == InputMode::RayPointer) {
             // 指针模式下目标窗口已是前台，键盘（含输入法/组合键）由系统原生送达，不再 PostMessage 转发
             return 0;
         }
@@ -1137,6 +1414,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
+    g_startTick = GetTickCount64();
+    if (const wchar_t* rt = wcsstr(GetCommandLineW(), L"--ray-test=")) {
+        rt += wcslen(L"--ray-test=");
+        std::wstring s;
+        while (*rt && *rt != L' ' && *rt != L'"') s.push_back(*rt++);
+        g_rayTest = s;
+    }
+    // 上一次射线模式异常退出（系统光标被换空白）时，启动先恢复鼠标指针方案
+    if (GetFileAttributesW(CursorBlankFlagPath().c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        DeleteFileW(CursorBlankFlagPath().c_str());
+        Logf(L"[ray] stale blank-cursor flag found at startup -> system cursors restored");
+    }
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -1196,6 +1486,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         MessageBoxW(g_shell, L"Renderer init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
         return 2;
     }
+    // 3D 距离衰减环境声：每张窗口卡片一个柔和持续音，越靠近相机越响
+    const bool audioOk = g_audio.Start();
+    Logf(L"[audio] init ok=%d", audioOk ? 1 : 0);
 
     // 壳不接收文本输入：解绑输入法上下文，中文输入法（微软拼音等）不会再弹 V 模式候选框/吞按键
     ImmAssociateContext(g_shell, nullptr);
@@ -1491,6 +1784,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         // ---------------- 3. 相机（由主体派生）→ 统一交互层（用户 + 模型同一条 Pick） ----------------
         const Camera cam = MakeCamera(pl);
+        // 声音随 3D 距离衰减：窗口卡片离相机越近越响、越远越轻；壳隐藏（桌面逻辑）时静音
+        g_audio.Update(g_scene.Cards(), cam.pos, cam.yaw, g_shellShown);
+        // 验收钩子：--ray-test=<标题子串> 启动约 3 秒后自动对匹配卡片进入射线指针模式
+        if (!g_rayTest.empty() && !g_rayTestDone && GetTickCount64() - g_startTick > 3000) {
+            for (Card& c : g_scene.Cards()) {
+                if (c.capturable && c.title.find(g_rayTest) != std::wstring::npos) {
+                    g_rayTestDone = true;
+                    Logf(L"[ray-test] auto-enter card hwnd=%p \"%s\"", c.hwnd, c.title.c_str());
+                    EnterRayPointer(&c, cam, viewTanHalfX, w, h);
+                    break;
+                }
+            }
+            if (!g_rayTestDone && GetTickCount64() - g_startTick > 20000) g_rayTestDone = true;   // 超时放弃
+        }
         XMFLOAT3 fwd3{};
         XMStoreFloat3(&fwd3, LookDir(cam.yaw, cam.pitch));
         const FrameContext frameCtx = MakeFrameContext(pl, cam, fwd3, viewTanHalfX, w, h);
@@ -1540,7 +1847,123 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_prevEscPtr = escNow;
             if (escEdge) ExitPointerMode();
         }
-        if (g_mode == InputMode::CardPointer) {
+        if (g_mode == InputMode::RayPointer && g_rayEsc.exchange(false)) ExitRayPointer();
+
+        if (g_mode == InputMode::RayPointer) {
+            // 虚拟光标 = 场景屏幕空间里的一个自由点，RawInput 物理位移 1:1 移动它。
+            // 它可以在所有卡片之间自由滑动（和桌面光标在多个窗口间移动一致）；每帧：
+            //   屏幕点 → 相机射线 → 场景 Pick → 命中卡片 UV → 该窗口客户区坐标 → 空白系统光标钉过去
+            // 可见箭头直接画在虚拟屏幕点上；因为命中的世界点就在同一条射线上，
+            // 箭头所在像素 = 卡片画面里真正被点中的像素，不会再出现“光标在这、选中在另一边”。
+            const long rawDx = g_rawDx.exchange(0);
+            const long rawDy = g_rawDy.exchange(0);
+            g_rayPx += static_cast<int>(rawDx);
+            g_rayPy += static_cast<int>(rawDy);
+            if (g_rayPx < 0) g_rayPx = 0;
+            if (g_rayPx > w - 1) g_rayPx = w - 1;
+            if (g_rayPy < 0) g_rayPy = 0;
+            if (g_rayPy > h - 1) g_rayPy = h - 1;
+
+            const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
+            const float ndcx = 2.0f * static_cast<float>(g_rayPx) / static_cast<float>(w) - 1.0f;
+            const float ndcy = 1.0f - 2.0f * static_cast<float>(g_rayPy) / static_cast<float>(h);
+            const XMMATRIX invRot = XMMatrixRotationX(-cam.pitch) * XMMatrixRotationY(cam.yaw);
+            XMFLOAT3 rayDir{};
+            XMStoreFloat3(&rayDir, XMVector3Normalize(XMVector3TransformNormal(
+                XMVectorSet(ndcx * viewTanHalfX, ndcy * tanHalfY, 1.0f, 0.0f), invRot)));
+
+            pick = g_scene.Pick(cam.pos, rayDir);
+            Card* hitCard = g_scene.At(pick.index);
+            hoverCard = hitCard;
+
+            // 可见虚拟光标：就画在 (g_rayPx, g_rayPy) 对应的 NDC 上，悬停空白区也照常显示
+            g_rayCursorNdcX = ndcx;
+            g_rayCursorNdcY = ndcy;
+            g_rayCursorValid = true;
+
+            // 射线光束：命中卡片到命中点，否则沿射线画 3m
+            XMFLOAT3 farPt{cam.pos.x + rayDir.x * 3.0f, cam.pos.y + rayDir.y * 3.0f, cam.pos.z + rayDir.z * 3.0f};
+            g_rayDrawA = {cam.pos.x + rayDir.x * 0.25f, cam.pos.y + rayDir.y * 0.25f, cam.pos.z + rayDir.z * 0.25f};
+            g_rayDrawB = (pick.index >= 0 && pick.t > 0.0f) ? pick.point : farPt;
+            g_rayDrawValid = true;
+
+            bool onCard = false;
+            if (hitCard && hitCard->capturable && pick.index >= 0 && pick.t > 0.0f && IsWindow(hitCard->hwnd)) {
+                // 命中点 → 命中卡片 UV → 对应真实窗口客户区坐标
+                const float s = hitCard->scale * (1.0f + kHoverGrow * hitCard->hover);
+                const XMFLOAT3& hp = pick.point;
+                const float dxh = hp.x - hitCard->center.x, dyh = hp.y - hitCard->center.y, dzh = hp.z - hitCard->center.z;
+                const float du = (dxh * hitCard->right.x + dyh * hitCard->right.y + dzh * hitCard->right.z) / (hitCard->halfW * s);
+                const float dv = (dxh * hitCard->up.x + dyh * hitCard->up.y + dzh * hitCard->up.z) / (hitCard->halfH * s);
+                const float u = Clampf(0.5f + 0.5f * du, 0.0f, 1.0f);
+                const float v = Clampf(0.5f - 0.5f * dv, 0.0f, 1.0f);
+                const float fw = static_cast<float>(hitCard->frame.right - hitCard->frame.left);
+                const float fh = static_cast<float>(hitCard->frame.bottom - hitCard->frame.top);
+                RECT cr{}, org{};
+                if (fw > 1.0f && fh > 1.0f &&
+                    GetClientRect(hitCard->hwnd, &cr) && ClientToScreen(hitCard->hwnd, reinterpret_cast<POINT*>(&org))) {
+                    const float px = u * fw - static_cast<float>(org.left - hitCard->frame.left);
+                    const float py = v * fh - static_cast<float>(org.top - hitCard->frame.top);
+                    int clx = static_cast<int>(lroundf(px));
+                    int cly = static_cast<int>(lroundf(py));
+                    const int cw = cr.right - cr.left, chh = cr.bottom - cr.top;
+                    if (clx < 0) clx = 0;
+                    if (cly < 0) cly = 0;
+                    if (cw > 0 && clx > cw - 1) clx = cw - 1;
+                    if (chh > 0 && cly > chh - 1) cly = chh - 1;
+
+                    // 滑到另一张卡（另一个真实窗口）时切换活动目标：旧目标降回普通层，新目标临时置顶
+                    if (hitCard->hwnd != g_rayTarget) {
+                        RayActivateTarget(hitCard->hwnd, hitCard);
+                    }
+                    POINT sp{clx, cly};
+                    if (ClientToScreen(hitCard->hwnd, &sp)) {
+                        RECT wr{};
+                        if (GetWindowRect(hitCard->hwnd, &wr)) ClipCursor(&wr);
+                        SetCursorPos(sp.x, sp.y);   // 空白系统光标钉进当前卡片对应真实窗口
+                        if (!g_rayHasHit) {
+                            Logf(L"[ray] hit target=%p \"%s\" client=(%d,%d) uv=(%.3f,%.3f) virtual=(%d,%d) screen=(%ld,%ld)",
+                                 hitCard->hwnd, hitCard->title.substr(0, 16).c_str(), clx, cly, u, v,
+                                 g_rayPx, g_rayPy, sp.x, sp.y);
+                        }
+                        g_ptrLastX = clx;
+                        g_ptrLastY = cly;
+                        g_rayHasHit = true;
+                        onCard = true;
+                    }
+                }
+            }
+            g_rayOnCard.store(onCard);
+            if (!onCard && g_rayHasHit) {
+                Logf(L"[ray] virtual cursor left cards (pick=%d) -> click suppressed, active target stays %p",
+                     pick.index, g_rayTarget);
+                g_rayHasHit = false;
+            }
+            // 真实按键：虚拟光标落在卡片上时，空白光标正钉在该窗口的原生位置上，点击/滚轮原生送达；
+            // 没落在任何卡片上时由 RayMouseProc 吞掉，避免漏给桌面上的旧窗口。
+            const bool lb = KeyDown(VK_LBUTTON);
+            if (lb && !g_prevLButton) {
+                if (onCard) Logf(L"[ray] physical LMB down (native -> %p)", g_rayTarget);
+                else Logf(L"[ray] physical LMB down (suppressed: virtual cursor not on card)");
+            }
+            if (!lb && g_prevLButton) Logf(L"[ray] physical LMB up");
+            // 前台变化追踪：点击会让目标窗口成为前台；每次变化后立刻把壳重新压回最顶层（不抢激活）
+            static HWND s_lastFgRay = nullptr;
+            const HWND fgNow = GetForegroundWindow();
+            if (fgNow != s_lastFgRay) {
+                s_lastFgRay = fgNow;
+                SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // 目标窗口保持壳下面、其它普通窗口上面（切换目标后旧前台可能残留，这里统一再压一次）
+                if (g_rayTarget && IsWindow(g_rayTarget)) {
+                    SetWindowPos(g_rayTarget, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                Logf(L"[ray] foreground -> %p (shell=%d target=%d) shell re-asserted topmost",
+                     fgNow, fgNow == g_shell ? 1 : 0, fgNow == g_rayTarget ? 1 : 0);
+            }
+            g_prevLButton = lb;
+            g_prevRButton = KeyDown(VK_RBUTTON);
+        } else if (g_mode == InputMode::CardPointer) {
             POINT sp{};
             GetCursorPos(&sp);
             POINT cp = sp;
@@ -1684,18 +2107,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (userClick >= 0) {
             Card* c = g_scene.At(userClick);
             if (c) {
-                Logf(L"[click] src=user card=%d hwnd=%p -> ActivateWindow (ESC returns to 3D)", userClick, c->hwnd);
-                ActivateWindow(c->hwnd);
+                Logf(L"[click] src=user card=%d hwnd=%p -> EnterRayPointer (射线指针模式，ESC 回 3D)", userClick, c->hwnd);
+                EnterRayPointer(c, cam, viewTanHalfX, w, h);
             }
         }
         g_prevLButton = userLmb;
 
-        // ---------------- 7. Enter：对悬停卡片进入真实窗口（ESC 回 3D）----------------
+        // ---------------- 7. Enter：对悬停卡片进入射线指针模式（ESC 回 3D）----------------
         if (g_enterKey) {
             g_enterKey = false;
             if (hoverCard) {
-                Logf(L"[click] src=user-enter card hwnd=%p -> ActivateWindow (ESC returns to 3D)", hoverCard->hwnd);
-                ActivateWindow(hoverCard->hwnd);
+                Logf(L"[click] src=user-enter card hwnd=%p -> EnterRayPointer", hoverCard->hwnd);
+                EnterRayPointer(hoverCard, cam, viewTanHalfX, w, h);
             }
         }
         }   // end else (g_mode == InputMode::Scene)
@@ -1930,15 +2353,54 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_renderer.DrawHudQuad(g_hintSrv, hintQuad, hintWhite);
         }
         if (g_mode == InputMode::Scene) g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
+        // 射线指针模式：光束终点 + 卡片内虚拟光标箭头，两者和真实输入落点共用同一个客户区坐标
+        if (g_mode == InputMode::RayPointer && g_rayDrawValid) {
+            const XMVECTOR a = XMLoadFloat3(&g_rayDrawA), b = XMLoadFloat3(&g_rayDrawB);
+            XMVECTOR dir = XMVectorSubtract(b, a);
+            const float len = XMVectorGetX(XMVector3Length(dir));
+            if (len > 0.01f) {
+                dir = XMVectorScale(dir, 1.0f / len);
+                XMVECTOR toCam = XMVector3Normalize(XMVectorSubtract(XMLoadFloat3(&cam.pos), a));
+                XMVECTOR side = XMVector3Cross(dir, toCam);
+                const float slen = XMVectorGetX(XMVector3Length(side));
+                if (slen < 1e-4f) side = XMVectorSet(cosf(cam.yaw), 0.0f, -sinf(cam.yaw), 0.0f);
+                else side = XMVectorScale(side, 1.0f / slen);
+                const float halfW = g_rayHasHit ? 0.0045f : 0.0030f;
+                XMFLOAT3 beam[4];
+                XMStoreFloat3(&beam[0], XMVectorSubtract(a, XMVectorScale(side, halfW)));
+                XMStoreFloat3(&beam[1], XMVectorAdd(a, XMVectorScale(side, halfW)));
+                XMStoreFloat3(&beam[2], XMVectorAdd(b, XMVectorScale(side, halfW)));
+                XMStoreFloat3(&beam[3], XMVectorSubtract(b, XMVectorScale(side, halfW)));
+                const float rc[4] = {0.35f, 0.82f, 1.00f, 1.0f};
+                g_renderer.DrawQuad(beam, nullptr, rc);
+            }
+        }
+        // 可见光标必须最后画（内部会切到 NDC identity 矩阵）
+        if (g_mode == InputMode::RayPointer && g_rayCursorValid)
+            g_renderer.DrawRayCursor(g_rayCursorNdcX, g_rayCursorNdcY, 40.0f);
         g_loopPhase.store(4);   // present
         g_renderer.EndFrame();
     }
 
     g_watchdogStop.store(true);
     if (watchdog.joinable()) watchdog.join();
+    // 射线模式清理：还原系统光标/壳样式/键盘钩子/RawInput，避免异常退出留下空白光标
+    if (g_rayKbHook) { UnhookWindowsHookEx(g_rayKbHook); g_rayKbHook = nullptr; }
+    if (g_rayMouseHook) { UnhookWindowsHookEx(g_rayMouseHook); g_rayMouseHook = nullptr; }
+    g_rayOnCard.store(false);
+    RegisterRayRawInput(false);
+    if (g_mode == InputMode::RayPointer || g_rayBlanked) {
+        if (g_rayTarget && IsWindow(g_rayTarget)) {
+            SetWindowPos(g_rayTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        ClipCursor(nullptr);
+        SetShellHitThrough(false);
+        if (g_rayBlanked) SetBlankSystemCursors(false);
+    }
     RemoveTrayIcon();
     if (g_hintSrv) { g_hintSrv->Release(); g_hintSrv = nullptr; }
     g_input.Release();
+    g_audio.Stop();
     g_entityBridge.Stop();
     pool.Shutdown();
     g_renderer.Shutdown();

@@ -42,6 +42,8 @@ public:
                       float pulse, float animTime, bool halo, const float keyL[3], const float fillL[3]);
     // 屏幕中心十字准星（NDC 空间，必须在 EndFrame 前、最后调用；会改写 CB 为 identity）
     void DrawCrosshair(float halfLenPx, float thicknessPx);
+    // 射线模式卡片内虚拟光标箭头：尖端锚在 NDC (ndcX, ndcY)，heightPx 为物理像素高度，永远画在最上层
+    void DrawRayCursor(float ndcX, float ndcY, float heightPx);
     void EndFrame();
 
     ID3D11Device*        Device()  const { return device_.Get(); }

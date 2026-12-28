@@ -18,6 +18,7 @@ add_executable(PaperSpace WIN32
     src/crosshair_input.cpp
     src/interactor.cpp
     src/entity_bridge.cpp
+    src/audio_engine.cpp
     src/app.manifest
 )
 
@@ -29,5 +30,5 @@ target_compile_definitions(PaperSpace PRIVATE
 )
 
 target_link_libraries(PaperSpace PRIVATE
-    d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 imm32 windowsapp ws2_32
+    d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 imm32 windowsapp ws2_32 winmm
 )
