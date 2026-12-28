@@ -42,6 +42,11 @@ struct Entry {
     bool                            tokenValid = false;
     winrt::Windows::Graphics::SizeInt32                  poolSize{0, 0};
     bool                            failed = false;
+    // 弹层（菜单/剪贴板）是静态画面：抓到第一帧就复制成冻结纹理并停掉 WGC 会话，资源开销趋近于零
+    bool                            staticPopup = false;
+    bool                            staticDone = false;
+    ComPtr<ID3D11Texture2D>          frozenTex;
+    ComPtr<ID3D11ShaderResourceView> frozenSrv;
 
     // 以下由 mtx 保护
     mutable std::mutex               mtx;
@@ -95,6 +100,46 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
         std::lock_guard<std::mutex> lock(e->mtx);
         if (contentSize.Width != e->poolSize.Width || contentSize.Height != e->poolSize.Height) return;  // 期间 Tick 已重建
 
+        // 弹层静图：只保留第一帧（复制到自己的 DEFAULT 纹理），随后由 Tick 关掉 WGC 会话
+        if (e->staticPopup && !e->staticDone) {
+            D3D11_TEXTURE2D_DESC src{};
+            tex->GetDesc(&src);
+            D3D11_TEXTURE2D_DESC dd{};
+            dd.Width = src.Width;
+            dd.Height = src.Height;
+            dd.MipLevels = 1;
+            dd.ArraySize = 1;
+            dd.Format = src.Format;
+            dd.SampleDesc = src.SampleDesc;
+            dd.Usage = D3D11_USAGE_DEFAULT;
+            dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> copy;
+            HRESULT hr = e->d3dDevice->CreateTexture2D(&dd, nullptr, &copy);
+            if (FAILED(hr) || !copy) { LogHr(L"CreateTexture2D(popup frozen)", hr); return; }
+            ComPtr<ID3D11DeviceContext> ctx;
+            e->d3dDevice->GetImmediateContext(&ctx);
+            if (!ctx) return;
+            ctx->CopyResource(copy.Get(), tex.Get());
+            ComPtr<ID3D11ShaderResourceView> fsrv;
+            hr = e->d3dDevice->CreateShaderResourceView(copy.Get(), nullptr, &fsrv);
+            if (FAILED(hr) || !fsrv) { LogHr(L"CreateShaderResourceView(popup frozen)", hr); return; }
+            e->frozenTex = std::move(copy);
+            e->frozenSrv = std::move(fsrv);
+            e->srv = e->frozenSrv;
+            e->srvTex = e->frozenTex;
+            e->width = src.Width;
+            e->height = src.Height;
+            e->staticDone = true;
+            LARGE_INTEGER qpc;
+            QueryPerformanceCounter(&qpc);
+            e->lastFrameQpc = static_cast<uint64_t>(qpc.QuadPart);
+            e->frames++;
+            Logf(L"[capture] hwnd=%p popup static frame kept %ux%u (will stop WGC session)", e->hwnd,
+                 e->width, e->height);
+            return;
+        }
+        if (e->staticPopup) return;   // 冻结后不再吃后续帧
+
         auto it = e->srvCache.find(tex.Get());
         if (it == e->srvCache.end()) {
             if (e->srvCache.size() >= 8) e->srvCache.clear();   // 兜底：正常情况下只有 2 张（kPoolBuffers）
@@ -126,12 +171,13 @@ void OnFrameArrived(const std::shared_ptr<Entry>& e, const WGC::Direct3D11Captur
 }
 
 std::shared_ptr<Entry> StartEntry(HWND hwnd, const std::wstring& title, ID3D11Device* d3dDev,
-                                  const WGD3D::IDirect3DDevice& winrtDev) {
+                                  const WGD3D::IDirect3DDevice& winrtDev, bool staticPopup) {
     auto e = std::make_shared<Entry>();
     e->hwnd = hwnd;
     e->title = title;
     e->d3dDevice = d3dDev;
     e->device = winrtDev;
+    e->staticPopup = staticPopup;
 
     try {
         auto interop = winrt::get_activation_factory<WGC::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -260,7 +306,7 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
             impl_->entries[w.hwnd]->title = w.title;
             continue;
         }
-        auto e = StartEntry(w.hwnd, w.title, impl_->device, impl_->winrtDevice);
+        auto e = StartEntry(w.hwnd, w.title, impl_->device, impl_->winrtDevice, w.isPopup);
         impl_->entries[w.hwnd] = std::move(e);
     }
 }
@@ -273,6 +319,22 @@ void CapturePool::Tick() {
     for (auto& [hwnd, e] : impl_->entries) {
         // pendingSize 只在主线程（本函数）和回调线程里改，回调里改的时候持 mtx；这里先无锁粗读，再锁内复核
         std::lock_guard<std::mutex> lock(e->mtx);
+        // 弹层静图已抓到：关掉 WGC 会话和帧池，只留冻结纹理，之后零开销
+        if (e->staticPopup && e->staticDone && (e->session || e->pool)) {
+            try {
+                if (e->pool && e->tokenValid) e->pool.FrameArrived(e->token);
+                e->tokenValid = false;
+                if (e->session) e->session.Close();
+                if (e->pool) e->pool.Close();
+            } catch (...) {
+            }
+            e->session = nullptr;
+            e->pool = nullptr;
+            e->item = nullptr;
+            e->srvCache.clear();
+            Logf(L"[capture] hwnd=%p popup static capture session stopped", hwnd);
+            continue;
+        }
         if (e->pendingSize.Width <= 0 || e->pendingSize.Height <= 0) continue;
         const double settledMs =
             double(static_cast<int64_t>(now.QuadPart) - static_cast<int64_t>(e->pendingSinceQpc)) * 1000.0 /

@@ -1160,14 +1160,27 @@ void RayActivateTarget(HWND hwnd, Card* card) {
 
 void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     if (!c || !c->hwnd || !IsWindow(c->hwnd)) return;
-    if (!c->capturable) { ActivateWindow(c->hwnd); return; }   // 最小化灰卡等不能抓帧的，仍走原地激活
-    if (IsIconic(c->hwnd)) ShowWindow(c->hwnd, SW_RESTORE);
+    if (!c->capturable) {
+        if (c->isPopup) return;   // 弹层绝不能直接 ActivateWindow（会瞬间关掉菜单）
+        ActivateWindow(c->hwnd);
+        return;
+    }   // 最小化灰卡等不能抓帧的，仍走原地激活
     g_mode = InputMode::RayPointer;
     g_rayTarget = nullptr;   // 统一由 RayActivateTarget 登记/切换
     g_rayOrigTopmost.clear();
     RayDetachFocus();
     g_rayOnCard.store(false);
-    g_ptrKeyHwnd = c->hwnd;
+    // 弹层（右键菜单/剪贴板等）绝不当成 RayActivateTarget 的目标：
+    // 对 #32768 菜单、Chromium popup 置顶/抢前台会让它失活立刻 dismiss。
+    // 有 owner 就激活 owner 主窗（菜单本来就挂在它上面），无 owner 系统浮层则一个窗口状态都不动。
+    Card* rayOwner = c;
+    if (c->isPopup) {
+        rayOwner = nullptr;
+        for (auto& x : g_scene.Cards()) {
+            if (!x.isPopup && x.hwnd == c->popupParent) { rayOwner = &x; break; }
+        }
+    }
+    g_ptrKeyHwnd = rayOwner ? rayOwner->hwnd : nullptr;
     g_ptrDragHwnd = nullptr;
     g_ptrLeftDown = false;
     g_prevLButton = true;
@@ -1212,10 +1225,16 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     // 不调用 SetForegroundWindow(target)：壳保持最顶层并在前台；目标窗口在壳下面临时置顶；
     // 虚拟光标滑到哪张卡，RayActivateTarget 就把哪张卡的窗口置顶并钉系统光标进去。
     SetShellHitThrough(true);
-    RayActivateTarget(c->hwnd, c);
+    if (rayOwner) {
+        if (IsIconic(rayOwner->hwnd)) ShowWindow(rayOwner->hwnd, SW_RESTORE);
+        RayActivateTarget(rayOwner->hwnd, rayOwner);
+    } else {
+        // 无 owner 的弹层（如 Win+V 剪贴板）：不置顶、不设前台、不 ClipCursor，壳本来就在它上面且已穿透
+        Logf(L"[ray] enter popup=%p without touching its window state (owner=0)", c->hwnd);
+    }
     Logf(L"[ray] enter target=%p \"%s\" rawOk=%d hook=%p fg=%p (shell=%p fgIsShell=%d) virtual=(%d,%d)",
-         c->hwnd, c->title.substr(0, 24).c_str(), rawOk ? 1 : 0, g_rayKbHook, GetForegroundWindow(),
-         g_shell, GetForegroundWindow() == g_shell ? 1 : 0, g_rayPx, g_rayPy);
+         rayOwner ? rayOwner->hwnd : c->hwnd, c->title.substr(0, 24).c_str(), rawOk ? 1 : 0, g_rayKbHook,
+         GetForegroundWindow(), g_shell, GetForegroundWindow() == g_shell ? 1 : 0, g_rayPx, g_rayPy);
     LogModeSwitch(L"3D", L"ray_pointer", L"enter_ray_pointer");
 }
 
@@ -2948,14 +2967,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     if (cw > 0 && clx > cw - 1) clx = cw - 1;
                     if (chh > 0 && cly > chh - 1) cly = chh - 1;
 
-                    // 滑到另一张卡（另一个真实窗口）时切换活动目标：旧目标降回普通层，新目标临时置顶
-                    if (hitCard->hwnd != g_rayTarget) {
+                    // 弹层：什么窗口状态都别动（不置顶、不设前台、不抢激活），
+                    // 菜单弹出时自己 SetCapture 住了鼠标，壳穿透 + 光标钉进弹层像素，真实点击就会落到菜单上。
+                    // 普通卡：滑到另一张卡时切换活动目标（旧目标降回普通层，新目标临时置顶）。
+                    if (!hitCard->isPopup && hitCard->hwnd != g_rayTarget) {
                         RayActivateTarget(hitCard->hwnd, hitCard);
                     }
                     POINT sp{clx, cly};
                     if (ClientToScreen(hitCard->hwnd, &sp)) {
-                        RECT wr{};
-                        if (GetWindowRect(hitCard->hwnd, &wr)) ClipCursor(&wr);
+                        if (hitCard->isPopup) {
+                            // 不保留父窗口的 ClipCursor，否则菜单伸出父窗口的部分会被夹回
+                            ClipCursor(nullptr);
+                        } else {
+                            RECT wr{};
+                            if (GetWindowRect(hitCard->hwnd, &wr)) ClipCursor(&wr);
+                        }
                         SetCursorPos(sp.x, sp.y);   // 空白系统光标钉进当前卡片对应真实窗口
                         if (!g_rayHasHit) {
                             Logf(L"[ray] hit target=%p \"%s\" client=(%d,%d) uv=(%.3f,%.3f) virtual=(%d,%d) screen=(%ld,%ld)",
@@ -2979,7 +3005,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             // 没落在任何卡片上时由 RayMouseProc 吞掉，避免漏给桌面上的旧窗口。
             const bool lb = KeyDown(VK_LBUTTON);
             if (lb && !g_prevLButton) {
-                if (onCard) Logf(L"[ray] physical LMB down (native -> %p)", g_rayTarget);
+                if (onCard) Logf(L"[ray] physical LMB down (native -> %p popup=%d)",
+                                 hitCard ? hitCard->hwnd : g_rayTarget, (hitCard && hitCard->isPopup) ? 1 : 0);
                 else Logf(L"[ray] physical LMB down (suppressed: virtual cursor not on card)");
             }
             if (!lb && g_prevLButton) Logf(L"[ray] physical LMB up");
@@ -3284,8 +3311,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
         };
-        for (const Card& c : g_scene.Cards()) if (c.hover <= 0.02f) drawCard(c);
-        for (const Card& c : g_scene.Cards()) if (c.hover >  0.02f) drawCard(c);
+        // 普通卡先画；弹层小卡最后画且关闭深度测试（永远压在最上层），
+        // 与 SceneGraph::Pick 优先弹层一致：看得见就点得中，不会被更靠前的卡挡住。
+        for (const Card& c : g_scene.Cards()) if (!c.isPopup && c.hover <= 0.02f) drawCard(c);
+        for (const Card& c : g_scene.Cards()) if (!c.isPopup && c.hover >  0.02f) drawCard(c);
+        g_renderer.SetDepthTest(false);
+        for (const Card& c : g_scene.Cards()) if (c.isPopup && c.hover <= 0.02f) drawCard(c);
+        for (const Card& c : g_scene.Cards()) if (c.isPopup && c.hover >  0.02f) drawCard(c);
+        g_renderer.SetDepthTest(true);
 
         // 模型实体（第二实体）：自转玻璃珠 + 呼吸光晕 + 指向目标卡的射线；颜色 = owner（本地青蓝/云端紫/无主灰）
         {

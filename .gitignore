@@ -2,7 +2,6 @@
 build/
 out/
 *.exe
-!release/PaperSpace.exe
 *.pdb
 *.ilk
 *.obj

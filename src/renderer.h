@@ -34,6 +34,8 @@ public:
     // 每帧绘制前调用：上传 view*proj（行主序 4x4）
     void SetViewProj(const DirectX::XMMATRIX& viewProj);
     void BeginFrame(const float clearRgba[4]);
+    // 弹层小卡永远画在最上层：绘制前关闭深度测试，画完恢复，保证“看得见 = 点得中”。
+    void SetDepthTest(bool on);
     // 画一张卡片。corners 顺序：左上、右上、右下、左下（世界坐标，单位米）。
     // srv 非空：采样该纹理并乘 rgba；srv 为空：纯色填充。normal 为世界空间法线（用于统一光照）。
     void DrawQuad(const DirectX::XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4],

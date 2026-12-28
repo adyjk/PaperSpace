@@ -290,15 +290,32 @@ void SceneGraph::UpdatePopups() {
             if (a) p.popupAnchor = a->hwnd;
         }
         if (!a) continue;
-        const float afw = static_cast<float>(a->frame.right - a->frame.left);
-        const float afh = static_cast<float>(a->frame.bottom - a->frame.top);
+        // 位置/尺寸换算统一用父窗口 client rect（与射线拾取同一坐标系），避免 22px 边框再加一次偏移。
+        RECT cl{};
+        POINT clOrg{};
+        float acw = 0.0f, ach = 0.0f, acx = 0.0f, acy = 0.0f;
+        if (GetClientRect(a->hwnd, &cl) && ClientToScreen(a->hwnd, &clOrg) &&
+            cl.right > 1 && cl.bottom > 1) {
+            acw = static_cast<float>(cl.right);
+            ach = static_cast<float>(cl.bottom);
+            acx = static_cast<float>(clOrg.x) + acw * 0.5f;
+            acy = static_cast<float>(clOrg.y) + ach * 0.5f;
+        } else {
+            // 窗口刚好在建/销毁导致 client 拿不到时退回 frame；否则本帧先不摆，下一帧会恢复。
+            const float afw = static_cast<float>(a->frame.right - a->frame.left);
+            const float afh = static_cast<float>(a->frame.bottom - a->frame.top);
+            if (afw <= 1.0f || afh <= 1.0f) continue;
+            acw = afw; ach = afh;
+            acx = static_cast<float>(a->frame.left + a->frame.right) * 0.5f;
+            acy = static_cast<float>(a->frame.top + a->frame.bottom) * 0.5f;
+        }
         const float pfw = static_cast<float>(p.frame.right - p.frame.left);
         const float pfh = static_cast<float>(p.frame.bottom - p.frame.top);
-        if (afw <= 1.0f || afh <= 1.0f || pfw <= 1.0f || pfh <= 1.0f) continue;
+        if (pfw <= 1.0f || pfh <= 1.0f) continue;
 
-        // 卡片上 1 像素对应的世界尺寸（父卡被滚轮缩放后，浮层按同比例缩放，保持画面像素对齐、不拉伸）
-        const float worldPerPxX = (2.0f * a->halfW * a->scale) / afw;
-        const float worldPerPxY = (2.0f * a->halfH * a->scale) / afh;
+        // 卡片上 1 像素对应的世界尺寸（父卡被滚轮缩放后，浮层按同比例缩放，不拉伸）
+        const float worldPerPxX = (2.0f * a->halfW * a->scale) / acw;
+        const float worldPerPxY = (2.0f * a->halfH * a->scale) / ach;
         p.halfW = pfw * worldPerPxX * 0.5f;
         p.halfH = pfh * worldPerPxY * 0.5f;
         p.scale = 1.0f;
@@ -306,13 +323,12 @@ void SceneGraph::UpdatePopups() {
         p.up = a->up;
         p.normal = a->normal;
 
-        // 沿父卡法线朝相机前移 2.8cm：天然浮在父卡前，Pick 时 t 更小自动优先命中
-        const float zOff = 0.028f;
+        // 前移量按父卡高度比例（8.3% ≈ 基础卡高的 2.8cm），父卡放大三倍时前移也同步放大。
+        const float parentCardH = 2.0f * a->halfH * a->scale;
+        const float zOff = std::max(0.012f, parentCardH * 0.083f);
         XMFLOAT3 center = a->center;
         if (p.popupParent != nullptr) {
-            // 有 owner 的弹层：按桌面屏幕 rect 相对父窗口 frame 中心的偏移，换算到父卡平面 world 坐标
-            const float acx = static_cast<float>(a->frame.left + a->frame.right) * 0.5f;
-            const float acy = static_cast<float>(a->frame.top + a->frame.bottom) * 0.5f;
+            // 有 owner 的弹层：按桌面屏幕 rect 相对父窗口 client rect 中心的偏移，换算到父卡平面
             const float pcx = static_cast<float>(p.frame.left + p.frame.right) * 0.5f;
             const float pcy = static_cast<float>(p.frame.top + p.frame.bottom) * 0.5f;
             const float dx = (pcx - acx) * worldPerPxX;
@@ -321,12 +337,27 @@ void SceneGraph::UpdatePopups() {
             center.y += a->right.y * dx + a->up.y * dy + a->normal.y * zOff;
             center.z += a->right.z * dx + a->up.z * dy + a->normal.z * zOff;
         } else {
-            // 无 owner 系统浮层（Win+V 剪贴板等）：水平居中贴到当前焦点卡，底边靠近父卡下缘，像从下方弹出
-            const float bottomLift = a->halfH * a->scale - p.halfH - 0.025f;
-            const float dy = std::max(0.0f, bottomLift);
-            center.x += a->up.x * dy + a->normal.x * zOff;
-            center.y += a->up.y * dy + a->normal.y * zOff;
-            center.z += a->up.z * dy + a->normal.z * zOff;
+            // 无 owner 系统浮层（Win+V 剪贴板等）：保留它相对主屏右下角的偏移，
+            // 映射到焦点卡上的右下角同一相对位置（不再居中贴卡，保留“从右下角弹出来”的直觉）。
+            RECT screenRc{};
+            if (HMONITOR hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hm, &mi)) screenRc = mi.rcMonitor;
+            }
+            if (screenRc.right <= screenRc.left || screenRc.bottom <= screenRc.top) {
+                screenRc.left = 0; screenRc.top = 0;
+                screenRc.right = GetSystemMetrics(SM_CXSCREEN);
+                screenRc.bottom = GetSystemMetrics(SM_CYSCREEN);
+            }
+            const float rightGapPx = std::max(0.0f, static_cast<float>(screenRc.right - p.frame.right));
+            const float bottomGapPx = std::max(0.0f, static_cast<float>(screenRc.bottom - p.frame.bottom));
+            // 父卡右/下边缘对应屏幕/窗口的右/下边缘；弹层右边缘向左缩进 rightGap，底边向上缩进 bottomGap
+            const float dx = a->halfW * a->scale - rightGapPx * worldPerPxX - p.halfW;
+            const float dy = -a->halfH * a->scale + bottomGapPx * worldPerPxY + p.halfH;
+            center.x += a->right.x * dx + a->up.x * dy + a->normal.x * zOff;
+            center.y += a->right.y * dx + a->up.y * dy + a->normal.y * zOff;
+            center.z += a->right.z * dx + a->up.z * dy + a->normal.z * zOff;
         }
         p.center = center;
     }
@@ -418,8 +449,10 @@ int SceneGraph::IndexOf(HWND hwnd) const {
 }
 
 PickResult SceneGraph::Pick(const XMFLOAT3& origin, const XMFLOAT3& dir) const {
-    PickResult best;
-    float bestT = 1e30f;
+    // 弹层小卡永远画在最上层（渲染关闭深度测试），拾取也统一优先弹层：
+    // 射线上只要命中任意弹层，就在弹层里取最近的一张；否则再走普通卡，保证“看得见 = 点得中”。
+    PickResult bestNormal, bestPopup;
+    float bestNormalT = 1e30f, bestPopupT = 1e30f;
     for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
         const Card& c = cards_[i];
         const XMVECTOR n = XMLoadFloat3(&c.normal);
@@ -427,7 +460,8 @@ PickResult SceneGraph::Pick(const XMFLOAT3& origin, const XMFLOAT3& dir) const {
         if (fabsf(denom) < 1e-6f) continue;
         const XMVECTOR toC = XMVectorSubtract(XMLoadFloat3(&c.center), XMLoadFloat3(&origin));
         const float t = XMVectorGetX(XMVector3Dot(toC, n)) / denom;
-        if (t <= 0.0f || t >= bestT) continue;
+        if (t <= 0.0f) continue;
+        if (c.isPopup ? t >= bestPopupT : t >= bestNormalT) continue;
 
         const XMVECTOR p = XMVectorAdd(XMLoadFloat3(&origin),
                                        XMVectorScale(XMLoadFloat3(&dir), t));
@@ -435,13 +469,14 @@ PickResult SceneGraph::Pick(const XMFLOAT3& origin, const XMFLOAT3& dir) const {
         const float u = XMVectorGetX(XMVector3Dot(d, XMLoadFloat3(&c.right))) / (c.halfW * c.scale);
         const float v = XMVectorGetX(XMVector3Dot(d, XMLoadFloat3(&c.up))) / (c.halfH * c.scale);
         if (fabsf(u) <= 1.0f && fabsf(v) <= 1.0f) {
-            bestT = t;
-            best.index = i;
-            best.t = t;
-            XMStoreFloat3(&best.point, p);
+            PickResult& dst = c.isPopup ? bestPopup : bestNormal;
+            if (c.isPopup) bestPopupT = t; else bestNormalT = t;
+            dst.index = i;
+            dst.t = t;
+            XMStoreFloat3(&dst.point, p);
         }
     }
-    return best;
+    return bestPopup.index >= 0 ? bestPopup : bestNormal;
 }
 
 void SceneGraph::Corners(const Card& c, float extraScale, XMFLOAT3 out[4]) {

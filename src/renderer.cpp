@@ -808,6 +808,11 @@ void Renderer::BeginFrame(const float clearRgba[4]) {
     UploadMatrix(viewProj_);
 }
 
+void Renderer::SetDepthTest(bool on) {
+    if (!context_) return;
+    context_->OMSetDepthStencilState(on ? dsDepth_.Get() : dsNone_.Get(), 0);
+}
+
 void Renderer::DrawQuad(const XMFLOAT3 corners[4], ID3D11ShaderResourceView* srv, const float rgba[4],
                         const XMFLOAT3& normal) {
     static const float kU[4] = {0.0f, 1.0f, 1.0f, 0.0f};
