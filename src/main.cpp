@@ -135,6 +135,10 @@ bool         g_prevSettingsEsc = false;
 std::wstring g_settingsToast;
 ULONGLONG    g_settingsToastUntil = 0;
 ID3D11ShaderResourceView* g_settingsSrv = nullptr;
+bool         g_keyCaptureActive = false;
+int          g_keyCaptureAction = -1;      // 0..5 = 前/后/左/右/上/下
+bool         g_keyCapturePrev[256]{};      // 改绑录制时的上一帧按键状态
+uint8_t      g_keyCaptureHeldMods = 0;     // 纯修饰键绑定用：记录按住过的修饰键
 HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽锁定）
 HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
 HWND      g_ptrTopHwnd = nullptr;    // 指针模式下临时浮到壳之上的真实窗口（让原生输入直达）
@@ -145,7 +149,9 @@ bool      g_prevEscPtr = false;      // 指针模式下 ESC 边沿（壳不在�
 
 // ---------------- 射线指针模式（RayPointer：壳照常全屏显示但命中穿透，真实光标钉到壳后面的目标窗口） ----------------
 HWND               g_rayTarget = nullptr;      // 被选中的真实窗口（已置前台，仍在置顶壳后面）
-int                g_rayPx = 0, g_rayPy = 0;   // 旧版虚拟瞄准点（保留兼容，不再参与输入映射）
+int                g_rayPx = 0, g_rayPy = 0;   // 虚拟光标像素（由平滑后的浮点位置取整）
+float              g_rayPosX = 0.0f, g_rayPosY = 0.0f;     // 平滑后的虚拟光标精确位置
+float              g_rayTargetX = 0.0f, g_rayTargetY = 0.0f; // 未平滑的目标位置（物理位移 × 映射速度累加）
 int                g_rayClientX = 0, g_rayClientY = 0;   // 目标窗口客户区像素坐标（真实输入落点/可见光标位置唯一来源）
 bool               g_rayCursorValid = false;
 float              g_rayCursorNdcX = 0.0f, g_rayCursorNdcY = 0.0f;
@@ -786,6 +792,9 @@ void EnterSettings(const wchar_t* why);
 void LeaveSettingsToScene();
 void RebuildSettingsSrv();
 void ApplySettingsAction(int id);
+void StartKeyCapture(int action);
+void CancelKeyCapture(const wchar_t* why);
+void PollKeyCapture();
 
 void ToggleShell() {
     // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
@@ -1189,6 +1198,8 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
         if (g_rayPx > w - 1) g_rayPx = w - 1;
         if (g_rayPy < 0) g_rayPy = 0;
         if (g_rayPy > h - 1) g_rayPy = h - 1;
+        g_rayPosX = g_rayTargetX = static_cast<float>(g_rayPx);
+        g_rayPosY = g_rayTargetY = static_cast<float>(g_rayPy);
     }
     g_rayCursorValid = false;
     g_input.Release();   // 解除 3D 准星的鼠标裁剪
@@ -1308,7 +1319,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (g_mode == InputMode::RayPointer) {
                     // 射线模式前台是目标窗口，ESC 由低级键盘钩子捕获后走 ExitRayPointer；这里忽略
                 } else if (g_mode == InputMode::Settings) {
-                    LeaveSettingsToScene();   // 设置页 ESC：回到 3D 场景
+                    if (g_keyCaptureActive) CancelKeyCapture(L"esc_keydown");   // 录制中 ESC 只取消改绑
+                    else LeaveSettingsToScene();   // 设置页 ESC：回到 3D 场景
                 } else {
                     EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页，不再直接回桌面/退出
                 }
@@ -1640,14 +1652,17 @@ enum : int {
     kSetShowHint = 20, kSetShowCrosshair = 21, kSetShowRayBeam = 22, kSetShowHoverBorder = 23,
     kSetFirstPerson = 24, kSetFixStray = 25, kSetKeepTray = 26,
     kSetSensMinus = 30, kSetSensPlus = 31, kSetSpeedMinus = 32, kSetSpeedPlus = 33,
+    kSetRaySpeedMinus = 34, kSetRaySpeedPlus = 35, kSetRaySmoothMinus = 36, kSetRaySmoothPlus = 37,
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
+    kSetKeyBase = 60,   // 60..65 = 前/后/左/右/上/下 改绑
 };
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
-constexpr SetTabInfo kSetTabs[4] = {
+constexpr SetTabInfo kSetTabs[5] = {
     {L"场景显示", L"提示 / 准星 / 光束", L"控制场景内叠加的辅助显示，改动立即生效。"},
-    {L"操控手感", L"灵敏度 / 速度 / 视角", L"调整转头和移动手感；V 键仍可随时切换视角。"},
+    {L"操控手感", L"灵敏度 / 映射 / 速度", L"调整转头与移动手感，以及射线指针的映射速度与平滑（0 = 最跟手）。"},
+    {L"操作键位", L"六方向 / 支持组合键", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；ESC 取消，录制中屏蔽场景操作。"},
     {L"窗口与桌面", L"窗口层级 / 退出行为", L"退出到桌面前先经过这里；可一键修复被临时置顶的窗口。"},
     {L"布局与重置", L"卡片布局 / 默认设置", L"重置卡片位置，或把全部自定义项恢复为默认值。"},
 };
@@ -1662,6 +1677,24 @@ int SettingsHitAt(int vx, int vy) {
 void ShowSettingsToast(const std::wstring& msg) {
     g_settingsToast = msg;
     g_settingsToastUntil = GetTickCount64() + 2600;
+}
+
+// 0..5 = 前进/后退/左移/右移/上升/下降
+const wchar_t* KeyActionName(int action) {
+    static const wchar_t* kNames[6] = {L"前进", L"后退", L"左移", L"右移", L"上升", L"下降"};
+    return (action >= 0 && action < 6) ? kNames[action] : L"移动";
+}
+
+ps::KeyBinding* GetKeyBindingRef(int action) {
+    switch (action) {
+    case 0: return &g_settings.moveForward;
+    case 1: return &g_settings.moveBack;
+    case 2: return &g_settings.moveLeft;
+    case 3: return &g_settings.moveRight;
+    case 4: return &g_settings.moveUp;
+    case 5: return &g_settings.moveDown;
+    default: return nullptr;
+    }
 }
 
 void RebuildSettingsSrv() {
@@ -1762,20 +1795,20 @@ void RebuildSettingsSrv() {
     roundRect(1376, 52, 160, 38, 19, RGB(17, 48, 63), RGB(28, 86, 110));
     drawText(L"设置 · 即时保存", 1376, 52, 160, 38, 16, FW_SEMIBOLD, cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // 左侧分类导航
-    for (int i = 0; i < 4; ++i) {
-        const int x = 64, y = 170 + i * 102, w = 300, h = 88;
+    // 左侧分类导航（5 类）
+    for (int i = 0; i < 5; ++i) {
+        const int x = 64, y = 160 + i * 92, w = 300, h = 80;
         const bool active = (g_settingsTab == i);
         const bool hov = hovered(kSetTabBase + i);
         roundRect(x, y, w, h, 14, active ? RGB(24, 53, 78) : (hov ? RGB(25, 36, 55) : RGB(20, 29, 45)),
                   active ? RGB(40, 112, 150) : RGB(31, 44, 64));
-        if (active) roundRect(x, y + 14, 6, h - 28, 3, cAccent, cAccent);
-        drawText(kSetTabs[i].title, x + 28, y + 14, w - 40, 34, 25, FW_SEMIBOLD, active ? cText : RGB(203, 213, 225));
-        drawText(kSetTabs[i].sub, x + 28, y + 50, w - 40, 24, 14, FW_NORMAL, active ? RGB(125, 211, 252) : cMuted);
+        if (active) roundRect(x, y + 12, 6, h - 24, 3, cAccent, cAccent);
+        drawText(kSetTabs[i].title, x + 28, y + 10, w - 40, 32, 23, FW_SEMIBOLD, active ? cText : RGB(203, 213, 225));
+        drawText(kSetTabs[i].sub, x + 28, y + 44, w - 40, 22, 13, FW_NORMAL, active ? RGB(125, 211, 252) : cMuted);
         addHit(x, y, w, h, kSetTabBase + i);
     }
-    drawText(L"低干扰 · 可随时按 ESC 回到场景", 64, 640, 300, 28, 15, FW_NORMAL, cMuted);
-    drawText(L"PaperSpace", 64, 676, 300, 24, 14, FW_NORMAL, RGB(100, 116, 139));
+    drawText(L"低干扰 · 可随时按 ESC 回到场景", 64, 648, 300, 28, 15, FW_NORMAL, cMuted);
+    drawText(L"PaperSpace", 64, 682, 300, 24, 14, FW_NORMAL, RGB(100, 116, 139));
 
     // 右侧面板标题
     drawText(kSetTabs[g_settingsTab].title, 440, 174, 700, 44, 31, FW_BOLD, cText);
@@ -1784,7 +1817,7 @@ void RebuildSettingsSrv() {
 
     const int rowX = 436, rowW = 1060, rowH = 86;
     const int controlRight = rowX + rowW - 24;
-    auto rowY = [&](int idx) { return 282 + idx * 98; };
+    auto rowY = [&](int idx) { return 282 + idx * 94; };
     auto drawRowBg = [&](int idx) {
         const int y = rowY(idx);
         roundRect(rowX, y, rowW, rowH, 14, cRow, RGB(36, 50, 72));
@@ -1844,27 +1877,27 @@ void RebuildSettingsSrv() {
             addHit(rowX, y, rowW, rowH, rows[i].id);
         }
     } else if (g_settingsTab == 1) {
+        auto addStepperHits = [&](int y, int minusId, int plusId) {
+            const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
+            const int plusX = controlRight - bw, valX = plusX - 8 - 132, minusX = valX - 8 - bw;
+            addHit(minusX, by, bw, bh, minusId);
+            addHit(plusX, by, bw, bh, plusId);
+        };
         {
             const int y = drawRowBg(0);
             drawRowLabels(y, L"鼠标灵敏度", L"转头速度：数值越大，鼠标移动同样距离转得越快");
             wchar_t buf[32] = {};
             swprintf_s(buf, L"%.2f", g_settings.mouseSensDeg);
             drawStepper(y, kSetSensMinus, kSetSensPlus, buf);
-            const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
-            const int plusX = controlRight - bw, valX = plusX - 8 - 132, minusX = valX - 8 - bw;
-            addHit(minusX, by, bw, bh, kSetSensMinus);
-            addHit(plusX, by, bw, bh, kSetSensPlus);
+            addStepperHits(y, kSetSensMinus, kSetSensPlus);
         }
         {
             const int y = drawRowBg(1);
-            drawRowLabels(y, L"移动速度", L"WASD / 方向键 的移动速度（Shift 仍为 3× 加速）");
+            drawRowLabels(y, L"移动速度", L"各方向移动键的移动速度（Shift 对普通键仍为 3× 加速）");
             wchar_t buf[32] = {};
             swprintf_s(buf, L"%.1f", g_settings.moveSpeed);
             drawStepper(y, kSetSpeedMinus, kSetSpeedPlus, buf);
-            const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
-            const int plusX = controlRight - bw, valX = plusX - 8 - 132, minusX = valX - 8 - bw;
-            addHit(minusX, by, bw, bh, kSetSpeedMinus);
-            addHit(plusX, by, bw, bh, kSetSpeedPlus);
+            addStepperHits(y, kSetSpeedMinus, kSetSpeedPlus);
         }
         {
             const int y = drawRowBg(2);
@@ -1872,7 +1905,59 @@ void RebuildSettingsSrv() {
             drawToggle(y, kSetFirstPerson, g_settings.firstPerson);
             addHit(rowX, y, rowW, rowH, kSetFirstPerson);
         }
+        {
+            const int y = drawRowBg(3);
+            drawRowLabels(y, L"指针映射速度", L"射线指针模式下，鼠标物理位移 → 虚拟光标位移的倍率（1.0 = 1:1）");
+            wchar_t buf[32] = {};
+            swprintf_s(buf, L"%.1f×", g_settings.rayPointerSpeed);
+            drawStepper(y, kSetRaySpeedMinus, kSetRaySpeedPlus, buf);
+            addStepperHits(y, kSetRaySpeedMinus, kSetRaySpeedPlus);
+        }
+        {
+            const int y = drawRowBg(4);
+            drawRowLabels(y, L"指针映射平滑", L"射线指针虚拟光标缓动时间：0 = 关闭（最跟手），越大越稳但延迟增加");
+            wchar_t buf[32] = {};
+            if (g_settings.rayPointerSmoothMs < 0.5f) swprintf_s(buf, L"关闭");
+            else swprintf_s(buf, L"%.0f ms", g_settings.rayPointerSmoothMs);
+            drawStepper(y, kSetRaySmoothMinus, kSetRaySmoothPlus, buf);
+            addStepperHits(y, kSetRaySmoothMinus, kSetRaySmoothPlus);
+        }
     } else if (g_settingsTab == 2) {
+        struct KeyRow { const wchar_t* t; const wchar_t* d; };
+        const KeyRow rows[6] = {
+            {L"前进", L"向相机朝向水平前进"},
+            {L"后退", L"向相机朝向水平后退"},
+            {L"左移", L"向相机左侧水平平移"},
+            {L"右移", L"向相机右侧水平平移"},
+            {L"上升", L"垂直上升（默认按住 Ctrl）"},
+            {L"下降", L"垂直下降（默认按住 Alt）"},
+        };
+        const int kRowY0 = 278, kRowStep = 76, kRowH = 66;
+        for (int i = 0; i < 6; ++i) {
+            const int y = kRowY0 + i * kRowStep;
+            const int id = kSetKeyBase + i;
+            const bool rec = g_keyCaptureActive && g_keyCaptureAction == i;
+            const bool hov = hovered(id);
+            roundRect(rowX, y, rowW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
+                      rec ? RGB(245, 158, 11) : RGB(36, 50, 72));
+            drawText(rows[i].t, rowX + 28, y + 7, 420, 30, 22, FW_SEMIBOLD, cText);
+            drawText(rows[i].d, rowX + 28, y + 36, 600, 24, 15, FW_NORMAL, cMuted);
+            const int bw = 104, bh = 40, by = y + (kRowH - bh) / 2;
+            const int bx = controlRight - bw;
+            const int cw = 240, cx = bx - 12 - cw;
+            roundRect(cx, by, cw, bh, 10, rec ? RGB(70, 42, 12) : RGB(13, 21, 34),
+                      rec ? RGB(245, 158, 11) : RGB(52, 72, 102));
+            const std::wstring combo = rec ? L"按下新按键…" : ps::FormatBinding(*GetKeyBindingRef(i));
+            drawText(combo, cx + 10, by, cw - 20, bh, rec ? 16 : 18, FW_SEMIBOLD,
+                     rec ? RGB(253, 186, 116) : cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            roundRect(bx, by, bw, bh, 10,
+                      rec ? RGB(146, 64, 14) : (hov ? RGB(37, 99, 135) : RGB(29, 72, 100)),
+                      rec ? RGB(245, 158, 11) : (hov ? cAccent : RGB(48, 110, 145)));
+            drawText(rec ? L"录制中" : L"改绑", bx, by, bw, bh, 17, FW_SEMIBOLD, cText,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            addHit(cx, by, cw + 12 + bw, bh, id);
+        }
+    } else if (g_settingsTab == 3) {
         {
             const int y = drawRowBg(0);
             drawRowLabels(y, L"回到桌面后保留后台托盘", L"开启：回到桌面后 PaperSpace 留在托盘，可用 Ctrl+Alt+Space 唤回；关闭：回到桌面即彻底退出");
@@ -1932,6 +2017,20 @@ void RebuildSettingsSrv() {
         addHit(620, fY, 190, fH, kSetQuitApp);
     }
 
+    // 改绑录制提示框：居中覆盖，捕获期间不响应点击
+    if (g_keyCaptureActive && g_keyCaptureAction >= 0 && g_keyCaptureAction < 6) {
+        const int mx = 450, my = 310, mw = 700, mh = 240;
+        roundRect(mx, my, mw, mh, 18, RGB(10, 18, 30), RGB(245, 158, 11), 2);
+        const std::wstring title = std::wstring(L"正在改绑：") + KeyActionName(g_keyCaptureAction);
+        drawText(title, mx + 36, my + 28, mw - 72, 44, 30, FW_BOLD, RGB(253, 186, 116));
+        drawText(L"请按下新的按键或组合键…", mx + 36, my + 84, mw - 72, 36, 24, FW_SEMIBOLD, cText);
+        drawText(L"支持 Ctrl / Alt / Shift 组合，例如 Ctrl + W、Alt + Space、Shift + A", mx + 36, my + 128,
+                 mw - 72, 28, 18, FW_NORMAL, cMuted);
+        drawText(L"只按修饰键并松开，可绑定为 Ctrl / Alt / Shift 本身", mx + 36, my + 160,
+                 mw - 72, 28, 18, FW_NORMAL, cMuted);
+        drawText(L"按 ESC 取消改绑", mx + 36, my + 194, mw - 72, 28, 18, FW_SEMIBOLD, RGB(251, 146, 60));
+    }
+
     // 右下角：操作提示 / Toast
     if (!g_settingsToast.empty() && GetTickCount64() < g_settingsToastUntil) {
         roundRect(980, 808, 552, 44, 12, RGB(17, 48, 63), RGB(32, 98, 122));
@@ -1953,16 +2052,149 @@ void RebuildSettingsSrv() {
          g_settingsHits.size(), srv);
 }
 
+bool IsBindableCaptureKey(int vk) {
+    if (vk <= 0 || vk >= 255) return false;
+    if (vk == VK_ESCAPE) return false;                                  // 取消键
+    if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON ||
+        vk == VK_XBUTTON1 || vk == VK_XBUTTON2) return false;           // 鼠标键
+    if (vk >= 0x10 && vk <= 0x12) return false;                         // Shift/Ctrl/Alt（修饰键单独处理）
+    if (vk >= 0xA0 && vk <= 0xA5) return false;                         // 左右修饰键
+    if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS) return false;  // 系统键
+    if (vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL) return false;  // 切换键
+    if (vk == VK_PAUSE || vk == VK_SNAPSHOT) return false;              // 不可靠
+    if (vk == 0xE5 || vk == 0xE6 || vk == 0xE7) return false;           // 进程/IME/Packet
+    return true;
+}
+
+bool FindBindingConflict(const ps::KeyBinding& nb, int action, int& otherAction) {
+    for (int i = 0; i < 6; ++i) {
+        if (i == action) continue;
+        const ps::KeyBinding* bp = GetKeyBindingRef(i);
+        if (!bp) continue;
+        const ps::KeyBinding& b = *bp;
+        bool clash = false;
+        if (nb.vk == 0 && b.vk == 0) {
+            clash = (nb.mods == b.mods);
+        } else if (nb.vk == 0 || b.vk == 0) {
+            // 纯修饰键（如默认 Ctrl 上升）与带同修饰键的组合键（如 Ctrl+W 前进）可以共存：
+            // 运行时只要该组合键按下，纯修饰键动作会被自动让位，不会同时触发两个方向。
+            clash = false;
+        } else if (nb.vk == b.vk) {
+            clash = (nb.mods == b.mods) ||
+                    (b.mods == 0 && nb.mods == ps::kBindingModShift) ||
+                    (nb.mods == 0 && b.mods == ps::kBindingModShift);
+        }
+        if (clash) { otherAction = i; return true; }
+    }
+    return false;
+}
+
+void StartKeyCapture(int action) {
+    if (action < 0 || action > 5) return;
+    g_keyCaptureActive = true;
+    g_keyCaptureAction = action;
+    g_keyCaptureHeldMods = 0;
+    for (int vk = 0; vk < 256; ++vk) {
+        g_keyCapturePrev[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    g_settingsToast.clear();
+    Logf(L"[settings] key capture start action=%d (%ls)", action, KeyActionName(action));
+    RebuildSettingsSrv();
+}
+
+void CancelKeyCapture(const wchar_t* why) {
+    if (!g_keyCaptureActive) return;
+    Logf(L"[settings] key capture cancel (%ls)", why ? why : L"");
+    g_keyCaptureActive = false;
+    g_keyCaptureAction = -1;
+    g_keyCaptureHeldMods = 0;
+    ShowSettingsToast(L"已取消改绑");
+    RebuildSettingsSrv();
+}
+
+void PollKeyCapture() {
+    if (!g_keyCaptureActive || g_keyCaptureAction < 0 || g_keyCaptureAction > 5) return;
+
+    // ESC 边沿：取消
+    const bool escNow = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool escEdge = escNow && !g_keyCapturePrev[VK_ESCAPE];
+    g_keyCapturePrev[VK_ESCAPE] = escNow;
+    if (escEdge) { CancelKeyCapture(L"esc_poll"); return; }
+
+    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    const uint8_t modsNow = static_cast<uint8_t>(
+        (ctrl ? ps::kBindingModCtrl : 0) | (alt ? ps::kBindingModAlt : 0) | (shift ? ps::kBindingModShift : 0));
+
+    // 扫描主键按下边沿（修饰键/鼠标/系统键已过滤）
+    int newVk = 0;
+    for (int vk = 1; vk < 255; ++vk) {
+        if (!IsBindableCaptureKey(vk)) continue;
+        const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        const bool edge = down && !g_keyCapturePrev[vk];
+        g_keyCapturePrev[vk] = down;
+        if (edge && newVk == 0) newVk = vk;
+    }
+
+    auto applyBinding = [&](const ps::KeyBinding& nb) {
+        int conflict = -1;
+        if (FindBindingConflict(nb, g_keyCaptureAction, conflict)) {
+            ShowSettingsToast(std::wstring(L"冲突：键位已用于「") + KeyActionName(conflict) + L"」");
+            g_keyCaptureHeldMods = 0;
+            Logf(L"[settings] key capture conflict action=%d with=%d combo=%ls", g_keyCaptureAction, conflict,
+                 ps::FormatBinding(nb).c_str());
+            RebuildSettingsSrv();
+            return false;
+        }
+        const int action = g_keyCaptureAction;
+        *GetKeyBindingRef(action) = nb;
+        SaveUserSettings(g_settings);
+        Logf(L"[settings] key rebound action=%d (%ls) -> %ls (mods=%u vk=%u)", action, KeyActionName(action),
+             ps::FormatBinding(nb).c_str(), static_cast<unsigned>(nb.mods), static_cast<unsigned>(nb.vk));
+        g_keyCaptureActive = false;
+        g_keyCaptureAction = -1;
+        g_keyCaptureHeldMods = 0;
+        ShowSettingsToast(std::wstring(KeyActionName(action)) + L" 已改绑为 " + ps::FormatBinding(nb));
+        RebuildSettingsSrv();
+        return true;
+    };
+
+    if (newVk != 0) {
+        ps::KeyBinding nb;
+        nb.mods = modsNow;
+        nb.vk = static_cast<uint32_t>(newVk);
+        applyBinding(nb);
+        return;
+    }
+
+    if (modsNow != 0) {
+        g_keyCaptureHeldMods = modsNow;
+    } else if (g_keyCaptureHeldMods != 0) {
+        // 只按了修饰键并全部松开 → 绑定为纯修饰键（如按住 Ctrl 上升）
+        ps::KeyBinding nb;
+        nb.mods = g_keyCaptureHeldMods;
+        nb.vk = 0;
+        if (!applyBinding(nb)) return;
+    }
+}
+
 void ApplySettingsAction(int id) {
     auto saveAndToast = [&](const std::wstring& toast) {
         SaveUserSettings(g_settings);
         if (!toast.empty()) ShowSettingsToast(toast);
     };
-    if (id >= kSetTabBase && id < kSetTabBase + 4) {
+    if (id >= kSetTabBase && id < kSetTabBase + 5) {
         g_settingsTab = id - kSetTabBase;
         g_settingsHover = -1;
         g_settingsToast.clear();
+        g_keyCaptureActive = false;
+        g_keyCaptureAction = -1;
         RebuildSettingsSrv();
+        return;
+    }
+    if (id >= kSetKeyBase && id < kSetKeyBase + 6) {
+        StartKeyCapture(id - kSetKeyBase);
         return;
     }
     switch (id) {
@@ -1988,6 +2220,20 @@ void ApplySettingsAction(int id) {
     case kSetSpeedPlus: {
         const float d = (id == kSetSpeedPlus) ? 0.2f : -0.2f;
         g_settings.moveSpeed = Clampf(roundf((g_settings.moveSpeed + d) * 10.0f) / 10.0f, 0.4f, 3.0f);
+        saveAndToast(L"");
+        break;
+    }
+    case kSetRaySpeedMinus:
+    case kSetRaySpeedPlus: {
+        const float d = (id == kSetRaySpeedPlus) ? 0.1f : -0.1f;
+        g_settings.rayPointerSpeed = Clampf(roundf((g_settings.rayPointerSpeed + d) * 10.0f) / 10.0f, 0.2f, 3.0f);
+        saveAndToast(L"");
+        break;
+    }
+    case kSetRaySmoothMinus:
+    case kSetRaySmoothPlus: {
+        const float d = (id == kSetRaySmoothPlus) ? 10.0f : -10.0f;
+        g_settings.rayPointerSmoothMs = Clampf(roundf((g_settings.rayPointerSmoothMs + d) / 10.0f) * 10.0f, 0.0f, 200.0f);
         saveAndToast(L"");
         break;
     }
@@ -2046,6 +2292,9 @@ void EnterSettings(const wchar_t* why) {
     }
     g_prevSettingsLButton = KeyDown(VK_LBUTTON);
     g_prevSettingsEsc = KeyDown(VK_ESCAPE);
+    g_keyCaptureActive = false;
+    g_keyCaptureAction = -1;
+    g_keyCaptureHeldMods = 0;
     g_settingsHover = -1;
     g_settingsToast.clear();
     g_settingsToastUntil = 0;
@@ -2056,6 +2305,9 @@ void EnterSettings(const wchar_t* why) {
 
 void LeaveSettingsToScene() {
     if (g_mode != InputMode::Settings) return;
+    g_keyCaptureActive = false;
+    g_keyCaptureAction = -1;
+    g_keyCaptureHeldMods = 0;
     g_mode = InputMode::Scene;
     g_input.Capture(g_shell);
     g_prevLButton = true;
@@ -2438,22 +2690,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
         if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
 
-        // ---------------- 2. 移动主体：方向键/WASD，Ctrl 升 / Alt 降，Shift ×3 ----------------
+        // ---------------- 2. 移动主体：六方向键位绑定（默认 W/S/A/D + Ctrl 升 / Alt 降），Shift ×3 ----------------
         {
-            float mf = (KeyDown(VK_UP) || KeyDown('W') ? 1.0f : 0.0f) -
-                       (KeyDown(VK_DOWN) || KeyDown('S') ? 1.0f : 0.0f);
-            float ms = (KeyDown(VK_RIGHT) || KeyDown('D') ? 1.0f : 0.0f) -
-                       (KeyDown(VK_LEFT) || KeyDown('A') ? 1.0f : 0.0f);
             // 热键本身是 Ctrl+Alt+Space，且 BringShellFront 会轻敲 Alt：
             // 这两个时刻的 Ctrl/Alt 必须屏蔽，否则会误触发上升/下降。
             const bool modsSuppressed = GetTickCount64() <= g_suppressAltUntil;
             const bool ctrlHeld = KeyDown(VK_CONTROL) && !modsSuppressed;
             const bool altHeld  = KeyDown(VK_MENU) && !modsSuppressed;
-            const float mu = (ctrlHeld ? 1.0f : 0.0f) - (altHeld ? 1.0f : 0.0f);
+            const bool shiftHeld = KeyDown(VK_SHIFT);
+            const ps::KeyBinding* allBindings[6] = {
+                &g_settings.moveForward, &g_settings.moveBack, &g_settings.moveLeft,
+                &g_settings.moveRight, &g_settings.moveUp, &g_settings.moveDown};
+            // 先看有没有“带修饰键的组合键”正被按下（如 Ctrl+W 前进）；
+            // 有的话，占用同一修饰键的纯修饰键动作（如默认 Ctrl 上升）本帧让位，避免同时触发两个方向。
+            unsigned activeComboMods = 0;
+            for (const ps::KeyBinding* b : allBindings) {
+                if (b->vk != 0 && b->mods != 0 &&
+                    ps::BindingModsMatch(*b, ctrlHeld, altHeld, shiftHeld) &&
+                    KeyDown(static_cast<int>(b->vk))) {
+                    activeComboMods |= b->mods;
+                }
+            }
+            auto active = [&](const ps::KeyBinding& b) -> bool {
+                if (!ps::BindingModsMatch(b, ctrlHeld, altHeld, shiftHeld)) return false;
+                if (b.vk == 0) return (activeComboMods & b.mods) == 0;
+                return KeyDown(static_cast<int>(b.vk));
+            };
+            float mf = (active(g_settings.moveForward) ? 1.0f : 0.0f) -
+                       (active(g_settings.moveBack) ? 1.0f : 0.0f);
+            float ms = (active(g_settings.moveRight) ? 1.0f : 0.0f) -
+                       (active(g_settings.moveLeft) ? 1.0f : 0.0f);
+            const float mu = (active(g_settings.moveUp) ? 1.0f : 0.0f) -
+                             (active(g_settings.moveDown) ? 1.0f : 0.0f);
             if (mf != 0.0f || ms != 0.0f || mu != 0.0f) {
                 const float len = sqrtf(mf * mf + ms * ms);
                 if (len > 1.0f) { mf /= len; ms /= len; }
-                const float v = g_settings.moveSpeed * (KeyDown(VK_SHIFT) ? kBoostMul : 1.0f) * dt;
+                const float v = g_settings.moveSpeed * (shiftHeld ? kBoostMul : 1.0f) * dt;
                 const float sy = sinf(pl.yaw), cy = cosf(pl.yaw);
                 pl.pos.x += (sy * mf + cy * ms) * v;
                 pl.pos.z += (cy * mf - sy * ms) * v;
@@ -2473,31 +2745,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         // ---------------- 设置页输入：系统箭头可见，鼠标点击分类/开关/按钮 ----------------
         if (g_mode == InputMode::Settings && !g_selfTest) {
-            POINT sp{};
-            GetCursorPos(&sp);
-            ScreenToClient(g_shell, &sp);
-            RECT cr{};
-            GetClientRect(g_shell, &cr);
-            const int cw = std::max(1, static_cast<int>(cr.right - cr.left));
-            const int ch = std::max(1, static_cast<int>(cr.bottom - cr.top));
-            int vx = static_cast<int>((sp.x - cr.left) * static_cast<long long>(kSetW) / cw);
-            int vy = static_cast<int>((sp.y - cr.top) * static_cast<long long>(kSetH) / ch);
-            vx = std::clamp(vx, 0, kSetW - 1);
-            vy = std::clamp(vy, 0, kSetH - 1);
-            const int hov = SettingsHitAt(vx, vy);
-            if (hov != g_settingsHover || g_settingsBuiltHover != g_settingsHover) {
-                g_settingsHover = hov;
-                RebuildSettingsSrv();
+            if (g_keyCaptureActive) {
+                PollKeyCapture();
+                g_prevSettingsLButton = KeyDown(VK_LBUTTON);
+                g_prevSettingsEsc = KeyDown(VK_ESCAPE);
+            } else {
+                POINT sp{};
+                GetCursorPos(&sp);
+                ScreenToClient(g_shell, &sp);
+                RECT cr{};
+                GetClientRect(g_shell, &cr);
+                const int cw = std::max(1, static_cast<int>(cr.right - cr.left));
+                const int ch = std::max(1, static_cast<int>(cr.bottom - cr.top));
+                int vx = static_cast<int>((sp.x - cr.left) * static_cast<long long>(kSetW) / cw);
+                int vy = static_cast<int>((sp.y - cr.top) * static_cast<long long>(kSetH) / ch);
+                vx = std::clamp(vx, 0, kSetW - 1);
+                vy = std::clamp(vy, 0, kSetH - 1);
+                const int hov = SettingsHitAt(vx, vy);
+                if (hov != g_settingsHover || g_settingsBuiltHover != g_settingsHover) {
+                    g_settingsHover = hov;
+                    RebuildSettingsSrv();
+                }
+                const bool lb = KeyDown(VK_LBUTTON);
+                if (lb && !g_prevSettingsLButton && hov >= 0) {
+                    Logf(L"[settings] click id=%d virtual=(%d,%d)", hov, vx, vy);
+                    ApplySettingsAction(hov);
+                }
+                g_prevSettingsLButton = lb;
+                const bool escNow = KeyDown(VK_ESCAPE);
+                if (escNow && !g_prevSettingsEsc) LeaveSettingsToScene();
+                g_prevSettingsEsc = escNow;
             }
-            const bool lb = KeyDown(VK_LBUTTON);
-            if (lb && !g_prevSettingsLButton && hov >= 0) {
-                Logf(L"[settings] click id=%d virtual=(%d,%d)", hov, vx, vy);
-                ApplySettingsAction(hov);
-            }
-            g_prevSettingsLButton = lb;
-            const bool escNow = KeyDown(VK_ESCAPE);
-            if (escNow && !g_prevSettingsEsc) LeaveSettingsToScene();
-            g_prevSettingsEsc = escNow;
         }
 
         if (g_selfTest) {
@@ -2576,19 +2854,38 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_mode == InputMode::RayPointer && g_rayEsc.exchange(false)) ExitRayPointer();
 
         if (g_mode == InputMode::RayPointer) {
-            // 虚拟光标 = 场景屏幕空间里的一个自由点，RawInput 物理位移 1:1 移动它。
+            // 虚拟光标 = 场景屏幕空间里的一个自由点，RawInput 物理位移 × 映射速度 移动它。
             // 它可以在所有卡片之间自由滑动（和桌面光标在多个窗口间移动一致）；每帧：
             //   屏幕点 → 相机射线 → 场景 Pick → 命中卡片 UV → 该窗口客户区坐标 → 空白系统光标钉过去
             // 可见箭头直接画在虚拟屏幕点上；因为命中的世界点就在同一条射线上，
             // 箭头所在像素 = 卡片画面里真正被点中的像素，不会再出现“光标在这、选中在另一边”。
             const long rawDx = g_rawDx.exchange(0);
             const long rawDy = g_rawDy.exchange(0);
-            g_rayPx += static_cast<int>(rawDx);
-            g_rayPy += static_cast<int>(rawDy);
-            if (g_rayPx < 0) g_rayPx = 0;
-            if (g_rayPx > w - 1) g_rayPx = w - 1;
-            if (g_rayPy < 0) g_rayPy = 0;
-            if (g_rayPy > h - 1) g_rayPy = h - 1;
+            const float mapSpeed = Clampf(g_settings.rayPointerSpeed, 0.2f, 3.0f);
+            g_rayTargetX += static_cast<float>(rawDx) * mapSpeed;
+            g_rayTargetY += static_cast<float>(rawDy) * mapSpeed;
+            if (g_rayTargetX < 0.0f) g_rayTargetX = 0.0f;
+            if (g_rayTargetX > static_cast<float>(w - 1)) g_rayTargetX = static_cast<float>(w - 1);
+            if (g_rayTargetY < 0.0f) g_rayTargetY = 0.0f;
+            if (g_rayTargetY > static_cast<float>(h - 1)) g_rayTargetY = static_cast<float>(h - 1);
+            const float smoothMs = Clampf(g_settings.rayPointerSmoothMs, 0.0f, 200.0f);
+            if (smoothMs < 0.5f) {
+                g_rayPosX = g_rayTargetX;
+                g_rayPosY = g_rayTargetY;
+            } else {
+                // 指数缓动：alpha = 1 - e^(-dt/tau)，与帧率无关；tau 越大越稳但跟手延迟越明显
+                const float alpha = 1.0f - expf(-dt / (smoothMs * 0.001f));
+                g_rayPosX += (g_rayTargetX - g_rayPosX) * alpha;
+                g_rayPosY += (g_rayTargetY - g_rayPosY) * alpha;
+            }
+            int px = static_cast<int>(lroundf(g_rayPosX));
+            int py = static_cast<int>(lroundf(g_rayPosY));
+            if (px < 0) px = 0;
+            if (px > w - 1) px = w - 1;
+            if (py < 0) py = 0;
+            if (py > h - 1) py = h - 1;
+            g_rayPx = px;
+            g_rayPy = py;
 
             const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
             const float ndcx = 2.0f * static_cast<float>(g_rayPx) / static_cast<float>(w) - 1.0f;

@@ -1,10 +1,21 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace ps {
 
-// 用户可自定义项：设置页按“场景显示 / 操控手感 / 窗口与桌面 / 布局与重置”分类。
+constexpr uint8_t kBindingModCtrl = 1;
+constexpr uint8_t kBindingModAlt = 2;
+constexpr uint8_t kBindingModShift = 4;
+
+// 一个操作键位：mods 为 Ctrl/Alt/Shift 组合，vk 为主键（0 表示只按修饰键本身，如默认的 Ctrl 上升 / Alt 下降）。
+struct KeyBinding {
+    uint8_t mods = 0;
+    uint32_t vk = 0;
+};
+
+// 用户可自定义项：设置页按“场景显示 / 操控手感 / 操作键位 / 窗口与桌面 / 布局与重置”分类。
 // 改动即时生效并自动保存到 %LOCALAPPDATA%\PaperSpace\settings.ini。
 struct UserSettings {
     // 场景显示
@@ -16,6 +27,15 @@ struct UserSettings {
     bool firstPerson = false;      // 第一人称（关闭 = 第三人称魔方主体）
     float mouseSensDeg = 0.06f;    // 度 / 物理像素
     float moveSpeed = 1.0f;        // m/s
+    float rayPointerSpeed = 1.0f;  // 射线指针映射倍率：鼠标物理位移 → 虚拟光标位移（1.0 = 1:1）
+    float rayPointerSmoothMs = 0.0f; // 射线指针映射平滑时间常数（毫秒）；0 = 关闭（最跟手）
+    // 操作键位（六个方向，均支持修饰键组合）
+    KeyBinding moveForward{0, 'W'};
+    KeyBinding moveBack{0, 'S'};
+    KeyBinding moveLeft{0, 'A'};
+    KeyBinding moveRight{0, 'D'};
+    KeyBinding moveUp{kBindingModCtrl, 0};     // 默认：按住 Ctrl
+    KeyBinding moveDown{kBindingModAlt, 0};    // 默认：按住 Alt
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）
@@ -26,5 +46,15 @@ struct UserSettings {
 std::wstring UserSettingsPath();
 bool LoadUserSettings(UserSettings& s);
 bool SaveUserSettings(const UserSettings& s);
+
+// 键位名称（显示用）与组合格式化：“Ctrl + W” / “Ctrl” / “Space”
+std::wstring KeyName(uint32_t vk);
+std::wstring FormatBinding(const KeyBinding& b);
+
+// 判断当前按下的修饰键是否满足该键位；主键由调用方用 GetAsyncKeyState / KeyDown 检查。
+// · 纯修饰键（vk==0）：修饰键必须精确匹配（Ctrl 不会被 Ctrl+Shift 触发）。
+// · 普通键（mods==0）：允许额外按住 Shift（保留 Shift 加速，Shift+W 仍能前进）。
+// · 组合键（mods!=0）：修饰键必须精确匹配。
+bool BindingModsMatch(const KeyBinding& b, bool ctrlHeld, bool altHeld, bool shiftHeld);
 
 }  // namespace ps

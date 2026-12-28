@@ -42,6 +42,20 @@ static float ReadFloat(const std::wstring& path, const wchar_t* section, const w
     return v;
 }
 
+static KeyBinding ReadBinding(const std::wstring& path, const wchar_t* key, const KeyBinding& fallback) {
+    wchar_t buf[64] = {};
+    GetPrivateProfileStringW(L"keys", key, L"", buf, 64, path.c_str());
+    if (!buf[0]) return fallback;
+    unsigned mods = 0, vk = 0;
+    if (swscanf_s(buf, L"%u:%u", &mods, &vk) != 2) return fallback;
+    if (mods > 7u || vk > 0xFEu) return fallback;
+    if (mods == 0 && vk == 0) return fallback;
+    KeyBinding b;
+    b.mods = static_cast<uint8_t>(mods);
+    b.vk = vk;
+    return b;
+}
+
 bool LoadUserSettings(UserSettings& s) {
     const std::wstring path = UserSettingsPath();
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -56,12 +70,24 @@ bool LoadUserSettings(UserSettings& s) {
     s.firstPerson = ReadInt<int>(path, L"control", L"first_person", d.firstPerson ? 1 : 0) != 0;
     s.mouseSensDeg = ReadFloat(path, L"control", L"mouse_sens_deg", d.mouseSensDeg);
     s.moveSpeed = ReadFloat(path, L"control", L"move_speed", d.moveSpeed);
+    s.rayPointerSpeed = ReadFloat(path, L"control", L"ray_pointer_speed", d.rayPointerSpeed);
+    s.rayPointerSmoothMs = ReadFloat(path, L"control", L"ray_pointer_smooth_ms", d.rayPointerSmoothMs);
+    s.moveForward = ReadBinding(path, L"move_forward", d.moveForward);
+    s.moveBack = ReadBinding(path, L"move_back", d.moveBack);
+    s.moveLeft = ReadBinding(path, L"move_left", d.moveLeft);
+    s.moveRight = ReadBinding(path, L"move_right", d.moveRight);
+    s.moveUp = ReadBinding(path, L"move_up", d.moveUp);
+    s.moveDown = ReadBinding(path, L"move_down", d.moveDown);
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     if (s.mouseSensDeg < 0.02f) s.mouseSensDeg = 0.02f;
     if (s.mouseSensDeg > 0.20f) s.mouseSensDeg = 0.20f;
     if (s.moveSpeed < 0.4f) s.moveSpeed = 0.4f;
     if (s.moveSpeed > 3.0f) s.moveSpeed = 3.0f;
+    if (s.rayPointerSpeed < 0.2f) s.rayPointerSpeed = 0.2f;
+    if (s.rayPointerSpeed > 3.0f) s.rayPointerSpeed = 3.0f;
+    if (s.rayPointerSmoothMs < 0.0f) s.rayPointerSmoothMs = 0.0f;
+    if (s.rayPointerSmoothMs > 200.0f) s.rayPointerSmoothMs = 200.0f;
     return true;
 }
 
@@ -75,6 +101,11 @@ bool SaveUserSettings(const UserSettings& s) {
         swprintf_s(buf, L"%.4f", v);
         WritePrivateProfileStringW(sec, key, buf, path.c_str());
     };
+    auto putBinding = [&](const wchar_t* key, const KeyBinding& b) {
+        wchar_t buf[64] = {};
+        swprintf_s(buf, L"%u:%u", static_cast<unsigned>(b.mods), static_cast<unsigned>(b.vk));
+        WritePrivateProfileStringW(L"keys", key, buf, path.c_str());
+    };
     putInt(L"display", L"show_hint", s.showHint ? 1 : 0);
     putInt(L"display", L"show_crosshair", s.showCrosshair ? 1 : 0);
     putInt(L"display", L"show_ray_beam", s.showRayBeam ? 1 : 0);
@@ -82,9 +113,99 @@ bool SaveUserSettings(const UserSettings& s) {
     putInt(L"control", L"first_person", s.firstPerson ? 1 : 0);
     putFloat(L"control", L"mouse_sens_deg", s.mouseSensDeg);
     putFloat(L"control", L"move_speed", s.moveSpeed);
+    putFloat(L"control", L"ray_pointer_speed", s.rayPointerSpeed);
+    putFloat(L"control", L"ray_pointer_smooth_ms", s.rayPointerSmoothMs);
+    putBinding(L"move_forward", s.moveForward);
+    putBinding(L"move_back", s.moveBack);
+    putBinding(L"move_left", s.moveLeft);
+    putBinding(L"move_right", s.moveRight);
+    putBinding(L"move_up", s.moveUp);
+    putBinding(L"move_down", s.moveDown);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     return true;
+}
+
+std::wstring KeyName(uint32_t vk) {
+    if (vk == 0) return L"";
+    if (vk >= 'A' && vk <= 'Z') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= '0' && vk <= '9') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"F%u", static_cast<unsigned>(vk - VK_F1 + 1));
+        return buf;
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"Num%u", static_cast<unsigned>(vk - VK_NUMPAD0));
+        return buf;
+    }
+    switch (vk) {
+    case VK_SPACE: return L"Space";
+    case VK_RETURN: return L"Enter";
+    case VK_TAB: return L"Tab";
+    case VK_BACK: return L"Backspace";
+    case VK_DELETE: return L"Delete";
+    case VK_INSERT: return L"Insert";
+    case VK_HOME: return L"Home";
+    case VK_END: return L"End";
+    case VK_PRIOR: return L"PageUp";
+    case VK_NEXT: return L"PageDown";
+    case VK_LEFT: return L"←";
+    case VK_UP: return L"↑";
+    case VK_RIGHT: return L"→";
+    case VK_DOWN: return L"↓";
+    case VK_OEM_1: return L";";
+    case VK_OEM_PLUS: return L"=";
+    case VK_OEM_COMMA: return L",";
+    case VK_OEM_MINUS: return L"-";
+    case VK_OEM_PERIOD: return L".";
+    case VK_OEM_2: return L"/";
+    case VK_OEM_3: return L"`";
+    case VK_OEM_4: return L"[";
+    case VK_OEM_5: return L"\\";
+    case VK_OEM_6: return L"]";
+    case VK_OEM_7: return L"'";
+    case VK_MULTIPLY: return L"Num*";
+    case VK_ADD: return L"Num+";
+    case VK_SUBTRACT: return L"Num-";
+    case VK_DECIMAL: return L"Num.";
+    case VK_DIVIDE: return L"Num/";
+    default: break;
+    }
+    wchar_t buf[32] = {};
+    swprintf_s(buf, L"VK 0x%02X", static_cast<unsigned>(vk));
+    return buf;
+}
+
+std::wstring FormatBinding(const KeyBinding& b) {
+    std::wstring s;
+    auto add = [&](const wchar_t* part) {
+        if (!s.empty()) s += L" + ";
+        s += part;
+    };
+    if (b.mods & kBindingModCtrl) add(L"Ctrl");
+    if (b.mods & kBindingModAlt) add(L"Alt");
+    if (b.mods & kBindingModShift) add(L"Shift");
+    if (b.vk != 0) {
+        const std::wstring k = KeyName(b.vk);
+        if (!k.empty()) add(k.c_str());
+    }
+    return s.empty() ? L"未设置" : s;
+}
+
+bool BindingModsMatch(const KeyBinding& b, bool ctrlHeld, bool altHeld, bool shiftHeld) {
+    const unsigned cur = (ctrlHeld ? kBindingModCtrl : 0u) |
+                         (altHeld ? kBindingModAlt : 0u) |
+                         (shiftHeld ? kBindingModShift : 0u);
+    if (b.vk == 0) {
+        return b.mods != 0 && cur == b.mods;
+    }
+    if (b.mods == 0) {
+        // 普通单键保留 Shift ×3 加速：Shift+W 仍算前进；不把 Ctrl/Alt 混进来。
+        return (cur & ~static_cast<unsigned>(kBindingModShift)) == 0;
+    }
+    return cur == b.mods;
 }
 
 }  // namespace ps
