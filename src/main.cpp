@@ -31,6 +31,8 @@
 #include "interactor.h"
 #include "renderer.h"
 #include "scene_graph.h"
+#include "screenshot.h"
+#include "user_settings.h"
 #include "window_watcher.h"
 
 using namespace ps;
@@ -120,8 +122,19 @@ const wchar_t* LoopPhaseName(int p) {
 }
 
 // 场景内指针模式：壳保持显示，光标作为桌面指针直接落在卡片上，鼠标/键盘事件转发给卡片对应的真实窗口
-enum class InputMode { Scene, CardPointer, RayPointer };
+enum class InputMode { Scene, CardPointer, RayPointer, Settings };
 InputMode g_mode = InputMode::Scene;
+UserSettings g_settings;
+struct SettingsHit { RECT rc; int id; };
+std::vector<SettingsHit> g_settingsHits;
+int          g_settingsTab = 0;
+int          g_settingsHover = -1;
+int          g_settingsBuiltHover = -2;
+bool         g_prevSettingsLButton = true;
+bool         g_prevSettingsEsc = false;
+std::wstring g_settingsToast;
+ULONGLONG    g_settingsToastUntil = 0;
+ID3D11ShaderResourceView* g_settingsSrv = nullptr;
 HWND      g_ptrDragHwnd = nullptr;   // 左键按下中的目标窗口（拖拽锁定）
 HWND      g_ptrKeyHwnd = nullptr;    // 键盘转发目标（最近悬停/进入时的卡片窗口）
 HWND      g_ptrTopHwnd = nullptr;    // 指针模式下临时浮到壳之上的真实窗口（让原生输入直达）
@@ -139,6 +152,9 @@ float              g_rayCursorNdcX = 0.0f, g_rayCursorNdcY = 0.0f;
 std::atomic<long>  g_rawDx{0};
 std::atomic<long>  g_rawDy{0};
 std::atomic<bool>  g_rayEsc{false};            // 低级键盘钩子：ESC 被吞掉并置位 → 退出射线模式
+std::atomic<bool>  g_rayShot{false};           // 低级键盘钩子：F12 被吞掉并置位 → 截当前目标窗口
+bool               g_rayF12Down = false;       // 防止 F12 长按重复触发截图
+bool               g_prevF12 = false;          // 场景模式 F12 边沿检测
 HHOOK              g_rayKbHook = nullptr;
 HHOOK              g_rayMouseHook = nullptr;   // 低级鼠标钩子：虚拟光标在空白区时吞掉点击，避免误点到上一个目标窗口
 std::atomic<bool>  g_rayOnCard{false};         // 当前虚拟光标是否落在某个可抓帧卡片上（真实点击应送达）
@@ -204,6 +220,18 @@ ModelIntent   g_modelIntent;
 
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+bool SaveScreenshot(HWND owner, const std::wstring& prefix, const std::vector<uint8_t>& bgra, UINT w, UINT h) {
+    if (!bgra.empty() && w > 0 && h > 0) {
+        const std::wstring path = MakeScreenshotPath(prefix);
+        const UINT pitch = w * 4;
+        const bool saved = SaveBgraToPng(path, bgra.data(), w, h, pitch);
+        const bool clip = CopyBgraToClipboard(owner, bgra.data(), w, h, pitch);
+        Logf(L"[shot] %ls %ux%u saved=%d clipboard=%d", path.c_str(), w, h, saved ? 1 : 0, clip ? 1 : 0);
+        return saved || clip;
+    }
+    return false;
+}
 
 void EntityOwnerColor(EntityOwner o, float rgba[4]) {
     switch (o) {
@@ -559,6 +587,108 @@ Camera MakeCamera(const Player& pl) {
     return c;
 }
 
+// ---------------- 被临时置顶窗口的持久化恢复 ----------------
+// 射线/卡片指针模式会临时把目标窗口设为 TOPMOST。除内存表外同步写一份状态文件：
+// 即使程序被强杀/崩溃，下次启动也能把残留置顶窗口恢复原状，避免桌面窗口层级混乱。
+bool IsWindowTopmost(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+std::wstring TopmostStatePath() {
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    return std::wstring(tmp) + L"paperspace_topmost.flag";
+}
+
+void SaveTopmostStateFile() {
+    const std::wstring path = TopmostStatePath();
+    if (g_rayOrigTopmost.empty()) {
+        DeleteFileW(path.c_str());
+        return;
+    }
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8") != 0 || !f) return;
+    for (const auto& kv : g_rayOrigTopmost) {
+        fwprintf(f, L"%llx %d\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(kv.first)),
+                 kv.second ? 1 : 0);
+    }
+    fclose(f);
+}
+
+int RestoreAllTrackedTopmost(const wchar_t* reason) {
+    if (g_rayOrigTopmost.empty()) return 0;
+    int restored = 0;
+    for (const auto& kv : g_rayOrigTopmost) {
+        HWND h = kv.first;
+        if (!h || !IsWindow(h)) continue;
+        SetWindowPos(h, kv.second ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Logf(L"[topmost] restore hwnd=%p orig_topmost=%d", h, kv.second ? 1 : 0);
+        ++restored;
+    }
+    g_rayOrigTopmost.clear();
+    SaveTopmostStateFile();
+    Logf(L"[topmost] restored %d windows (%ls)", restored, reason ? reason : L"");
+    return restored;
+}
+
+void RecoverStaleTopmostAtStartup() {
+    const std::wstring path = TopmostStatePath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"r, ccs=UTF-8") != 0 || !f) {
+        DeleteFileW(path.c_str());
+        return;
+    }
+    int restored = 0;
+    unsigned long long hnum = 0;
+    int orig = 0;
+    while (fwscanf_s(f, L"%llx %d", &hnum, &orig) == 2) {
+        HWND h = reinterpret_cast<HWND>(static_cast<uintptr_t>(hnum));
+        if (h && IsWindow(h)) {
+            SetWindowPos(h, orig ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Logf(L"[topmost] crash-recovery restore hwnd=%p orig_topmost=%d", h, orig ? 1 : 0);
+            ++restored;
+        }
+    }
+    fclose(f);
+    DeleteFileW(path.c_str());
+    Logf(L"[topmost] stale state file recovered (%d windows)", restored);
+}
+
+struct StrayTopmostCtx { int fixed = 0; };
+
+BOOL CALLBACK FixStrayTopmostProc(HWND h, LPARAM lp) {
+    if (!h || h == g_shell) return TRUE;
+    const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_TOPMOST)) return TRUE;
+    // 只清理普通应用窗口（浏览器/资源管理器/聊天/记事本），不碰任务栏、输入法、录屏 OSD 等系统 UI。
+    wchar_t cls[128] = {};
+    GetClassNameW(h, cls, 128);
+    const bool appClass = wcscmp(cls, L"Chrome_WidgetWin_1") == 0 ||
+                          wcscmp(cls, L"CabinetWClass") == 0 ||
+                          wcsncmp(cls, L"Qt5", 3) == 0 ||
+                          wcscmp(cls, L"Notepad") == 0;
+    if (!appClass) return TRUE;
+    wchar_t title[256] = {};
+    GetWindowTextW(h, title, 256);
+    if (!title[0]) return TRUE;
+    SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Logf(L"[topmost] fix stray hwnd=%p class=%ls \"%ls\"", h, cls, title);
+    auto* ctx = reinterpret_cast<StrayTopmostCtx*>(lp);
+    if (ctx) ++ctx->fixed;
+    return TRUE;
+}
+
+int FixStrayTopmost() {
+    StrayTopmostCtx ctx;
+    EnumWindows(FixStrayTopmostProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.fixed;
+}
+
 // 把壳推到 z 序顶并抢前台。后台进程（终端/Trae 启动）的新窗口会被系统压到底层，且
 // SetForegroundWindow 受前台锁限制；三步依次尝试：
 //   ① 临时 TOPMOST→NOTOPMOST 推到 z 序顶；
@@ -599,8 +729,12 @@ void BringShellFront() {
 
 void RestoreTopWindow() {
     if (g_ptrTopHwnd && IsWindow(g_ptrTopHwnd)) {
-        SetWindowPos(g_ptrTopHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        auto it = g_rayOrigTopmost.find(g_ptrTopHwnd);
+        const bool wasTopmost = (it != g_rayOrigTopmost.end()) && it->second;
+        SetWindowPos(g_ptrTopHwnd, wasTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    RestoreAllTrackedTopmost(L"restore_top_window");
     g_ptrTopHwnd = nullptr;
     g_ptrLeftDown = false;
     g_ptrDragHwnd = nullptr;
@@ -648,6 +782,10 @@ void RemoveTrayIcon() {
 
 void ExitPointerMode();
 void ExitRayPointer();
+void EnterSettings(const wchar_t* why);
+void LeaveSettingsToScene();
+void RebuildSettingsSrv();
+void ApplySettingsAction(int id);
 
 void ToggleShell() {
     // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
@@ -680,7 +818,13 @@ void ToggleShell() {
 // （桌面逻辑下：再按一次 ESC 才退出程序；Ctrl+Alt+Space 随时回到 3D）
 void EnterDesktopLogic(const wchar_t* why) {
     if (g_mode == InputMode::RayPointer) ExitRayPointer();
+    else if (g_mode == InputMode::CardPointer) ExitPointerMode();
     RestoreTopWindow();
+    RestoreAllTrackedTopmost(L"desktop_logic");
+    if (g_settings.fixStrayTopmostOnDesktop) {
+        const int fixed = FixStrayTopmost();
+        if (fixed > 0) Logf(L"[topmost] desktop cleanup fixed %d stray topmost windows", fixed);
+    }
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_input.Release();
@@ -689,9 +833,14 @@ void EnterDesktopLogic(const wchar_t* why) {
     g_appActive = false;
     g_prevEscDesktop = true;   // 当前这次 ESC 不算“第二次”，必须松开再按
     g_prevLButton = true;
-    Logf(L"[exit] %s -> desktop logic (still running; ESC again = quit, Ctrl+Alt+Space = back to 3D)", why);
+    Logf(L"[exit] %s -> desktop logic (still running=%d; Ctrl+Alt+Space = back to 3D)", why,
+         g_settings.keepInTray ? 1 : 0);
     LogModeSwitch(L"3D", L"hidden", why);
     LogShellHidden(why);
+    if (!g_settings.keepInTray) {
+        Logf(L"[exit] keep_in_tray=0 -> quit PaperSpace after restoring desktop windows");
+        g_running = false;
+    }
 }
 
 // 激活真实窗口：Release 光标（剪切解除、系统鼠标恢复显示）→ SetForegroundWindow(目标)
@@ -757,6 +906,10 @@ void EnterPointerMode(Card* c) {
     // 键盘（含中文输入法）、鼠标、滚轮全部由系统原生路由到真实窗口，
     // 不再用 PostMessage 合成消息（Chromium/WebView2 会做真实输入校验而丢弃合成事件）。
     g_ptrTopHwnd = c->hwnd;
+    if (g_rayOrigTopmost.find(c->hwnd) == g_rayOrigTopmost.end()) {
+        g_rayOrigTopmost[c->hwnd] = IsWindowTopmost(c->hwnd);
+        SaveTopmostStateFile();
+    }
     SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetWindowPos(c->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     const BOOL fgOk = SetForegroundWindow(c->hwnd);
@@ -774,8 +927,12 @@ void ExitPointerMode() {
         g_ptrLeftDown = false;
     }
     if (g_ptrTopHwnd && IsWindow(g_ptrTopHwnd)) {
-        SetWindowPos(g_ptrTopHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        auto it = g_rayOrigTopmost.find(g_ptrTopHwnd);
+        const bool wasTopmost = (it != g_rayOrigTopmost.end()) && it->second;
+        SetWindowPos(g_ptrTopHwnd, wasTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    RestoreAllTrackedTopmost(L"exit_pointer");
     g_ptrTopHwnd = nullptr;
     g_ptrDragHwnd = nullptr;
     g_mode = InputMode::Scene;
@@ -871,11 +1028,6 @@ bool ForceWindowForeground(HWND hwnd) {
     return GetForegroundWindow() == hwnd;
 }
 
-bool IsWindowTopmost(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
-    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-}
-
 void RayDetachFocus() {
     g_rayFocusHwnd = nullptr;
     g_rayFocusTid = 0;
@@ -934,11 +1086,23 @@ bool RegisterRayRawInput(bool on) {
 }
 
 LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+    if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        if (k && k->vkCode == VK_ESCAPE) {
-            g_rayEsc.store(true);
-            return 1;   // 吞掉 ESC，不让它进目标窗口（否则浏览器会停加载/关弹窗）
+        if (k && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+            if (k->vkCode == VK_ESCAPE) {
+                g_rayEsc.store(true);
+                return 1;   // 吞掉 ESC，不让它进目标窗口（否则浏览器会停加载/关弹窗）
+            }
+            if (k->vkCode == VK_F12) {
+                if (!g_rayF12Down) {
+                    g_rayF12Down = true;
+                    g_rayShot.store(true);
+                }
+                return 1;   // 吞掉 F12，避免浏览器打开 DevTools 等
+            }
+        } else if (k && (wp == WM_KEYUP || wp == WM_SYSKEYUP) && k->vkCode == VK_F12) {
+            g_rayF12Down = false;
+            return 1;
         }
     }
     return CallNextHookEx(g_rayKbHook, code, wp, lp);
@@ -969,6 +1133,7 @@ void RayActivateTarget(HWND hwnd, Card* card) {
     }
     if (g_rayOrigTopmost.find(hwnd) == g_rayOrigTopmost.end()) {
         g_rayOrigTopmost[hwnd] = IsWindowTopmost(hwnd);
+        SaveTopmostStateFile();
     }
     // 新目标临时置顶、壳立刻压到它上面；退出时按原始状态恢复
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1004,6 +1169,8 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     g_rawDx.store(0);
     g_rawDy.store(0);
     g_rayEsc.store(false);
+    g_rayShot.store(false);
+    g_rayF12Down = false;
     // 虚拟光标在场景屏幕空间的起点 = 选中卡片中心的投影；之后 RawInput 位移自由移动这个虚拟光标，
     // 可以滑到别的卡片/窗口上（不再锁死在当前目标窗口客户区里）。
     {
@@ -1050,11 +1217,8 @@ void ExitRayPointer() {
     RegisterRayRawInput(false);
     SetShellHitThrough(false);
     ClipCursor(nullptr);
-    // 目标窗口按进入前的原始状态恢复（原本置顶的恢复置顶，普通窗口降回普通层）
-    if (g_rayTarget && IsWindow(g_rayTarget)) {
-        RayRestoreTargetTopmost(g_rayTarget);
-    }
-    g_rayOrigTopmost.clear();
+    // 恢复本次会话碰过的所有窗口（不只当前目标）：切目标时旧窗口已降回，但统一兜底可避免任何残留置顶。
+    RestoreAllTrackedTopmost(L"exit_ray");
     RayDetachFocus();
     if (g_rayBlanked) SetBlankSystemCursors(false);
     g_rayTarget = nullptr;
@@ -1065,6 +1229,8 @@ void ExitRayPointer() {
     g_rayDrawValid = false;
     g_rayCursorValid = false;
     g_rayEsc.store(false);
+    g_rayShot.store(false);
+    g_rayF12Down = false;
     BringShellFront();
     g_input.Capture(g_shell);
     g_prevLButton = true;
@@ -1141,8 +1307,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ExitPointerMode();   // 指针模式下第一下 ESC：退回 3D 准星（不隐藏壳、不退出）
                 } else if (g_mode == InputMode::RayPointer) {
                     // 射线模式前台是目标窗口，ESC 由低级键盘钩子捕获后走 ExitRayPointer；这里忽略
+                } else if (g_mode == InputMode::Settings) {
+                    LeaveSettingsToScene();   // 设置页 ESC：回到 3D 场景
                 } else {
-                    EnterDesktopLogic(L"ESC in 3D");   // 3D 第一下：桌面逻辑；桌面逻辑下再按才退出程序
+                    EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页，不再直接回桌面/退出
                 }
             }
             return 0;
@@ -1441,13 +1609,13 @@ ID3D11ShaderResourceView* BuildHintSrv() {
     const unsigned int bg = (255u << 24) | (38u << 16) | (30u << 8) | 24u;   // BGRA 深色底
     for (int i = 0; i < W * H; ++i) p[i] = bg;
 
-    HFONT font = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    HFONT font = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
                              L"Microsoft YaHei UI");
     HGDIOBJ oldFont = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(245, 247, 252));
-    const wchar_t* text = L"左键点卡 / Enter：进入真实窗口操作   ·   ESC：返回 3D";
+    const wchar_t* text = L"左键点卡 / Enter：进入真实窗口操作   ·   ESC：打开设置   ·   F12：截图";
     RECT tr{0, 0, W, H};
     DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, oldFont);
@@ -1459,6 +1627,443 @@ ID3D11ShaderResourceView* BuildHintSrv() {
     DeleteObject(bmp);
     DeleteDC(dc);
     return srv;
+}
+
+// ================= 场景内设置页（GDI 文本贴图 + 全屏 HUD overlay） =================
+// ESC 进入；鼠标系统箭头可见，点击分类/开关/加减/按钮；ESC 返回 3D。
+// 所有改动写入 %LOCALAPPDATA%\PaperSpace\settings.ini 并即时生效。
+constexpr int kSetW = 1600;
+constexpr int kSetH = 900;
+
+enum : int {
+    kSetTabBase = 10,
+    kSetShowHint = 20, kSetShowCrosshair = 21, kSetShowRayBeam = 22, kSetShowHoverBorder = 23,
+    kSetFirstPerson = 24, kSetFixStray = 25, kSetKeepTray = 26,
+    kSetSensMinus = 30, kSetSensPlus = 31, kSetSpeedMinus = 32, kSetSpeedPlus = 33,
+    kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42,
+    kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
+};
+
+struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
+constexpr SetTabInfo kSetTabs[4] = {
+    {L"场景显示", L"提示 / 准星 / 光束", L"控制场景内叠加的辅助显示，改动立即生效。"},
+    {L"操控手感", L"灵敏度 / 速度 / 视角", L"调整转头和移动手感；V 键仍可随时切换视角。"},
+    {L"窗口与桌面", L"窗口层级 / 退出行为", L"退出到桌面前先经过这里；可一键修复被临时置顶的窗口。"},
+    {L"布局与重置", L"卡片布局 / 默认设置", L"重置卡片位置，或把全部自定义项恢复为默认值。"},
+};
+
+int SettingsHitAt(int vx, int vy) {
+    for (auto it = g_settingsHits.rbegin(); it != g_settingsHits.rend(); ++it) {
+        if (PtInRect(&it->rc, POINT{vx, vy})) return it->id;
+    }
+    return -1;
+}
+
+void ShowSettingsToast(const std::wstring& msg) {
+    g_settingsToast = msg;
+    g_settingsToastUntil = GetTickCount64() + 2600;
+}
+
+void RebuildSettingsSrv() {
+    if (g_settingsSrv) { g_settingsSrv->Release(); g_settingsSrv = nullptr; }
+    g_settingsHits.clear();
+
+    const int W = kSetW, H = kSetH;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!dc || !bmp || !bits) {
+        if (dc) DeleteDC(dc);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    const COLORREF cBg = RGB(12, 17, 27);
+    const COLORREF cSide = RGB(16, 23, 36);
+    const COLORREF cPanel = RGB(19, 27, 42);
+    const COLORREF cRow = RGB(26, 36, 54);
+    const COLORREF cRowHover = RGB(33, 47, 70);
+    const COLORREF cBtn = RGB(31, 43, 62);
+    const COLORREF cBtnHover = RGB(44, 62, 88);
+    const COLORREF cAccent = RGB(56, 189, 248);
+    const COLORREF cAccentDim = RGB(20, 78, 105);
+    const COLORREF cText = RGB(237, 242, 252);
+    const COLORREF cMuted = RGB(148, 163, 184);
+    const COLORREF cGreen = RGB(52, 211, 153);
+    const COLORREF cRed = RGB(248, 113, 113);
+    auto* px = static_cast<unsigned int*>(bits);
+    const unsigned int bg32 = (255u << 24) | (12u << 16) | (17u << 8) | 27u;
+    for (int i = 0; i < W * H; ++i) px[i] = bg32;
+
+    SetBkMode(dc, TRANSPARENT);
+    auto fillRect = [&](int x, int y, int w, int h, COLORREF c) {
+        RECT r{x, y, x + w, y + h};
+        HBRUSH b = CreateSolidBrush(c);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    };
+    auto roundRect = [&](int x, int y, int w, int h, int rad, COLORREF fill, COLORREF border, int penW = 1) {
+        HPEN pen = CreatePen(PS_SOLID, penW, border);
+        HBRUSH br = CreateSolidBrush(fill);
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, br);
+        RoundRect(dc, x, y, x + w, y + h, rad, rad);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(br);
+    };
+    auto ellipse = [&](int x, int y, int w, int h, COLORREF fill) {
+        HPEN pen = CreatePen(PS_SOLID, 1, fill);
+        HBRUSH br = CreateSolidBrush(fill);
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, br);
+        Ellipse(dc, x, y, x + w, y + h);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(br);
+    };
+    auto drawText = [&](const std::wstring& s, int x, int y, int w, int h, int size, int weight,
+                        COLORREF color, DWORD flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
+        if (s.empty()) return;
+        HFONT f = CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH, L"Microsoft YaHei UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        SetTextColor(dc, color);
+        RECT r{x, y, x + w, y + h};
+        DrawTextW(dc, s.c_str(), static_cast<int>(s.size()), &r, flags | DT_NOPREFIX);
+        SelectObject(dc, of);
+        DeleteObject(f);
+    };
+    auto addHit = [&](int x, int y, int w, int h, int id) {
+        g_settingsHits.push_back(SettingsHit{RECT{x, y, x + w, y + h}, id});
+    };
+    auto hovered = [&](int id) { return g_settingsHover == id; };
+
+    // 背景：左侧导航栏 + 右侧内容面板
+    fillRect(0, 0, W, H, cBg);
+    fillRect(0, 0, 368, H, cSide);
+    fillRect(368, 0, 2, H, RGB(30, 41, 59));
+    fillRect(396, 150, 1140, 620, cPanel);
+    roundRect(396, 150, 1140, 620, 18, cPanel, RGB(35, 48, 70));
+
+    // 顶部标题
+    roundRect(64, 46, 8, 52, 4, cAccent, cAccent);
+    drawText(L"PaperSpace 设置", 88, 34, 640, 58, 44, FW_BOLD, cText);
+    drawText(L"ESC 返回 3D 场景  ·  鼠标点击操作  ·  改动即时生效并自动保存", 90, 94, 900, 32, 19, FW_NORMAL, cMuted);
+    roundRect(1376, 52, 160, 38, 19, RGB(17, 48, 63), RGB(28, 86, 110));
+    drawText(L"设置 · 即时保存", 1376, 52, 160, 38, 16, FW_SEMIBOLD, cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 左侧分类导航
+    for (int i = 0; i < 4; ++i) {
+        const int x = 64, y = 170 + i * 102, w = 300, h = 88;
+        const bool active = (g_settingsTab == i);
+        const bool hov = hovered(kSetTabBase + i);
+        roundRect(x, y, w, h, 14, active ? RGB(24, 53, 78) : (hov ? RGB(25, 36, 55) : RGB(20, 29, 45)),
+                  active ? RGB(40, 112, 150) : RGB(31, 44, 64));
+        if (active) roundRect(x, y + 14, 6, h - 28, 3, cAccent, cAccent);
+        drawText(kSetTabs[i].title, x + 28, y + 14, w - 40, 34, 25, FW_SEMIBOLD, active ? cText : RGB(203, 213, 225));
+        drawText(kSetTabs[i].sub, x + 28, y + 50, w - 40, 24, 14, FW_NORMAL, active ? RGB(125, 211, 252) : cMuted);
+        addHit(x, y, w, h, kSetTabBase + i);
+    }
+    drawText(L"低干扰 · 可随时按 ESC 回到场景", 64, 640, 300, 28, 15, FW_NORMAL, cMuted);
+    drawText(L"PaperSpace", 64, 676, 300, 24, 14, FW_NORMAL, RGB(100, 116, 139));
+
+    // 右侧面板标题
+    drawText(kSetTabs[g_settingsTab].title, 440, 174, 700, 44, 31, FW_BOLD, cText);
+    drawText(kSetTabs[g_settingsTab].desc, 440, 218, 1040, 28, 17, FW_NORMAL, cMuted);
+    fillRect(440, 260, 1052, 1, RGB(38, 52, 74));
+
+    const int rowX = 436, rowW = 1060, rowH = 86;
+    const int controlRight = rowX + rowW - 24;
+    auto rowY = [&](int idx) { return 282 + idx * 98; };
+    auto drawRowBg = [&](int idx) {
+        const int y = rowY(idx);
+        roundRect(rowX, y, rowW, rowH, 14, cRow, RGB(36, 50, 72));
+        return y;
+    };
+    auto drawRowLabels = [&](int y, const std::wstring& title, const std::wstring& desc) {
+        drawText(title, rowX + 28, y + 12, 720, 34, 24, FW_SEMIBOLD, cText);
+        drawText(desc, rowX + 28, y + 46, 760, 26, 16, FW_NORMAL, cMuted);
+    };
+    auto drawToggle = [&](int y, int id, bool on) {
+        const int swW = 88, swH = 44, sx = controlRight - swW, sy = y + (rowH - swH) / 2;
+        drawText(on ? L"已开启" : L"已关闭", sx - 108, sy, 92, swH, 17, FW_NORMAL, on ? cGreen : cMuted,
+                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        const bool hov = hovered(id);
+        roundRect(sx, sy, swW, swH, 22, on ? (hov ? RGB(74, 222, 160) : RGB(34, 197, 134)) : (hov ? RGB(71, 90, 118) : RGB(51, 65, 88)),
+                  on ? RGB(52, 211, 153) : RGB(71, 85, 105));
+        if (on) ellipse(sx + swW - 38, sy + 6, 32, 32, RGB(245, 252, 250));
+        else ellipse(sx + 6, sy + 6, 32, 32, RGB(203, 213, 225));
+    };
+    auto drawStepper = [&](int y, int minusId, int plusId, const std::wstring& value) {
+        const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
+        const int plusX = controlRight - bw;
+        const int valX = plusX - 8 - 132;
+        const int minusX = valX - 8 - bw;
+        auto smallBtn = [&](int bx, const wchar_t* label, int id) {
+            roundRect(bx, by, bw, bh, 10, hovered(id) ? RGB(51, 74, 104) : RGB(38, 54, 78), RGB(64, 86, 118));
+            drawText(label, bx, by, bw, bh, 26, FW_BOLD, cText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        };
+        smallBtn(minusX, L"−", minusId);
+        roundRect(valX, by, 132, bh, 10, RGB(13, 21, 34), RGB(45, 62, 88));
+        drawText(value, valX, by, 132, bh, 23, FW_SEMIBOLD, cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        smallBtn(plusX, L"+", plusId);
+    };
+    auto drawAction = [&](int y, int id, const std::wstring& label, bool danger = false) {
+        const int bw = 220, bh = 48, bx = controlRight - bw, by = y + (rowH - bh) / 2;
+        const bool hov = hovered(id);
+        const COLORREF fill = danger ? (hov ? RGB(127, 29, 29) : RGB(83, 24, 30))
+                                     : (hov ? RGB(37, 99, 135) : RGB(29, 72, 100));
+        const COLORREF border = danger ? RGB(185, 28, 28) : (hov ? cAccent : RGB(48, 110, 145));
+        roundRect(bx, by, bw, bh, 12, fill, border);
+        drawText(label, bx, by, bw, bh, 19, FW_SEMIBOLD, danger ? RGB(254, 202, 202) : cText,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        addHit(bx, by, bw, bh, id);
+    };
+
+    if (g_settingsTab == 0) {
+        struct Row { const wchar_t* t; const wchar_t* d; int id; bool val; } rows[] = {
+            {L"底部操作提示条", L"在 3D 场景底部显示鼠标/键盘操作提示", kSetShowHint, g_settings.showHint},
+            {L"中心准星", L"在 3D 瞄准模式中心显示十字准星", kSetShowCrosshair, g_settings.showCrosshair},
+            {L"射线光束", L"射线指针模式下显示从相机射向卡片的蓝色光束", kSetShowRayBeam, g_settings.showRayBeam},
+            {L"悬停描边", L"鼠标悬停卡片时显示蓝色高亮描边", kSetShowHoverBorder, g_settings.showHoverBorder},
+        };
+        for (int i = 0; i < 4; ++i) {
+            const int y = drawRowBg(i);
+            drawRowLabels(y, rows[i].t, rows[i].d);
+            drawToggle(y, rows[i].id, rows[i].val);
+            addHit(rowX, y, rowW, rowH, rows[i].id);
+        }
+    } else if (g_settingsTab == 1) {
+        {
+            const int y = drawRowBg(0);
+            drawRowLabels(y, L"鼠标灵敏度", L"转头速度：数值越大，鼠标移动同样距离转得越快");
+            wchar_t buf[32] = {};
+            swprintf_s(buf, L"%.2f", g_settings.mouseSensDeg);
+            drawStepper(y, kSetSensMinus, kSetSensPlus, buf);
+            const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
+            const int plusX = controlRight - bw, valX = plusX - 8 - 132, minusX = valX - 8 - bw;
+            addHit(minusX, by, bw, bh, kSetSensMinus);
+            addHit(plusX, by, bw, bh, kSetSensPlus);
+        }
+        {
+            const int y = drawRowBg(1);
+            drawRowLabels(y, L"移动速度", L"WASD / 方向键 的移动速度（Shift 仍为 3× 加速）");
+            wchar_t buf[32] = {};
+            swprintf_s(buf, L"%.1f", g_settings.moveSpeed);
+            drawStepper(y, kSetSpeedMinus, kSetSpeedPlus, buf);
+            const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
+            const int plusX = controlRight - bw, valX = plusX - 8 - 132, minusX = valX - 8 - bw;
+            addHit(minusX, by, bw, bh, kSetSpeedMinus);
+            addHit(plusX, by, bw, bh, kSetSpeedPlus);
+        }
+        {
+            const int y = drawRowBg(2);
+            drawRowLabels(y, L"第一人称视角", L"开启后相机位于主体位置；关闭则显示第三人称魔方主体（V 键同效）");
+            drawToggle(y, kSetFirstPerson, g_settings.firstPerson);
+            addHit(rowX, y, rowW, rowH, kSetFirstPerson);
+        }
+    } else if (g_settingsTab == 2) {
+        {
+            const int y = drawRowBg(0);
+            drawRowLabels(y, L"回到桌面后保留后台托盘", L"开启：回到桌面后 PaperSpace 留在托盘，可用 Ctrl+Alt+Space 唤回；关闭：回到桌面即彻底退出");
+            drawToggle(y, kSetKeepTray, g_settings.keepInTray);
+            addHit(rowX, y, rowW, rowH, kSetKeepTray);
+        }
+        {
+            const int y = drawRowBg(1);
+            drawRowLabels(y, L"回桌面时自动清理异常置顶", L"清除被临时置顶后残留的浏览器/资源管理器/聊天窗口，避免桌面窗口层级混乱");
+            drawToggle(y, kSetFixStray, g_settings.fixStrayTopmostOnDesktop);
+            addHit(rowX, y, rowW, rowH, kSetFixStray);
+        }
+        {
+            const int y = drawRowBg(2);
+            drawRowLabels(y, L"立即修复窗口层级", L"立刻把 PaperSpace 临时置顶过的窗口恢复原层级，并清理残留的异常置顶");
+            drawAction(y, kSetFixWindows, L"立即修复窗口层级");
+        }
+    } else {
+        {
+            const int y = drawRowBg(0);
+            drawRowLabels(y, L"重置卡片布局", L"把所有卡片放回初始卡槽墙位置（R 键同效）");
+            drawAction(y, kSetResetLayout, L"重置卡片布局");
+        }
+        {
+            const int y = drawRowBg(1);
+            drawRowLabels(y, L"恢复默认设置", L"把场景显示、操控手感、窗口与桌面选项全部恢复默认值");
+            drawAction(y, kSetResetDefaults, L"恢复默认设置", true);
+        }
+        {
+            const int y = drawRowBg(2);
+            drawRowLabels(y, L"设置保存位置", L"%LOCALAPPDATA%\\PaperSpace\\settings.ini  ·  自动保存");
+            drawText(L"自动保存", controlRight - 180, y, 180, rowH, 18, FW_NORMAL, cGreen,
+                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    // 底部操作区
+    const int fY = 800, fH = 58;
+    {
+        const bool hov = hovered(kSetBackScene);
+        roundRect(64, fY, 300, fH, 14, hov ? RGB(125, 211, 252) : cAccent, RGB(125, 211, 252));
+        drawText(L"← 返回 3D 场景 (ESC)", 64, fY, 300, fH, 22, FW_BOLD, RGB(8, 22, 34),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        addHit(64, fY, 300, fH, kSetBackScene);
+    }
+    {
+        const bool hov = hovered(kSetGoDesktop);
+        roundRect(382, fY, 220, fH, 14, hov ? cBtnHover : cBtn, RGB(66, 86, 116));
+        drawText(L"回到桌面", 382, fY, 220, fH, 21, FW_SEMIBOLD, cText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        addHit(382, fY, 220, fH, kSetGoDesktop);
+    }
+    {
+        const bool hov = hovered(kSetQuitApp);
+        roundRect(620, fY, 190, fH, 14, hov ? RGB(100, 32, 38) : RGB(58, 27, 34), RGB(153, 45, 55));
+        drawText(L"退出程序", 620, fY, 190, fH, 21, FW_SEMIBOLD, RGB(252, 165, 165),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        addHit(620, fY, 190, fH, kSetQuitApp);
+    }
+
+    // 右下角：操作提示 / Toast
+    if (!g_settingsToast.empty() && GetTickCount64() < g_settingsToastUntil) {
+        roundRect(980, 808, 552, 44, 12, RGB(17, 48, 63), RGB(32, 98, 122));
+        drawText(g_settingsToast, 996, 808, 520, 44, 18, FW_SEMIBOLD, RGB(165, 243, 252),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        drawText(L"提示：鼠标移动到选项上高亮，点击切换；按 ESC 返回场景", 820, 812, 712, 34, 17,
+                 FW_NORMAL, cMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    GdiFlush();
+    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    g_settingsSrv = srv;
+    g_settingsBuiltHover = g_settingsHover;
+    Logf(L"[settings] UI texture rebuilt tab=%d hover=%d hits=%zu srv=%p", g_settingsTab, g_settingsHover,
+         g_settingsHits.size(), srv);
+}
+
+void ApplySettingsAction(int id) {
+    auto saveAndToast = [&](const std::wstring& toast) {
+        SaveUserSettings(g_settings);
+        if (!toast.empty()) ShowSettingsToast(toast);
+    };
+    if (id >= kSetTabBase && id < kSetTabBase + 4) {
+        g_settingsTab = id - kSetTabBase;
+        g_settingsHover = -1;
+        g_settingsToast.clear();
+        RebuildSettingsSrv();
+        return;
+    }
+    switch (id) {
+    case kSetShowHint: g_settings.showHint = !g_settings.showHint; saveAndToast(g_settings.showHint ? L"已开启底部操作提示条" : L"已关闭底部操作提示条"); break;
+    case kSetShowCrosshair: g_settings.showCrosshair = !g_settings.showCrosshair; saveAndToast(g_settings.showCrosshair ? L"已开启中心准星" : L"已关闭中心准星"); break;
+    case kSetShowRayBeam: g_settings.showRayBeam = !g_settings.showRayBeam; saveAndToast(g_settings.showRayBeam ? L"已开启射线光束" : L"已关闭射线光束"); break;
+    case kSetShowHoverBorder: g_settings.showHoverBorder = !g_settings.showHoverBorder; saveAndToast(g_settings.showHoverBorder ? L"已开启悬停描边" : L"已关闭悬停描边"); break;
+    case kSetFirstPerson:
+        g_settings.firstPerson = !g_settings.firstPerson;
+        g_firstPerson = g_settings.firstPerson;
+        saveAndToast(g_settings.firstPerson ? L"已切换到第一人称视角" : L"已切换到第三人称视角");
+        break;
+    case kSetFixStray: g_settings.fixStrayTopmostOnDesktop = !g_settings.fixStrayTopmostOnDesktop; saveAndToast(g_settings.fixStrayTopmostOnDesktop ? L"回桌面时将自动清理异常置顶" : L"已关闭自动清理异常置顶"); break;
+    case kSetKeepTray: g_settings.keepInTray = !g_settings.keepInTray; saveAndToast(g_settings.keepInTray ? L"回到桌面后保留后台托盘" : L"回到桌面将直接退出程序"); break;
+    case kSetSensMinus:
+    case kSetSensPlus: {
+        const float d = (id == kSetSensPlus) ? 0.01f : -0.01f;
+        g_settings.mouseSensDeg = Clampf(roundf((g_settings.mouseSensDeg + d) * 100.0f) / 100.0f, 0.02f, 0.20f);
+        saveAndToast(L"");
+        break;
+    }
+    case kSetSpeedMinus:
+    case kSetSpeedPlus: {
+        const float d = (id == kSetSpeedPlus) ? 0.2f : -0.2f;
+        g_settings.moveSpeed = Clampf(roundf((g_settings.moveSpeed + d) * 10.0f) / 10.0f, 0.4f, 3.0f);
+        saveAndToast(L"");
+        break;
+    }
+    case kSetResetLayout:
+        g_scene.ResetLayout();
+        Logf(L"[settings] reset card layout");
+        ShowSettingsToast(L"已重置卡片布局");
+        break;
+    case kSetFixWindows: {
+        RestoreTopWindow();
+        int n = RestoreAllTrackedTopmost(L"settings_fix");
+        n += FixStrayTopmost();
+        Logf(L"[settings] fix window z-order -> %d windows", n);
+        ShowSettingsToast(n > 0 ? (L"已修复 " + std::to_wstring(n) + L" 个窗口的层级") : L"窗口层级正常，无需修复");
+        break;
+    }
+    case kSetResetDefaults:
+        g_settings.ResetDefaults();
+        g_firstPerson = g_settings.firstPerson;
+        SaveUserSettings(g_settings);
+        Logf(L"[settings] restored default settings");
+        ShowSettingsToast(L"已恢复默认设置");
+        break;
+    case kSetBackScene:
+        LeaveSettingsToScene();
+        return;
+    case kSetGoDesktop:
+        Logf(L"[settings] user clicked -> back to desktop");
+        EnterDesktopLogic(L"settings_back_to_desktop");
+        return;
+    case kSetQuitApp:
+        Logf(L"[settings] user clicked -> quit program");
+        RestoreTopWindow();
+        RestoreAllTrackedTopmost(L"settings_quit");
+        if (g_settings.fixStrayTopmostOnDesktop) FixStrayTopmost();
+        g_running = false;
+        return;
+    default:
+        return;
+    }
+    RebuildSettingsSrv();
+}
+
+void EnterSettings(const wchar_t* why) {
+    if (g_mode == InputMode::RayPointer) ExitRayPointer();
+    else if (g_mode == InputMode::CardPointer) ExitPointerMode();
+    if (!g_shellShown) return;
+    g_mode = InputMode::Settings;
+    g_ptrDragHwnd = nullptr;
+    g_input.Release();   // 显示系统箭头并解除鼠标裁剪
+    RECT cr{};
+    if (GetClientRect(g_shell, &cr)) {
+        POINT ctr{(cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2};
+        ClientToScreen(g_shell, &ctr);
+        SetCursorPos(ctr.x, ctr.y);
+    }
+    g_prevSettingsLButton = KeyDown(VK_LBUTTON);
+    g_prevSettingsEsc = KeyDown(VK_ESCAPE);
+    g_settingsHover = -1;
+    g_settingsToast.clear();
+    g_settingsToastUntil = 0;
+    RebuildSettingsSrv();
+    Logf(L"[settings] enter (%ls) tab=%d shellShown=%d", why ? why : L"", g_settingsTab, g_shellShown ? 1 : 0);
+    LogModeSwitch(L"3D", L"settings", why ? why : L"enter_settings");
+}
+
+void LeaveSettingsToScene() {
+    if (g_mode != InputMode::Settings) return;
+    g_mode = InputMode::Scene;
+    g_input.Capture(g_shell);
+    g_prevLButton = true;
+    g_prevRButton = false;
+    g_wheelAccum = 0;
+    g_settingsHover = -1;
+    Logf(L"[settings] ESC -> back to 3D scene");
+    LogModeSwitch(L"settings", L"3D", L"esc_from_settings");
 }
 
 bool InitConsole() {
@@ -1488,6 +2093,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DeleteFileW(CursorBlankFlagPath().c_str());
         Logf(L"[ray] stale blank-cursor flag found at startup -> system cursors restored");
     }
+    // 上次异常退出（强杀/崩溃）遗留的临时置顶窗口恢复原层级；用户设置自动加载
+    RecoverStaleTopmostAtStartup();
+    LoadUserSettings(g_settings);
+    g_firstPerson = g_settings.firstPerson;
+    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d",
+         g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
+         g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
+         g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0);
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -1777,6 +2390,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             continue;
         }
 
+        // F12 截图：场景模式截 PaperSpace 当前画面；射线模式截当前目标窗口原始分辨率（WGC 帧）
+        bool wantSceneShot = false;
+        {
+            const bool f12 = KeyDown(VK_F12);
+            const bool f12Edge = f12 && !g_prevF12;
+            g_prevF12 = f12;
+            if (g_mode == InputMode::RayPointer) {
+                if (g_rayShot.exchange(false) || f12Edge) {
+                    if (g_rayTarget && IsWindow(g_rayTarget)) {
+                        std::vector<BYTE> bgra;
+                        UINT sw = 0, sh = 0;
+                        if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
+                            wchar_t title[256]{};
+                            GetWindowTextW(g_rayTarget, title, 256);
+                            SaveScreenshot(g_shell, L"window_" + SafeFilenamePart(title), bgra, sw, sh);
+                        } else {
+                            Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
+                        }
+                    } else {
+                        Logf(L"[shot] ray screenshot ignored (no active target)");
+                    }
+                }
+            } else if (g_mode == InputMode::Scene && f12Edge && !g_selfTest) {
+                wantSceneShot = true;
+            }
+        }
+
         // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
         float mdx = 0.0f, mdy = 0.0f;
         if (g_mode == InputMode::Scene && !g_selfTest) {
@@ -1792,8 +2432,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
         // ---------------- 1. 鼠标转头（操作主体的朝向；拖卡时也保留，可继续调实体前后俯仰）----------------
         g_input.Poll(mdx, mdy);
-        pl.yaw   += mdx * kMouseSensDeg * kDeg;
-        pl.pitch -= mdy * kMouseSensDeg * kDeg;
+        pl.yaw   += mdx * g_settings.mouseSensDeg * kDeg;
+        pl.pitch -= mdy * g_settings.mouseSensDeg * kDeg;
         pl.pitch = Clampf(pl.pitch, -kPitchLimit, kPitchLimit);
         if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
         if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
@@ -1813,7 +2453,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (mf != 0.0f || ms != 0.0f || mu != 0.0f) {
                 const float len = sqrtf(mf * mf + ms * ms);
                 if (len > 1.0f) { mf /= len; ms /= len; }
-                const float v = kMoveSpeed * (KeyDown(VK_SHIFT) ? kBoostMul : 1.0f) * dt;
+                const float v = g_settings.moveSpeed * (KeyDown(VK_SHIFT) ? kBoostMul : 1.0f) * dt;
                 const float sy = sinf(pl.yaw), cy = cosf(pl.yaw);
                 pl.pos.x += (sy * mf + cy * ms) * v;
                 pl.pos.z += (cy * mf - sy * ms) * v;
@@ -1825,9 +2465,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_toggleView) {
             g_toggleView = false;
             g_firstPerson = !g_firstPerson;
-            Logf(L"[view] -> %s", g_firstPerson ? L"first-person" : L"third-person");
+            g_settings.firstPerson = g_firstPerson;
+            SaveUserSettings(g_settings);
+            Logf(L"[view] -> %s (saved to settings)", g_firstPerson ? L"first-person" : L"third-person");
         }
         }   // end if (g_mode == InputMode::Scene)
+
+        // ---------------- 设置页输入：系统箭头可见，鼠标点击分类/开关/按钮 ----------------
+        if (g_mode == InputMode::Settings && !g_selfTest) {
+            POINT sp{};
+            GetCursorPos(&sp);
+            ScreenToClient(g_shell, &sp);
+            RECT cr{};
+            GetClientRect(g_shell, &cr);
+            const int cw = std::max(1, static_cast<int>(cr.right - cr.left));
+            const int ch = std::max(1, static_cast<int>(cr.bottom - cr.top));
+            int vx = static_cast<int>((sp.x - cr.left) * static_cast<long long>(kSetW) / cw);
+            int vy = static_cast<int>((sp.y - cr.top) * static_cast<long long>(kSetH) / ch);
+            vx = std::clamp(vx, 0, kSetW - 1);
+            vy = std::clamp(vy, 0, kSetH - 1);
+            const int hov = SettingsHitAt(vx, vy);
+            if (hov != g_settingsHover || g_settingsBuiltHover != g_settingsHover) {
+                g_settingsHover = hov;
+                RebuildSettingsSrv();
+            }
+            const bool lb = KeyDown(VK_LBUTTON);
+            if (lb && !g_prevSettingsLButton && hov >= 0) {
+                Logf(L"[settings] click id=%d virtual=(%d,%d)", hov, vx, vy);
+                ApplySettingsAction(hov);
+            }
+            g_prevSettingsLButton = lb;
+            const bool escNow = KeyDown(VK_ESCAPE);
+            if (escNow && !g_prevSettingsEsc) LeaveSettingsToScene();
+            g_prevSettingsEsc = escNow;
+        }
 
         if (g_selfTest) {
             // 自动验收：相机/视角/主体固定，忽略真实鼠标键盘和指针模式
@@ -2138,7 +2809,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
             g_prevLButton = lb;
             g_prevRButton = rb;
-        } else {
+        } else if (g_mode == InputMode::Scene) {
         // ---------------- 4. 滚轮：卡片缩放 / 视野缩放 ----------------
         if (g_wheelAccum != 0) {
             const float steps = static_cast<float>(g_wheelAccum) / static_cast<float>(WHEEL_DELTA);
@@ -2269,7 +2940,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             };
             const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 用户拖动中：橙
             const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 用户悬停：蓝
-            if (g_mode == InputMode::Scene) {
+            if (g_mode == InputMode::Scene && g_settings.showHoverBorder) {
                 drawBorder(c.hoverBy[0], (c.claim == CardClaim::User && c.dragging) ? hl : nb);
             }
             drawBorder(c.hoverBy[1], entityCol);
@@ -2391,16 +3062,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_rubik.Draw(g_renderer, pl.pos, cam.yaw, cam.pitch);
         }
 
+        // 设置页：全屏 HUD 面板覆盖在 3D 场景之上（GDI 已画好全部文字/控件，系统箭头由 Windows 绘制）
+        if (g_mode == InputMode::Settings) {
+            if (g_settingsSrv) {
+                const XMFLOAT3 full[4] = {{-1.0f, 1.0f, 0.1f}, {1.0f, 1.0f, 0.1f},
+                                          {1.0f, -1.0f, 0.1f}, {-1.0f, -1.0f, 0.1f}};
+                const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                g_renderer.DrawHudQuad(g_settingsSrv, full, white);
+            }
+        } else {
         // 壳底部常驻提示条（NDC 叠层，不改变卡片/抓帧/交互）
-        if (g_hintSrv) {
+        if (g_hintSrv && g_settings.showHint) {
             const XMFLOAT3 hintQuad[4] = {{-0.43f, -0.925f, 0.1f}, {0.43f, -0.925f, 0.1f},
                                           {0.43f, -0.985f, 0.1f}, {-0.43f, -0.985f, 0.1f}};
             const float hintWhite[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             g_renderer.DrawHudQuad(g_hintSrv, hintQuad, hintWhite);
         }
-        if (g_mode == InputMode::Scene) g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
+        if (g_mode == InputMode::Scene && g_settings.showCrosshair)
+            g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
         // 射线指针模式：光束终点 + 卡片内虚拟光标箭头，两者和真实输入落点共用同一个客户区坐标
-        if (g_mode == InputMode::RayPointer && g_rayDrawValid) {
+        if (g_mode == InputMode::RayPointer && g_rayDrawValid && g_settings.showRayBeam) {
             const XMVECTOR a = XMLoadFloat3(&g_rayDrawA), b = XMLoadFloat3(&g_rayDrawB);
             XMVECTOR dir = XMVectorSubtract(b, a);
             const float len = XMVectorGetX(XMVector3Length(dir));
@@ -2424,6 +3105,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 可见光标必须最后画（内部会切到 NDC identity 矩阵）
         if (g_mode == InputMode::RayPointer && g_rayCursorValid)
             g_renderer.DrawRayCursor(g_rayCursorNdcX, g_rayCursorNdcY, 40.0f);
+        }
+        if (wantSceneShot) {
+            std::vector<uint8_t> bgra;
+            UINT sw = 0, sh = 0;
+            if (g_renderer.CaptureBackBuffer(bgra, sw, sh)) {
+                SaveScreenshot(g_shell, L"scene", bgra, sw, sh);
+            } else {
+                Logf(L"[shot] scene capture failed");
+            }
+        }
         g_loopPhase.store(4);   // present
         g_renderer.EndFrame();
     }
@@ -2445,8 +3136,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         SetShellHitThrough(false);
         if (g_rayBlanked) SetBlankSystemCursors(false);
     }
+    RestoreAllTrackedTopmost(L"shutdown");
     RemoveTrayIcon();
     if (g_hintSrv) { g_hintSrv->Release(); g_hintSrv = nullptr; }
+    if (g_settingsSrv) { g_settingsSrv->Release(); g_settingsSrv = nullptr; }
     g_input.Release();
     g_entityBridge.Stop();
     pool.Shutdown();

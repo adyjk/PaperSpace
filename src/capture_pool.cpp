@@ -9,6 +9,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -309,6 +310,49 @@ ID3D11ShaderResourceView* CapturePool::Latest(HWND hwnd, UINT* outW, UINT* outH)
     if (outH) *outH = e.height;
     e.srv.Get()->AddRef();
     return e.srv.Get();
+}
+
+bool CapturePool::CaptureLatestBgra(HWND hwnd, std::vector<BYTE>& bgra, UINT& outW, UINT& outH) {
+    auto it = impl_->entries.find(hwnd);
+    if (it == impl_->entries.end()) return false;
+    Entry& e = *it->second;
+    std::lock_guard<std::mutex> lock(e.mtx);
+    if (!e.srvTex || !impl_->device || !impl_->context) return false;
+
+    D3D11_TEXTURE2D_DESC d{};
+    e.srvTex->GetDesc(&d);
+    outW = d.Width;
+    outH = d.Height;
+    if (outW == 0 || outH == 0) return false;
+
+    D3D11_TEXTURE2D_DESC sd = d;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    sd.ArraySize = 1;
+    sd.MipLevels = 1;
+    sd.SampleDesc.Count = 1;
+    sd.SampleDesc.Quality = 0;
+
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = impl_->device->CreateTexture2D(&sd, nullptr, &staging);
+    if (FAILED(hr) || !staging) { LogHr(L"CaptureLatestBgra CreateTexture2D", hr); return false; }
+    impl_->context->CopyResource(staging.Get(), e.srvTex.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = impl_->context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) { LogHr(L"CaptureLatestBgra Map", hr); return false; }
+
+    const size_t rowBytes = static_cast<size_t>(outW) * 4;
+    bgra.resize(rowBytes * outH);
+    for (UINT y = 0; y < outH; ++y) {
+        std::memcpy(bgra.data() + static_cast<size_t>(y) * rowBytes,
+                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                    rowBytes);
+    }
+    impl_->context->Unmap(staging.Get(), 0);
+    return true;
 }
 
 void CapturePool::LogStats() const {

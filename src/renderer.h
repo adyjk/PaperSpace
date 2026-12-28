@@ -5,6 +5,10 @@
 #include <dxgi1_2.h>
 #include <DirectXMath.h>
 
+#include <wrl/client.h>
+#include <cstdint>
+#include <vector>
+
 #include "common.h"
 
 namespace ps {
@@ -44,6 +48,8 @@ public:
     // 射线模式卡片内虚拟光标箭头：尖端锚在 NDC (ndcX, ndcY)，heightPx 为物理像素高度，永远画在最上层
     void DrawRayCursor(float ndcX, float ndcY, float heightPx);
     void EndFrame();
+    // 截取当前帧 backbuffer（必须在 Present 之前调用），输出 top-down BGRA 紧密行。
+    bool CaptureBackBuffer(std::vector<uint8_t>& bgra, UINT& outW, UINT& outH);
 
     ID3D11Device*        Device()  const { return device_.Get(); }
     ID3D11DeviceContext* Context() const { return context_.Get(); }

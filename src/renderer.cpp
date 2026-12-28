@@ -1013,6 +1013,48 @@ bool Renderer::SelfCheckCardPipeline(const wchar_t* phase, int cardId, HWND card
     return pass;
 }
 
+bool Renderer::CaptureBackBuffer(std::vector<uint8_t>& bgra, UINT& outW, UINT& outH) {
+    if (!swapChain_ || !device_ || !context_) return false;
+    ComPtr<ID3D11Texture2D> back;
+    HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&back));
+    if (FAILED(hr) || !back) { LogHr(L"CaptureBackBuffer GetBuffer", hr); return false; }
+
+    D3D11_TEXTURE2D_DESC d{};
+    back->GetDesc(&d);
+    outW = d.Width;
+    outH = d.Height;
+    if (outW == 0 || outH == 0) return false;
+
+    D3D11_TEXTURE2D_DESC sd = d;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    sd.ArraySize = 1;
+    sd.MipLevels = 1;
+    sd.SampleDesc.Count = 1;
+    sd.SampleDesc.Quality = 0;
+
+    ComPtr<ID3D11Texture2D> staging;
+    hr = device_->CreateTexture2D(&sd, nullptr, &staging);
+    if (FAILED(hr) || !staging) { LogHr(L"CaptureBackBuffer CreateTexture2D", hr); return false; }
+    context_->CopyResource(staging.Get(), back.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) { LogHr(L"CaptureBackBuffer Map", hr); return false; }
+
+    const size_t rowBytes = static_cast<size_t>(outW) * 4;
+    bgra.resize(rowBytes * outH);
+    for (UINT y = 0; y < outH; ++y) {
+        std::memcpy(bgra.data() + static_cast<size_t>(y) * rowBytes,
+                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                    rowBytes);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return true;
+}
+
 void Renderer::EndFrame() {
     ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
     context_->PSSetShaderResources(0, 2, none);

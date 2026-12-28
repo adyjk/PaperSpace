@@ -27,6 +27,8 @@ public:
     void Tick();
     // 返回 AddRef 过的 SRV；无帧/无会话返回 nullptr。调用方负责 Release。
     ID3D11ShaderResourceView* Latest(HWND hwnd, UINT* outW, UINT* outH);
+    // 截取当前最新 WGC 帧的 CPU 像素（top-down BGRA 紧密行），用于窗口原始分辨率截图。
+    bool CaptureLatestBgra(HWND hwnd, std::vector<BYTE>& bgra, UINT& outW, UINT& outH);
     void LogStats() const;
     void Shutdown();
 
