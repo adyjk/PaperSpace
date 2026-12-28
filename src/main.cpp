@@ -3347,7 +3347,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_renderer.SetProbeCards(probeDirs, probeCols);
         g_renderer.SetSceneLight(light);
 
-        const float clear[4] = {0.10f, 0.11f, 0.14f, 1.0f};
+        const float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         g_renderer.BeginFrame(clear);
 
         // 卡片：先画非悬停卡，最后画悬停/拖动卡（同一墙面上同深度，后画的盖住先画的，描边不会被邻卡切掉）

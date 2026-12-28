@@ -789,23 +789,9 @@ void Renderer::BeginFrame(const float clearRgba[4]) {
     ID3D11ShaderResourceView* envSrv[1] = {envCubeSrv_.Get()};
     context_->PSSetShaderResources(1, 1, envSrv);
 
-    // Scene ambient light: room backdrop in NDC; must NOT write depth or it occludes
-    // every card / cube / bead behind NDC z=0.5.
-    XMFLOAT4X4 id;
-    XMStoreFloat4x4(&id, XMMatrixIdentity());
-    UploadMatrix(id);
-    context_->OMSetDepthStencilState(dsNone_.Get(), 0);
-    context_->PSSetShader(backdropPs_.Get(), nullptr, 0);
-    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    const XMFLOAT3 full[4] = {{-1.0f, 1.0f, 0.5f}, {1.0f, 1.0f, 0.5f},
-                              {1.0f, -1.0f, 0.5f}, {-1.0f, -1.0f, 0.5f}};
-    DrawQuad(full, nullptr, white);
-    // R11 修复（b47a880 回归）：背景用 backdropPs_ 画完后必须切回主着色器 ps_。
-    // 旧版 DrawQuad 末尾会恢复 ps_/blend，b47a880 把恢复逻辑移走后漏了这一步，
-    // 结果卡片全部被 PSBackdrop 画成空白灰板（不采样卡片纹理），珠子和魔方正常。
+    // 场景背景保持纯黑：只清屏，不再绘制房间环境光渐变；卡片/魔方/珠子继续用主着色器与场景光。
     context_->PSSetShader(ps_.Get(), nullptr, 0);
     context_->OMSetDepthStencilState(dsDepth_.Get(), 0);
-    UploadMatrix(viewProj_);
 }
 
 void Renderer::SetDepthTest(bool on) {
