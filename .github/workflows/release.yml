@@ -1,0 +1,41 @@
+name: Release
+
+# 推送 v* 标签即自动建 Release，并把 release/PaperSpace.exe 挂成下载附件。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub Release and upload exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skip."
+            exit 0
+          fi
+          cat > /tmp/notes.md <<'EOF'
+          Windows 11 x64 的 3D 游戏式窗口墙：WGC 把本机真实窗口抓成卡片贴在 3D 场景里，魔方做主体，FPS 第三人称视角。
+
+          **直接运行**：下载附件 `PaperSpace.exe`，双击即可（无需安装；日志写在其同目录 `paperspace.log`）。
+          - `Ctrl+Alt+Space` 显隐 3D 壳；`ESC` 四段式退出；`R` 重置视角
+          - 需要 Windows 11 + Direct3D 11；跨桌面/浏览器同时播放见 README 说明
+          - 源码与构建方式：仓库 README；MIT 协议
+
+          问题与建议请开 Issue。
+          EOF
+          gh release create "$TAG" release/PaperSpace.exe \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PaperSpace $TAG" \
+            --notes-file /tmp/notes.md
