@@ -15,17 +15,19 @@ const wchar_t* InputSourceName(InputSource s) {
 namespace {
 
 constexpr float kDragThreshold = 0.01f;   // 10 mm 以内算单击（与旧用户路径一致）
-constexpr float kTwoPi = 6.28318530718f;
-
-float WrapPi(float a) {
-    while (a > 3.14159265f) a -= kTwoPi;
-    while (a < -3.14159265f) a += kTwoPi;
-    return a;
-}
 
 XMFLOAT3 Sub3(const XMFLOAT3& a, const XMFLOAT3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 XMFLOAT3 Add3(const XMFLOAT3& a, const XMFLOAT3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 float Dot3(const XMFLOAT3& a, const XMFLOAT3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+// 相机从 (yaw0,pitch0) 转到 (yaw1,pitch1) 时，保持“屏幕坐标不变”的世界向量旋转变换。
+// 视图矩阵是 Ry(-yaw)*Rx(pitch)（先偏航后左右轴俯仰），把旧视图系向量变换回新世界系：
+//   V0 * V1^-1 = Ry(-yaw0) * Rx(pitch0 - pitch1) * Ry(yaw1)
+// 旧写法 Rx(-Δpitch)*Ry(Δyaw) 只有 yaw=0（或纯水平转）才成立：yaw≠0 时俯仰绕的是世界 X 轴而
+// 不是相机右轴，偏航越大误差越大，|yaw|≳40° 时上下拖动会让卡片反向移动。
+XMMATRIX ViewPreservingRot(float yaw0, float pitch0, float yaw1, float pitch1) {
+    return XMMatrixRotationY(-yaw0) * XMMatrixRotationX(pitch0 - pitch1) * XMMatrixRotationY(yaw1);
+}
 
 // 卡片朝向：法线指向锚点（用户 = 主体位置，模型 = 实体位置），right 保持水平、不滚转。
 // 与原用户拖卡代码逐行等价。
@@ -152,6 +154,7 @@ void Interactor::Submit(const PointerSample& s, SceneGraph& scene) {
                 gr.startCenter = c.center;
                 gr.anchorStart = anchor;
                 gr.offset = Sub3(c.center, anchor);
+                gr.startCamPos = fc_.camPos;
                 gr.startYaw = gr.lastYaw = fc_.camYaw;
                 gr.startPitch = gr.lastPitch = fc_.camPitch;
                 gr.dragPlanePoint = st.pick.point;
@@ -182,17 +185,18 @@ void Interactor::Submit(const PointerSample& s, SceneGraph& scene) {
                 const XMFLOAT3 anchor = (s.source == InputSource::User) ? fc_.userPos : fc_.modelPos;
 
                 if (s.source == InputSource::User) {
-                    // 旧用户拖卡逻辑原样搬入：主体转头/俯仰带动卡片绕自身旋转 + 鼠标位移在视平面跟手。
-                    const float dyaw = WrapPi(fc_.camYaw - gr.startYaw);
-                    const float dpitch = fc_.camPitch - gr.startPitch;
-                    const XMMATRIX rot = XMMatrixRotationX(-dpitch) * XMMatrixRotationY(dyaw);
-                    XMFLOAT3 off{};
-                    XMStoreFloat3(&off, XMVector3TransformNormal(XMLoadFloat3(&gr.offset), rot));
-                    base = Add3(fc_.userPos, off);
+                    // 旧用户拖卡逻辑：主体转头/俯仰带动卡片随视野旋转 + 鼠标位移在视平面跟手。
+                    // 旋转改为精确相机系（Ry(-y0)·Rx(p0-p1)·Ry(y1)，绕相机右轴俯仰）：
+                    // 以按下瞬间的相机为基准，保持卡片在屏幕上的位置不随相机转动而漂移/反向。
+                    const XMMATRIX rot =
+                        ViewPreservingRot(gr.startYaw, gr.startPitch, fc_.camYaw, fc_.camPitch);
+                    const XMFLOAT3 rel = Sub3(gr.startCenter, gr.startCamPos);
+                    XMFLOAT3 relRot{};
+                    XMStoreFloat3(&relRot, XMVector3TransformNormal(XMLoadFloat3(&rel), rot));
+                    base = Add3(fc_.camPos, relRot);
 
-                    const float idyaw = WrapPi(fc_.camYaw - gr.lastYaw);
-                    const float idpitch = fc_.camPitch - gr.lastPitch;
-                    const XMMATRIX drot = XMMatrixRotationX(-idpitch) * XMMatrixRotationY(idyaw);
+                    const XMMATRIX drot =
+                        ViewPreservingRot(gr.lastYaw, gr.lastPitch, fc_.camYaw, fc_.camPitch);
                     XMStoreFloat3(&pan, XMVector3TransformNormal(XMLoadFloat3(&gr.pan), drot));
 
                     if (s.dxPixels != 0.0f || s.dyPixels != 0.0f) {

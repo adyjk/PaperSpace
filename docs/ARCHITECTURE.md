@@ -249,7 +249,7 @@ Shell   ──(ESC)──────────────────▶ Des
    黑色塑料块体 + 局部面彩色贴纸（+X 红 / -X 橙 / +Y 白 / -Y 黄 / +Z 绿 / -Z 蓝），按世界法线做 0.55–1.0 的漫反射明暗；整体只做固定展示倾斜（Rx −0.40、Rz 0.16、Ry 0.62），不自转。
    扭动逻辑 `RubikCube`：每个小方块存逻辑坐标 `pos[-1..1]`、朝向整数 3×3 `rot`、6 个局部面贴纸颜色；每轮随机挑一层（轴 0/1/2 × 层 ±1 × 方向 ±1，不连续拧同一层），0.26 s smoothstep 转 90°（转动中该层 9 块绕轴矩阵 `XMMatrixRotationAxis`），拧完按同一矩阵取整落位（`pos = pos·R`、`rot = rot·R`），停 0.10 s 拧下一层。第一人称不画。
 2. **深度缓冲**：Renderer 新增 D32_FLOAT 深度 + `dsDepth`(LESS_EQUAL 写深度) / `dsNone`(准星用)；卡片先画非悬停再画悬停/拖动卡，确保同墙面上悬停描边盖住邻卡；描边沿法线后退 2 mm，卡片本体永远压在描边上（之前同平面深度精度会把描边切出三角块）。魔方与卡片、魔方内部块之间按真实深度遮挡。
-3. **长按拖动 = 以主体为原点环绕**：按下瞬间记录 `offset = 卡片中心 − 主体位置`、`startYaw/startPitch`；拖动中 `offset' = offset · Rx(−Δpitch) · Ry(Δyaw)`，`center = 主体位置 + offset'` —— 指针往哪移卡片就往哪移，距离不变，绕着你转；卡片保持平面不弯曲，但法线始终指向主体（面向玩家），绕到侧面也看得清。超过 10 mm 才算拖动，未移动松开算单击。
+3. **长按拖动 = 随视野转动 + 视平面跟手**：按下瞬间记录 `rel = 卡片中心 − 相机位置`、`startYaw/startPitch`；拖动中相机转到 `(yaw1,pitch1)` 时 `rel' = rel · Ry(−yaw0) · Rx(pitch0 − pitch1) · Ry(yaw1)`，`base = 相机位置 + rel'`，再把鼠标像素位移换算成视平面位移加到 `base` 上 —— 指针往哪移卡片就往哪移（距离不变，跟着视野一起转），卡片法线始终指向主体（面向玩家），绕到侧面也看得清。旋转式必须绕相机右轴俯仰（`ViewPreservingRot`），旧式 `Rx(−Δpitch)·Ry(Δyaw)` 绕世界 X 轴，yaw≠0 时拖卡会歪、`|yaw|≳40°` 时上下拖动反向；回归测试见 `tools/drag_selftest.cpp`。超过 10 mm 才算拖动，未移动松开算单击。
 4. **单击/Enter 激活真实窗口**：壳隐藏、光标释放（`ClipCursor(nullptr)` + `ShowCursor` 恢复）→ `SetForegroundWindow(目标)`，之后全部用系统原版鼠标键盘操作原窗口。激活期间帧循环轮询 ESC（边沿）：按下即 `BringShellFront` + 重新锁准星回到 3D；`g_escIgnoreUntil=+400 ms` 防止回到壳时残留 ESC 触发 `WM_KEYDOWN ESC → 退出程序`。热键 Ctrl+Alt+Space 仍可随时拉起壳。
 
 **实测（`tools/test_step26.ps1`）**
@@ -378,7 +378,7 @@ Shell   ──(ESC)──────────────────▶ Des
 **根因**：相机欧拉角顺序写反。
 - 旧 `LookDir = local(0,0,1) * Ry(yaw) * Rx(-pitch)`（行向量，先绕世界 Y 偏航、再绕**世界 X** 俯仰）→ `forward = (sin yaw, cos yaw·sin p, cos yaw·cos p)`，pitch 不绕相机自身右轴；旧 `view = T·Rx(pitch)·Ry(-yaw)`，`right = (cos yaw, -sin yaw·sin p, -sin yaw·cos p)` 带 y 分量 = 相机滚转。yaw=−30° 时 `∂forward/∂p` 与相机 right 的点积 = `sin yaw·cos yaw·sin p ≠ 0` → 每像素上下移动都带水平分量，画面斜着走；yaw=±90° 时 pitch 完全失效（万向节死锁）。
 - 正确 FPS 顺序：先俯仰（绕相机右轴）再偏航（绕世界 Y）。`LookDir = local(0,0,1) * Rx(-pitch) * Ry(yaw)` → `forward = (sin yaw·cos p, sin p, cos yaw·cos p)`，`right = (cos yaw, 0, −sin yaw)` 恒水平；`view = T · Ry(−yaw) · Rx(pitch)`；`dot(∂forward/∂p, right) = 0`，纯上下 = 纯垂直。
-- 同步改的三处必须与 view 的逆一致：指针模式反投影 `invRot = Rx(−cam.pitch) * Ry(cam.yaw)`；魔方随视野对齐 `camRot = Rx(−camPitch) * Ry(camYaw)`。左键拖卡的 `Rx(−Δpitch)·Ry(Δyaw)` 是相机系增量近似，保持不变。
+- 同步改的三处必须与 view 的逆一致：指针模式反投影 `invRot = Rx(−cam.pitch) * Ry(cam.yaw)`；魔方随视野对齐 `camRot = Rx(−camPitch) * Ry(camYaw)`。左键拖卡的旋转也必须是同一相机系变换 `Ry(−yaw0)·Rx(pitch0−pitch1)·Ry(yaw1)`（`interactor.cpp` 的 `ViewPreservingRot`，旧近似式 `Rx(−Δpitch)·Ry(Δyaw)` 已废弃——yaw≠0 时俯仰绕世界 X 轴，`|yaw|≳40°` 拖卡上下反向，详见 `docs/reports/2026-12-29_拖卡上下反向修复.md`）。
 - 实测：`test_pointer.ps1` 全通过（进指针 → LMB down/up → 滚轮 → 四段 ESC），`[cam]` 初始 `yaw=0.0 pitch=0.0` 稳定、hover 正常。
 
 ---

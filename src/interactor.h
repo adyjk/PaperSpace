@@ -62,6 +62,7 @@ struct Grab {
     DirectX::XMFLOAT3 startCenter{};
     DirectX::XMFLOAT3 anchorStart{};
     DirectX::XMFLOAT3 offset{};                 // startCenter − anchor
+    DirectX::XMFLOAT3 startCamPos{};            // 按下瞬间相机位置（拖卡基准：startCenter − startCamPos）
     DirectX::XMFLOAT3 pan{};
     float             startYaw = 0.0f;
     float             startPitch = 0.0f;
