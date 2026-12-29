@@ -12,6 +12,8 @@ out/
 *.png
 *.jpg
 *.bmp
+!docs/images/*.png
+!docs/images/*.gif
 
 # editor / os
 .vs/

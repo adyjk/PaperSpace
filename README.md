@@ -1,8 +1,10 @@
 # PaperSpace
 
+![PaperSpace 场景截图：3D 空间里的窗口卡片墙与魔方主体](docs/images/scene.png)
+
 Windows 桌面窗口的「3D 游戏式窗口墙」：把本机所有真实顶层窗口用 WGC（Windows.Graphics.Capture）逐帧抓成扁平卡片，按平面网格贴在 3D 场景的一面平墙上（不弯曲、保持真实宽高比）；玩家主体是一个会自动逐层 90° 扭动的 3 阶魔方（不是整体自转）；用 FPS 式的第三人称视角在场景里走动、转头、拖卡、进卡做桌面式交互。
 
-纯 C++20 + Win32 + Direct3D 11，无第三方框架。
+纯 C++20 + Win32 + Direct3D 11，无第三方框架。MIT 协议开源。
 
 ## 构建
 
@@ -96,3 +98,9 @@ PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，
 设计史和每个 Step 的根因、实测日志（含被否决的方案：Parsec VDD、WinUI3、弯曲网页、整体自转魔方、左键点卡直接回桌面等）见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 最新交接单（2026-12-29，给接手 AI：当前状态、待修 bug 与证据、验证方式）见 [`docs/HANDOVER_2026-12-29.md`](docs/HANDOVER_2026-12-29.md)。
+
+## 反馈
+
+- 发现问题、有建议、想加功能：直接开 [Issue](https://github.com/adyjk/PaperSpace/issues)（模板不限，写清现象/期望/系统版本即可）。
+- 想直接改：欢迎提 PR，构建方法见上，改完请说明验证方式。
+- 跨虚拟桌面抓窗口、浏览器「不遮挡停渲染」的实测结论（含踩过的坑）见 [`docs/reports/2026-12-29_多桌面同时保活_第四轮.md`](docs/reports/2026-12-29_多桌面同时保活_第四轮.md) 与 [`docs/reports/2026-12-29_给TRAE宝_WGC与跨桌面抓帧.md`](docs/reports/2026-12-29_给TRAE宝_WGC与跨桌面抓帧.md)。
