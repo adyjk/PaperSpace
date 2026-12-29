@@ -54,6 +54,12 @@ struct UserSettings {
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）
+    // 浏览器窗口自动平铺（真实桌面，非场景内）：
+    // Chromium 判定窗口被别的窗口完全遮住时会停止出帧（视频暂停、页面不刷新），
+    // 场景卡片于是定格。进入/返回场景时自动把浏览器窗口铺成网格去遮挡。
+    bool autoTileBrowsers = true;
+    // 只抓/只平铺当前虚拟桌面的窗口（其它桌面的窗口用户看不见，抓进来只有冻帧卡）
+    bool onlyCurrentDesktop = true;
 
     void ResetDefaults();
 };

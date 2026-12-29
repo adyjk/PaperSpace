@@ -9,6 +9,7 @@
 #include <cwctype>
 
 #include "common.h"
+#include "desktop_tiler.h"
 
 namespace ps {
 
@@ -210,6 +211,16 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx.pid) return TRUE;
+
+    // 其它虚拟桌面的窗口：用户看不见，WGC 只能抓到一张冻帧，还会白占一条抓帧会话与一张卡片。
+    // 默认过滤（可在设置「窗口与桌面」页关掉）。
+    if (GetOnlyCurrentDesktop() && !IsWindowOnCurrentDesktop(hwnd)) {
+        static std::unordered_set<HWND> logged;
+        if (logged.insert(hwnd).second) {
+            Logf(L"[window] skip other virtual desktop hwnd=%p", hwnd);
+        }
+        return TRUE;
+    }
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)

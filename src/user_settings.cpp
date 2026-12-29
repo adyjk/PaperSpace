@@ -96,6 +96,8 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.toggleViewKey.vk == 0) s.toggleViewKey = d.toggleViewKey;
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
+    s.autoTileBrowsers = ReadInt<int>(path, L"desktop", L"tile_browsers", d.autoTileBrowsers ? 1 : 0) != 0;
+    s.onlyCurrentDesktop = ReadInt<int>(path, L"desktop", L"only_current_desktop", d.onlyCurrentDesktop ? 1 : 0) != 0;
     if (s.mouseSensDeg < 0.02f) s.mouseSensDeg = 0.02f;
     if (s.mouseSensDeg > 0.20f) s.mouseSensDeg = 0.20f;
     if (s.moveSpeed < 0.4f) s.moveSpeed = 0.4f;
@@ -148,6 +150,8 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"toggle_view_key", s.toggleViewKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
+    putInt(L"desktop", L"tile_browsers", s.autoTileBrowsers ? 1 : 0);
+    putInt(L"desktop", L"only_current_desktop", s.onlyCurrentDesktop ? 1 : 0);
     return true;
 }
 

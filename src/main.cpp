@@ -27,6 +27,7 @@
 #include "capture_pool.h"
 #include "common.h"
 #include "crosshair_input.h"
+#include "desktop_tiler.h"
 #include "entity_bridge.h"
 #include "interactor.h"
 #include "renderer.h"
@@ -828,6 +829,16 @@ void StartKeyCapture(int action);
 void CancelKeyCapture(const wchar_t* why);
 void PollKeyCapture();
 
+// 自动平铺浏览器窗口（真实桌面）：只在场景重新出现时做，避免用户摆好窗口后被反复打乱。
+void AutoTileBrowsersIfEnabled(const wchar_t* why) {
+    if (!g_settings.autoTileBrowsers) {
+        Logf(L"[tile] auto skipped (auto_tile_browsers=0) why=%ls", why ? why : L"");
+        return;
+    }
+    const TileReport r = TileBrowserWindows(g_shell);
+    Logf(L"[tile] auto(%ls) -> %ls", why ? why : L"", r.message.c_str());
+}
+
 void ToggleShell() {
     // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
     // 壳一隐藏就变成用户看到的“浮窗”。
@@ -844,6 +855,8 @@ void ToggleShell() {
         BringShellFront();
         g_input.Capture(g_shell);
         g_prevLButton = true;   // 避免拉起瞬间的残留按键被当成点击
+        // 回到场景：桌面上的浏览器窗口先铺开，避免它们互相遮挡（被完全盖住的浏览器会停止出帧）
+        AutoTileBrowsersIfEnabled(L"toggle_show");
         LogModeSwitch(wasShown ? L"3D" : L"hidden", L"3D", L"toggle_show");
     } else {
         g_input.Release();
@@ -1787,6 +1800,7 @@ enum : int {
     kSetSensMinus = 30, kSetSensPlus = 31, kSetSpeedMinus = 32, kSetSpeedPlus = 33,
     kSetRaySpeedMinus = 34, kSetRaySpeedPlus = 35, kSetRaySmoothMinus = 36, kSetRaySmoothPlus = 37,
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42, kSetResetKeys = 43,
+    kSetAutoTile = 44, kSetTileNow = 45, kSetOnlyCurrentDesk = 46,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
     kSetKeyBase = 60,   // 60..71 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角 改绑
 };
@@ -2039,6 +2053,12 @@ void RebuildSettingsSrv() {
                 bx += bw + gap;
             }
         }
+        {
+            const int y = drawRowBg(4);
+            drawRowLabels(y, L"只抓当前虚拟桌面", L"关闭后会把其它虚拟桌面的窗口也抓进场景；那些窗口用户看不见，只会得到一张冻帧卡，还白占一条抓帧会话");
+            drawToggle(y, kSetOnlyCurrentDesk, g_settings.onlyCurrentDesktop);
+            addHit(rowX, y, rowW, rowH, kSetOnlyCurrentDesk);
+        }
     } else if (g_settingsTab == 1) {
         auto addStepperHits = [&](int y, int minusId, int plusId) {
             const int bw = 48, bh = 44, by = y + (rowH - bh) / 2;
@@ -2147,6 +2167,17 @@ void RebuildSettingsSrv() {
             const int y = drawRowBg(2);
             drawRowLabels(y, L"立即修复窗口层级", L"立刻把 PaperSpace 临时置顶过的窗口恢复原层级，并清理残留的异常置顶");
             drawAction(y, kSetFixWindows, L"立即修复窗口层级");
+        }
+        {
+            const int y = drawRowBg(3);
+            drawRowLabels(y, L"自动平铺浏览器窗口", L"进入/返回场景时，把浏览器窗口在真实桌面上铺成网格，互不遮挡（被完全盖住的浏览器会停止出帧，卡片定格）");
+            drawToggle(y, kSetAutoTile, g_settings.autoTileBrowsers);
+            addHit(rowX, y, rowW, rowH, kSetAutoTile);
+        }
+        {
+            const int y = drawRowBg(4);
+            drawRowLabels(y, L"立刻平铺浏览器窗口", L"只动浏览器（Edge / Chrome / 夸克 / Firefox 等），其它应用不碰；按主屏工作区网格排列");
+            drawAction(y, kSetTileNow, L"立刻平铺浏览器");
         }
     } else {
         {
@@ -2426,6 +2457,22 @@ void ApplySettingsAction(int id) {
         saveAndToast(L"");
         break;
     }
+    case kSetAutoTile:
+        g_settings.autoTileBrowsers = !g_settings.autoTileBrowsers;
+        saveAndToast(g_settings.autoTileBrowsers ? L"已开启：返回场景时自动平铺浏览器窗口"
+                                                 : L"已关闭自动平铺（卡片可能因窗口互相遮挡而定格）");
+        break;
+    case kSetOnlyCurrentDesk:
+        g_settings.onlyCurrentDesktop = !g_settings.onlyCurrentDesktop;
+        ps::SetOnlyCurrentDesktop(g_settings.onlyCurrentDesktop);
+        saveAndToast(g_settings.onlyCurrentDesktop ? L"只抓当前虚拟桌面" : L"会抓取所有虚拟桌面的窗口");
+        break;
+    case kSetTileNow: {
+        const TileReport r = TileBrowserWindows(g_shell);
+        Logf(L"[settings] manual tile -> %ls", r.message.c_str());
+        ShowSettingsToast(r.message);
+        break;
+    }
     case kSetResetLayout:
         g_scene.ResetLayout();
         Logf(L"[settings] reset card layout");
@@ -2559,6 +2606,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 上次异常退出（强杀/崩溃）遗留的临时置顶窗口恢复原层级；用户设置自动加载
     RecoverStaleTopmostAtStartup();
     LoadUserSettings(g_settings);
+    ps::SetOnlyCurrentDesktop(g_settings.onlyCurrentDesktop);
     g_firstPerson = g_settings.firstPerson;
     Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls confineKey=%ls enterKey=%ls resetKey=%ls viewKey=%ls",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
@@ -2648,6 +2696,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     WindowWatcher watcher(g_shell);
+    // 先铺开浏览器窗口，再第一次枚举：卡片拿到的就是平铺后的矩形与真实 Z 序
+    AutoTileBrowsersIfEnabled(L"startup");
     std::vector<WindowInfo> windows = watcher.Snapshot();
     g_scene.Sync(windows);
     pool.Sync(windows);
@@ -2737,6 +2787,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     auto nowTicks = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return static_cast<int64_t>(t.QuadPart); };
     int64_t lastFrame = nowTicks();
     int64_t lastSnapshot = lastFrame;
+    int64_t lastDesktopFollow = lastFrame;
     int64_t lastStats = lastFrame;
     int64_t lastCamLog = lastFrame;
 
@@ -2768,6 +2819,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         lastFrame = now;
         if (dt > 0.05f) dt = 0.05f;
         if (dt < 0.0f) dt = 0.0f;
+
+        // 用户切了虚拟桌面 → 把壳搬到新桌面，场景不会"留在旧桌面里看不见"
+        if (now - lastDesktopFollow >= freq.QuadPart * 3 / 2) {
+            lastDesktopFollow = now;
+            if (g_shell) ps::FollowCurrentDesktop(g_shell);
+        }
 
         if (now - lastSnapshot >= freq.QuadPart / 8) {
             g_loopPhase.store(2);   // snapshot

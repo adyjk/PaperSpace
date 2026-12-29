@@ -13,6 +13,7 @@ add_executable(PaperSpace WIN32
     src/main.cpp
     src/renderer.cpp
     src/window_watcher.cpp
+    src/desktop_tiler.cpp
     src/capture_pool.cpp
     src/scene_graph.cpp
     src/crosshair_input.cpp
