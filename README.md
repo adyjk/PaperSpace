@@ -8,16 +8,17 @@ Windows 桌面窗口的「3D 游戏式窗口墙」：把本机所有真实顶层
 
 ## 构建
 
-环境：Windows 11 + Visual Studio Build Tools（MSVC，C++20）+ Windows SDK 10.0.26100 + CMake ≥ 3.24。
+环境：Windows 11 + Visual Studio（Build Tools 即可，MSVC，C++20）+ Windows 10/11 SDK + CMake ≥ 3.24。CMake 不在 PATH 时，可用 Visual Studio 安装目录下的 `cmake.exe`（在 Visual Studio Installer 里勾选 CMake 组件）。本机用 VS 18 Build Tools（18.12.12412.261）+ Windows SDK 10.0.26100.0 验证。
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake -S . -B build -A x64
 cmake --build build --config Release
 # 产物：build/Release/PaperSpace.exe，日志写在 exe 同目录 paperspace.log
 ```
 
-- `CMakeLists.txt` 里 `PS_WINSDK_INC` 写死了本机 SDK 路径，别的机器按自己的 `Windows Kits\10\Include\<版本>` 改一下。
-- 链接：`d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 imm32 windowsapp`。
+- `cmake -S . -B build -A x64` 会自动选用本机已装的 Visual Studio 生成器，不用写死版本；装了多个版本时可加 `-G "Visual Studio 17 2022"` 或 `-G "Visual Studio 18 2026"`（生成器名以 `cmake --help` 为准）。
+- Windows SDK 自动探测（读 `WindowsSdkDir` 环境变量，或扫描 `Windows Kits\10\Include` 下版本最高的那个）。需要指定时：`cmake -S . -B build -A x64 -DPS_WINSDK_INC="C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0"`。
+- 链接：`d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 imm32 windowsapp ws2_32 ole32 windowscodecs`。
 - C++/WinRT 投影头直接用 Windows SDK 自带的 `cppwinrt/winrt/*.h`。
 
 ## 操作
