@@ -91,3 +91,5 @@ PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，
 ## 文档
 
 设计史和每个 Step 的根因、实测日志（含被否决的方案：Parsec VDD、WinUI3、弯曲网页、整体自转魔方、左键点卡直接回桌面等）见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
+最新交接单（2026-12-29，给接手 AI：当前状态、待修 bug 与证据、验证方式）见 [`docs/HANDOVER_2026-12-29.md`](docs/HANDOVER_2026-12-29.md)。
