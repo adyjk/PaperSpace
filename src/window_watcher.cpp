@@ -140,6 +140,7 @@ struct EnumCtx {
     RECT                     primary{};
     bool                     d3dFullscreenNow = false;
     HWND                     foreground = nullptr;
+    bool                     otherDesktop = false;   // 当前枚举到的窗口是否在别的虚拟桌面
     std::vector<WindowInfo>* out = nullptr;
 };
 
@@ -185,6 +186,7 @@ void ClassifyAndPushMain(EnumCtx& ctx, HWND hwnd, const std::wstring& title) {
     wi.frame = frame;
     wi.kind = kind;
     wi.capturable = (kind == WindowKind::Normal);
+    wi.otherDesktop = ctx.otherDesktop;
     ctx.out->push_back(std::move(wi));
 }
 
@@ -200,6 +202,7 @@ void PushPopup(EnumCtx& ctx, HWND hwnd, const RECT& frame, std::wstring title, H
     wi.parentHwnd = parent;
     wi.groupKey = groupKey ? groupKey : hwnd;
     wi.systemOverlay = systemOverlay;
+    wi.otherDesktop = ctx.otherDesktop;
     ctx.out->push_back(std::move(wi));
 }
 
@@ -212,18 +215,21 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx.pid) return TRUE;
 
-    // 其它虚拟桌面的窗口：用户看不见，WGC 只能抓到一张冻帧，还会白占一条抓帧会话与一张卡片。
-    // 默认过滤（可在设置「窗口与桌面」页关掉）。
-    if (GetOnlyCurrentDesktop() && !IsWindowOnCurrentDesktop(hwnd)) {
+    // 其它虚拟桌面的窗口：DWM 里是 cloaked 的，WGC 拿不到活帧，但 **PrintWindow 仍能拿到画面**（实测非全黑）。
+    // 所以默认不再整窗丢弃，而是标记 otherDesktop，由 CapturePool 走 GDI 静态抓帧分支（约 2 s 一次）。
+    // 关掉「只抓当前桌面」时，这些窗口按本桌面普通窗口处理。
+    const bool otherDesktop = GetOnlyCurrentDesktop() && !IsWindowOnCurrentDesktop(hwnd);
+    if (otherDesktop) {
         static std::unordered_set<HWND> logged;
         if (logged.insert(hwnd).second) {
-            Logf(L"[window] skip other virtual desktop hwnd=%p", hwnd);
+            Logf(L"[window] other virtual desktop (static card) hwnd=%p", hwnd);
         }
-        return TRUE;
     }
+    ctx.otherDesktop = otherDesktop;
 
     DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
+    if (!otherDesktop && SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0)
         return TRUE;
 
     wchar_t cls[128] = {};

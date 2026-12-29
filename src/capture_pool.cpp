@@ -51,6 +51,15 @@ struct Entry {
     ComPtr<ID3D11Texture2D>          frozenTex;
     ComPtr<ID3D11ShaderResourceView> frozenSrv;
 
+    // 其它虚拟桌面（cloaked）窗口没有 WGC 活帧，改用 PrintWindow 定时抓一张静态图。
+    // 实测（2026-12-29）：PrintWindow(PW_RENDERFULLCONTENT) 对 cloaked 的 Edge/夸克窗口能拿到真实画面
+    // （平均亮度 166~241、标准差 39~105），但两帧完全相同 —— 真正的"静态卡"，不是活帧。
+    bool                             gdiStatic = false;
+    ComPtr<ID3D11Texture2D>          gdiTex;
+    ComPtr<ID3D11ShaderResourceView> gdiSrv;
+    UINT                             gdiW = 0, gdiH = 0;
+    ULONGLONG                        gdiNextMs = 0;
+
     // 以下由 mtx 保护
     mutable std::mutex               mtx;
     ComPtr<ID3D11Texture2D>          srvTex;   // 当前展示帧对应的纹理（持引用，保证指针有效）
@@ -270,6 +279,75 @@ void StopEntry(const std::shared_ptr<Entry>& e) {
 
 }  // namespace
 
+// 其它虚拟桌面（cloaked）窗口的静态抓帧：PrintWindow 到 DIB，再 UpdateSubresource 进纹理。
+// 只在主线程按 2 s 一次的节奏调用；PrintWindow 会阻塞到目标窗口响应，所以外面按窗口错峰。
+bool GdiGrabEntry(Entry& e, ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (!dev || !ctx || !e.hwnd) return false;
+    RECT r{};
+    if (!GetWindowRect(e.hwnd, &r)) return false;
+    const UINT w = static_cast<UINT>(std::max<LONG>(32, r.right - r.left));
+    const UINT h = static_cast<UINT>(std::max<LONG>(24, r.bottom - r.top));
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = static_cast<LONG>(w);
+    bi.bmiHeader.biHeight = -static_cast<LONG>(h);   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC mem = CreateCompatibleDC(screen);
+    HGDIOBJ oldSel = nullptr;
+    bool printed = false;
+    if (dib && mem && bits) {
+        oldSel = SelectObject(mem, dib);
+        printed = PrintWindow(e.hwnd, mem, 2 /*PW_RENDERFULLCONTENT*/) != FALSE;
+    }
+
+    bool ok = false;
+    if (printed && bits) {
+        if (!e.gdiTex || e.gdiW != w || e.gdiH != h) {
+            e.gdiSrv.Reset();
+            e.gdiTex.Reset();
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = w;
+            d.Height = h;
+            d.MipLevels = 1;
+            d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.Usage = D3D11_USAGE_DEFAULT;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &e.gdiTex)) &&
+                SUCCEEDED(dev->CreateShaderResourceView(e.gdiTex.Get(), nullptr, &e.gdiSrv))) {
+                e.gdiW = w;
+                e.gdiH = h;
+            }
+        }
+        if (e.gdiTex && e.gdiSrv) {
+            ctx->UpdateSubresource(e.gdiTex.Get(), 0, nullptr, bits, w * 4, 0);
+            e.srv = e.gdiSrv;
+            e.width = w;
+            e.height = h;
+            e.frames++;
+            LARGE_INTEGER qpc;
+            QueryPerformanceCounter(&qpc);
+            e.lastFrameQpc = static_cast<uint64_t>(qpc.QuadPart);
+            ok = true;
+        }
+    }
+
+    if (oldSel) SelectObject(mem, oldSel);
+    if (mem) DeleteDC(mem);
+    if (dib) DeleteObject(dib);
+    ReleaseDC(nullptr, screen);
+    return ok;
+}
+
 struct CapturePool::Impl {
     ID3D11Device*          device = nullptr;   // 非拥有
     ID3D11DeviceContext*   context = nullptr;  // 非拥有
@@ -301,7 +379,7 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
 
     std::set<HWND> wanted;
     for (const auto& w : windows) {
-        if (w.capturable) wanted.insert(w.hwnd);
+        if (w.capturable || w.otherDesktop) wanted.insert(w.hwnd);
     }
 
     // 关闭已消失 / 不再可抓的会话
@@ -323,9 +401,28 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
 
     // 新窗口开会话
     for (const auto& w : windows) {
-        if (!w.capturable) continue;
-        if (impl_->entries.count(w.hwnd)) {
-            impl_->entries[w.hwnd]->title = w.title;
+        if (!w.capturable && !w.otherDesktop) continue;
+        auto exist = impl_->entries.find(w.hwnd);
+        if (exist != impl_->entries.end()) {
+            exist->second->title = w.title;
+            // 窗口在两个虚拟桌面之间来回搬过：抓帧方式要跟着换（WGC 活帧 <-> GDI 静态）
+            if (exist->second->gdiStatic == w.otherDesktop) continue;
+            Logf(L"[capture] hwnd=%p mode switch gdi=%d -> %d", w.hwnd, exist->second->gdiStatic ? 1 : 0,
+                 w.otherDesktop ? 1 : 0);
+            StopEntry(exist->second);
+            impl_->entries.erase(exist);
+        }
+        if (w.otherDesktop) {
+            // 别的虚拟桌面：WGC 没有活帧，走 GDI 静态抓帧（约 2 s 一张）
+            auto e = std::make_shared<Entry>();
+            e->hwnd = w.hwnd;
+            e->title = w.title;
+            e->d3dDevice = impl_->device;
+            e->gdiStatic = true;
+            e->gdiNextMs = 0;   // 下一帧 Tick 立刻抓第一张
+            Logf(L"[capture] gdi-static hwnd=%p \"%ls\" (other virtual desktop)", w.hwnd,
+                 w.title.substr(0, 30).c_str());
+            impl_->entries[w.hwnd] = std::move(e);
             continue;
         }
         auto e = StartEntry(w.hwnd, w.title, impl_->device, impl_->winrtDevice, w.isPopup);
@@ -339,6 +436,23 @@ void CapturePool::Tick() {
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
     for (auto& [hwnd, e] : impl_->entries) {
+        // 别的虚拟桌面的静态卡：每 2 s 用 PrintWindow 刷新一张
+        if (e->gdiStatic) {
+            std::lock_guard<std::mutex> lock(e->mtx);
+            const ULONGLONG nowMs = GetTickCount64();
+            if (nowMs < e->gdiNextMs) continue;
+            e->gdiNextMs = nowMs + 2000;
+            if (!GdiGrabEntry(*e, impl_->device, impl_->context)) {
+                if (!e->failed) {
+                    e->failed = true;
+                    e->failedAtMs = nowMs;
+                    Logf(L"[capture] gdi-static grab failed hwnd=%p \"%ls\"", hwnd, e->title.c_str());
+                }
+            } else {
+                e->failed = false;
+            }
+            continue;
+        }
         // pendingSize 只在主线程（本函数）和回调线程里改，回调里改的时候持 mtx；这里先无锁粗读，再锁内复核
         std::lock_guard<std::mutex> lock(e->mtx);
         // 弹层静图已抓到：关掉 WGC 会话和帧池，只留冻结纹理，之后零开销
