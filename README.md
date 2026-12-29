@@ -31,9 +31,12 @@ cmake --build build --config Release
 | Ctrl+滚轮（指针模式） | 缩放光标下的卡片（×1.1^steps，夹 [0.30, 6.0]） |
 | 滚轮（3D 模式） | 缩放视野（×0.92^steps） |
 | R | 重置位置/视角 |
+| Alt+R | 截图：**默认截 PaperSpace 场景画面**（`scene_*.png`，3D 场景与指针模式都一样），同时进剪贴板 |
 | ESC | 四段式：指针模式 → 3D 准星 → 桌面逻辑（壳隐藏，进程常驻）→ 退出程序 |
 | Ctrl+Alt+Space | 随时显隐 3D 壳（全局热键） |
 | 再次双击 exe | 不会静默退出：通过 `WM_APP+1` 把已在跑（哪怕藏在桌面逻辑里）的实例叫回前台 |
+
+截图落在 `C:\Users\Administrator\Pictures\PaperSpace\`，文件名前缀就是截图范围：`scene_*`（PaperSpace 场景画面，默认）、`desktop_*`（全屏真实桌面，排除 3D 壳）、`window_<窗口标题>_*`（射线指针目标窗口的原始分辨率）。后两种必须在设置页「截图键截什么」里显式选择；目标窗口模式在 3D 场景内（还没有射线目标）会自动退回场景画面。设置项为 `%LOCALAPPDATA%\PaperSpace\settings.ini` 的 `screenshot_mode`：`0`/`1`=场景画面、`2`=目标窗口、`3`=全屏桌面。
 
 ## 结构
 

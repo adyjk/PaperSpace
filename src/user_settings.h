@@ -23,7 +23,13 @@ struct UserSettings {
     bool showCrosshair = true;     // 3D 中心准星
     bool showRayBeam = true;       // 射线模式光束
     bool showHoverBorder = true;   // 悬停卡片蓝色描边
-    int screenshotMode = 0;        // F12 截图范围：0=全屏桌面(排除 3D 壳)，1=场景画面(壳 backbuffer)，2=目标窗口(射线目标原始分辨率)
+    // 截图键截什么（min 0 / max 3）：
+    //   0 = 场景画面（默认）：3D 场景与射线指针模式都截 PaperSpace 的壳 backbuffer
+    //   1 = 场景画面（旧版取值，读取时归一化为 0）
+    //   2 = 目标窗口：仅射线指针模式且有聚焦目标时截该窗口原始分辨率，否则退回场景画面
+    //   3 = 全屏桌面：真实桌面（排除 3D 壳），必须在设置里显式选择
+    // 语义调整原因：旧版 0 是「全屏桌面」，用户在场景里按截图键会截到桌面（见 docs/reports 2026-12-29 报告）。
+    int screenshotMode = 0;
     // 操控手感
     bool firstPerson = false;      // 第一人称（关闭 = 第三人称魔方主体）
     float mouseSensDeg = 0.06f;    // 度 / 物理像素

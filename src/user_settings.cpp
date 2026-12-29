@@ -68,8 +68,9 @@ bool LoadUserSettings(UserSettings& s) {
     s.showRayBeam = ReadInt<int>(path, L"display", L"show_ray_beam", d.showRayBeam ? 1 : 0) != 0;
     s.showHoverBorder = ReadInt<int>(path, L"display", L"show_hover_border", d.showHoverBorder ? 1 : 0) != 0;
     s.screenshotMode = ReadInt<int>(path, L"display", L"screenshot_mode", d.screenshotMode);
+    if (s.screenshotMode == 1) s.screenshotMode = 0;   // 旧版 1 = 场景画面，与新的 0 合并
     if (s.screenshotMode < 0) s.screenshotMode = 0;
-    if (s.screenshotMode > 2) s.screenshotMode = 2;
+    if (s.screenshotMode > 3) s.screenshotMode = 3;
     s.firstPerson = ReadInt<int>(path, L"control", L"first_person", d.firstPerson ? 1 : 0) != 0;
     s.mouseSensDeg = ReadFloat(path, L"control", L"mouse_sens_deg", d.mouseSensDeg);
     s.moveSpeed = ReadFloat(path, L"control", L"move_speed", d.moveSpeed);
@@ -126,7 +127,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putInt(L"display", L"show_ray_beam", s.showRayBeam ? 1 : 0);
     putInt(L"display", L"show_hover_border", s.showHoverBorder ? 1 : 0);
     WritePrivateProfileStringW(L"display", L"screenshot_mode",
-                               s.screenshotMode == 0 ? L"0" : (s.screenshotMode == 1 ? L"1" : L"2"),
+                               s.screenshotMode == 3 ? L"3" : (s.screenshotMode == 2 ? L"2" : L"0"),
                                path.c_str());
     putInt(L"control", L"first_person", s.firstPerson ? 1 : 0);
     putFloat(L"control", L"mouse_sens_deg", s.mouseSensDeg);

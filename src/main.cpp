@@ -2020,14 +2020,15 @@ void RebuildSettingsSrv() {
         }
         {
             const int y = drawRowBg(3);
-            drawRowLabels(y, L"操作模式截图", L"3D 场景内按截图键固定截场景画面；进入卡片操作后按此设置：全屏桌面=真实桌面(含菜单/剪贴板，排除3D壳)；场景画面=PaperSpace画面；目标窗口=射线聚焦窗口");
-            const wchar_t* opts[3] = {L"全屏桌面", L"场景画面", L"目标窗口"};
-            const int ids[3] = {kSetShotFull, kSetShotScene, kSetShotWindow};
+            drawRowLabels(y, L"截图键截什么", L"默认截 PaperSpace 场景画面（3D 场景与指针模式一致）；全屏桌面=真实桌面(含菜单/剪贴板，排除3D壳)、目标窗口=射线聚焦窗口的原始分辨率，都需要在这里显式选择");
+            const wchar_t* opts[3] = {L"场景画面", L"全屏桌面", L"目标窗口"};
+            const int ids[3] = {kSetShotScene, kSetShotFull, kSetShotWindow};
+            const int vals[3] = {0, 3, 2};
             const int bw = 104, bh = 42, gap = 8;
             const int by = y + (rowH - bh) / 2;
             int bx = controlRight - (bw * 3 + gap * 2);
             for (int i = 0; i < 3; ++i) {
-                const bool active = (g_settings.screenshotMode == i);
+                const bool active = (g_settings.screenshotMode == vals[i]);
                 const bool hov = hovered(ids[i]);
                 roundRect(bx, by, bw, bh, 10,
                           active ? RGB(24, 78, 108) : (hov ? RGB(44, 62, 88) : RGB(31, 43, 62)),
@@ -2386,9 +2387,9 @@ void ApplySettingsAction(int id) {
     case kSetShotFull:
     case kSetShotScene:
     case kSetShotWindow:
-        g_settings.screenshotMode = (id == kSetShotFull) ? 0 : (id == kSetShotScene ? 1 : 2);
-        saveAndToast(g_settings.screenshotMode == 0 ? L"截图键：全屏桌面" :
-                     (g_settings.screenshotMode == 1 ? L"截图键：场景画面" : L"截图键：目标窗口"));
+        g_settings.screenshotMode = (id == kSetShotFull) ? 3 : (id == kSetShotWindow ? 2 : 0);
+        saveAndToast(g_settings.screenshotMode == 3 ? L"截图键：全屏桌面" :
+                     (g_settings.screenshotMode == 2 ? L"截图键：目标窗口" : L"截图键：场景画面"));
         break;
     case kSetFirstPerson:
         g_settings.firstPerson = !g_settings.firstPerson;
@@ -2866,7 +2867,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             continue;
         }
 
-        // 截图键（默认 F12，可改绑组合键）：3D 场景截场景画面；操作模式按设置截全屏桌面/场景画面/目标窗口
+        // 截图键（默认 F12，可改绑组合键）：默认截 PaperSpace 场景画面；
+        // 全屏桌面 / 目标窗口只按设置里的显式选择走（screenshot_mode = 3 / 2）
         bool wantSceneShot = false;
         bool wantFullShot = false;
         {
@@ -2880,31 +2882,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 shotTriggered = shotEdge;
             }
             if (shotTriggered && !g_selfTest) {
-                if (g_mode == InputMode::Scene) {
-                    // 3D 场景内截图键固定截 PaperSpace 场景画面，不再走桌面截图设置。
-                    wantSceneShot = true;
-                } else {
-                    const int mode = g_settings.screenshotMode;
-                    if (mode == 2) {
-                        if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
-                            std::vector<BYTE> bgra;
-                            UINT sw = 0, sh = 0;
-                            if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
-                                wchar_t title[256]{};
-                                GetWindowTextW(g_rayTarget, title, 256);
-                                SaveScreenshot(g_shell, L"window_" + SafeFilenamePart(title), bgra, sw, sh);
-                            } else {
-                                Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
-                            }
+                const int mode = g_settings.screenshotMode;
+                if (mode == 2) {
+                    if (g_mode == InputMode::RayPointer && g_rayTarget && IsWindow(g_rayTarget)) {
+                        std::vector<BYTE> bgra;
+                        UINT sw = 0, sh = 0;
+                        if (pool.CaptureLatestBgra(g_rayTarget, bgra, sw, sh)) {
+                            wchar_t title[256]{};
+                            GetWindowTextW(g_rayTarget, title, 256);
+                            SaveScreenshot(g_shell, L"window_" + SafeFilenamePart(title), bgra, sw, sh);
                         } else {
-                            Logf(L"[shot] screenshot mode=target_window outside ray mode -> fallback scene");
-                            wantSceneShot = true;
+                            Logf(L"[shot] window capture failed hwnd=%p", g_rayTarget);
                         }
-                    } else if (mode == 1) {
-                        wantSceneShot = true;
                     } else {
-                        wantFullShot = true;
+                        Logf(L"[shot] screenshot mode=target_window without ray target -> fallback scene");
+                        wantSceneShot = true;
                     }
+                } else if (mode == 3) {
+                    wantFullShot = true;
+                } else {
+                    wantSceneShot = true;
                 }
             }
         }
