@@ -59,6 +59,12 @@ struct Entry {
     ComPtr<ID3D11ShaderResourceView> gdiSrv;
     UINT                             gdiW = 0, gdiH = 0;
     ULONGLONG                        gdiNextMs = 0;
+    // 其它虚拟桌面的窗口先试 WGC：如果浏览器启动时关了 Windows 遮挡检测
+    // （Chromium --disable-features=CalculateNativeWinOcclusion），cloaked 状态下照样出帧，
+    // 就能拿到活帧；到 deadline 还是一帧没有，才降级成 GDI 静态。
+    bool                             otherDesktopTry = false;
+    bool                             gdiGrabInFlight = false;   // 已把抓帧请求丢给工作线程
+    uint64_t                         framesAtStart = 0;         // 建会话时的帧数（判断"真在出帧"还是只闪了一帧）
 
     // 以下由 mtx 保护
     mutable std::mutex               mtx;
@@ -279,14 +285,15 @@ void StopEntry(const std::shared_ptr<Entry>& e) {
 
 }  // namespace
 
-// 其它虚拟桌面（cloaked）窗口的静态抓帧：PrintWindow 到 DIB，再 UpdateSubresource 进纹理。
-// 只在主线程按 2 s 一次的节奏调用；PrintWindow 会阻塞到目标窗口响应，所以外面按窗口错峰。
-bool GdiGrabEntry(Entry& e, ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    if (!dev || !ctx || !e.hwnd) return false;
+// 其它虚拟桌面（cloaked）窗口的静态抓帧，分两步：
+//   1) PrintWindowToBgra —— 纯 GDI，**放在工作线程**跑（PrintWindow 会阻塞到目标窗口响应，
+//      实测在 Steam / 资源管理器这种窗口上能卡住主线程几秒，主循环直接 LOOP_STALL）。
+//   2) GdiUpload —— 主线程把拿到的像素 UpdateSubresource 进纹理（很便宜）。
+bool PrintWindowToBgra(HWND hwnd, std::vector<BYTE>& out, UINT& w, UINT& h) {
     RECT r{};
-    if (!GetWindowRect(e.hwnd, &r)) return false;
-    const UINT w = static_cast<UINT>(std::max<LONG>(32, r.right - r.left));
-    const UINT h = static_cast<UINT>(std::max<LONG>(24, r.bottom - r.top));
+    if (!hwnd || !GetWindowRect(hwnd, &r)) return false;
+    w = static_cast<UINT>(std::max<LONG>(32, r.right - r.left));
+    h = static_cast<UINT>(std::max<LONG>(24, r.bottom - r.top));
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -305,54 +312,60 @@ bool GdiGrabEntry(Entry& e, ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     bool printed = false;
     if (dib && mem && bits) {
         oldSel = SelectObject(mem, dib);
-        printed = PrintWindow(e.hwnd, mem, 2 /*PW_RENDERFULLCONTENT*/) != FALSE;
+        printed = PrintWindow(hwnd, mem, 2 /*PW_RENDERFULLCONTENT*/) != FALSE;
     }
-
-    bool ok = false;
-    if (printed && bits) {
-        if (!e.gdiTex || e.gdiW != w || e.gdiH != h) {
-            e.gdiSrv.Reset();
-            e.gdiTex.Reset();
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width = w;
-            d.Height = h;
-            d.MipLevels = 1;
-            d.ArraySize = 1;
-            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            d.SampleDesc.Count = 1;
-            d.Usage = D3D11_USAGE_DEFAULT;
-            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &e.gdiTex)) &&
-                SUCCEEDED(dev->CreateShaderResourceView(e.gdiTex.Get(), nullptr, &e.gdiSrv))) {
-                e.gdiW = w;
-                e.gdiH = h;
-            }
-        }
-        if (e.gdiTex && e.gdiSrv) {
-            ctx->UpdateSubresource(e.gdiTex.Get(), 0, nullptr, bits, w * 4, 0);
-            e.srv = e.gdiSrv;
-            e.width = w;
-            e.height = h;
-            e.frames++;
-            LARGE_INTEGER qpc;
-            QueryPerformanceCounter(&qpc);
-            e.lastFrameQpc = static_cast<uint64_t>(qpc.QuadPart);
-            ok = true;
-        }
-    }
+    if (printed && bits) out.assign(static_cast<BYTE*>(bits), static_cast<BYTE*>(bits) + w * h * 4);
 
     if (oldSel) SelectObject(mem, oldSel);
     if (mem) DeleteDC(mem);
     if (dib) DeleteObject(dib);
     ReleaseDC(nullptr, screen);
-    return ok;
+    return printed;
 }
 
+bool GdiUpload(Entry& e, ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::vector<BYTE>& buf, UINT w, UINT h) {
+    if (!dev || !ctx || buf.size() < static_cast<size_t>(w) * h * 4) return false;
+    if (!e.gdiTex || e.gdiW != w || e.gdiH != h) {
+        e.gdiSrv.Reset();
+        e.gdiTex.Reset();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = w;
+        d.Height = h;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &e.gdiTex)) ||
+            FAILED(dev->CreateShaderResourceView(e.gdiTex.Get(), nullptr, &e.gdiSrv)))
+            return false;
+        e.gdiW = w;
+        e.gdiH = h;
+    }
+    ctx->UpdateSubresource(e.gdiTex.Get(), 0, nullptr, buf.data(), w * 4, 0);
+    e.srv = e.gdiSrv;
+    e.width = w;
+    e.height = h;
+    e.frames++;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    e.lastFrameQpc = static_cast<uint64_t>(qpc.QuadPart);
+    return true;
+}
 struct CapturePool::Impl {
     ID3D11Device*          device = nullptr;   // 非拥有
     ID3D11DeviceContext*   context = nullptr;  // 非拥有
     WGD3D::IDirect3DDevice winrtDevice{nullptr};
     std::map<HWND, std::shared_ptr<Entry>> entries;
+
+    // PrintWindow 抓帧工作线程（PrintWindow 会阻塞到目标窗口响应，绝不能跑在主循环上）
+    std::mutex                             grabMx;
+    std::vector<HWND>                      grabQueue;
+    std::map<HWND, std::vector<BYTE>>       grabDone;
+    std::map<HWND, std::pair<UINT, UINT>>   grabDoneSize;
+    std::atomic<bool>                      grabStop{false};
+    std::thread                            grabThread;
 };
 
 CapturePool::CapturePool() : impl_(std::make_unique<Impl>()) {}
@@ -371,6 +384,33 @@ bool CapturePool::Init(ID3D11Device* device, ID3D11DeviceContext* context) {
         return false;
     }
     impl_->winrtDevice = insp.as<WGD3D::IDirect3DDevice>();
+
+    // GDI 静态抓帧工作线程：一次只做一个 PrintWindow，结果放 grabDone 等主线程取
+    impl_->grabThread = std::thread([impl = impl_.get()] {
+        while (!impl->grabStop.load()) {
+            HWND h = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(impl->grabMx);
+                if (!impl->grabQueue.empty()) {
+                    h = impl->grabQueue.front();
+                    impl->grabQueue.erase(impl->grabQueue.begin());
+                }
+            }
+            if (!h) {
+                Sleep(20);
+                continue;
+            }
+            if (!IsWindow(h)) continue;
+            std::vector<BYTE> px;
+            UINT w = 0, hh = 0;
+            if (PrintWindowToBgra(h, px, w, hh)) {
+                std::lock_guard<std::mutex> lk(impl->grabMx);
+                impl->grabDone[h] = std::move(px);
+                impl->grabDoneSize[h] = std::make_pair(w, hh);
+            }
+        }
+    });
+
     return impl_->winrtDevice != nullptr;
 }
 
@@ -405,23 +445,27 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
         auto exist = impl_->entries.find(w.hwnd);
         if (exist != impl_->entries.end()) {
             exist->second->title = w.title;
-            // 窗口在两个虚拟桌面之间来回搬过：抓帧方式要跟着换（WGC 活帧 <-> GDI 静态）
-            if (exist->second->gdiStatic == w.otherDesktop) continue;
-            Logf(L"[capture] hwnd=%p mode switch gdi=%d -> %d", w.hwnd, exist->second->gdiStatic ? 1 : 0,
-                 w.otherDesktop ? 1 : 0);
+            // 只有"已降级成 GDI 静态"的条目遇到窗口回到本桌面时才需要重建回 WGC；
+            // 还在试 WGC 的条目不用来回换（否则每次扫描都会重启会话）。
+            if (!exist->second->gdiStatic || w.otherDesktop) {
+                if (w.otherDesktop) exist->second->otherDesktopTry = true;
+                continue;
+            }
+            Logf(L"[capture] hwnd=%p back on current desktop, rebuild as WGC", w.hwnd);
             StopEntry(exist->second);
             impl_->entries.erase(exist);
         }
         if (w.otherDesktop) {
-            // 别的虚拟桌面：WGC 没有活帧，走 GDI 静态抓帧（约 2 s 一张）
-            auto e = std::make_shared<Entry>();
-            e->hwnd = w.hwnd;
-            e->title = w.title;
-            e->d3dDevice = impl_->device;
-            e->gdiStatic = true;
-            e->gdiNextMs = 0;   // 下一帧 Tick 立刻抓第一张
-            Logf(L"[capture] gdi-static hwnd=%p \"%ls\" (other virtual desktop)", w.hwnd,
-                 w.title.substr(0, 30).c_str());
+            // 别的虚拟桌面：先照常开 WGC 试 4 s（浏览器若关掉了遮挡检测，cloaked 也能出活帧）；
+            // 一帧没有再由 Tick() 降级成 GDI 静态抓帧。
+            auto e = StartEntry(w.hwnd, w.title, impl_->device, impl_->winrtDevice, w.isPopup);
+            e->otherDesktopTry = true;
+            e->gdiNextMs = GetTickCount64() + 4000;   // 降级 deadline
+            {
+                std::lock_guard<std::mutex> lk(e->mtx);
+                e->framesAtStart = e->frames;
+            }
+            Logf(L"[capture] other-desktop hwnd=%p \"%ls\" try WGC first", w.hwnd, w.title.substr(0, 30).c_str());
             impl_->entries[w.hwnd] = std::move(e);
             continue;
         }
@@ -436,20 +480,65 @@ void CapturePool::Tick() {
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
     for (auto& [hwnd, e] : impl_->entries) {
-        // 别的虚拟桌面的静态卡：每 2 s 用 PrintWindow 刷新一张
-        if (e->gdiStatic) {
+        // 其它桌面的窗口：WGC 试满 4 s 看有没有帧，没帧就降级成 GDI 静态
+        if (e->otherDesktopTry && !e->gdiStatic) {
             std::lock_guard<std::mutex> lock(e->mtx);
             const ULONGLONG nowMs = GetTickCount64();
             if (nowMs < e->gdiNextMs) continue;
-            e->gdiNextMs = nowMs + 2000;
-            if (!GdiGrabEntry(*e, impl_->device, impl_->context)) {
-                if (!e->failed) {
-                    e->failed = true;
-                    e->failedAtMs = nowMs;
-                    Logf(L"[capture] gdi-static grab failed hwnd=%p \"%ls\"", hwnd, e->title.c_str());
+            // 只有"持续出帧"才算真活；只闪了 1 帧（cloaked 窗口给一张首帧后停渲染）必须降级
+            if (e->frames > e->framesAtStart + 4) {
+                e->otherDesktopTry = false;
+                Logf(L"[capture] hwnd=%p other-desktop WGC live (frames=%llu)", hwnd,
+                     static_cast<unsigned long long>(e->frames));
+                continue;
+            }
+            if (e->pool && e->tokenValid) e->pool.FrameArrived(e->token);
+            e->tokenValid = false;
+            if (e->session) e->session.Close();
+            if (e->pool) e->pool.Close();
+            e->session = nullptr;
+            e->pool = nullptr;
+            e->item = nullptr;
+            e->srvCache.clear();
+            e->gdiStatic = true;
+            e->otherDesktopTry = false;
+            e->gdiNextMs = 0;
+            Logf(L"[capture] hwnd=%p other-desktop WGC no frames, fallback to gdi-static", hwnd);
+            continue;
+        }
+        // 别的虚拟桌面的静态卡：抓帧请求丢给工作线程，主线程只负责上传纹理
+        if (e->gdiStatic) {
+            std::lock_guard<std::mutex> lock(e->mtx);
+            std::vector<BYTE> px;
+            UINT pw = 0, ph = 0;
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lk(impl_->grabMx);
+                auto itD = impl_->grabDone.find(hwnd);
+                if (itD != impl_->grabDone.end()) {
+                    px.swap(itD->second);
+                    auto itS = impl_->grabDoneSize.find(hwnd);
+                    if (itS != impl_->grabDoneSize.end()) {
+                        pw = itS->second.first;
+                        ph = itS->second.second;
+                        impl_->grabDoneSize.erase(itS);
+                    }
+                    impl_->grabDone.erase(itD);
+                    have = true;
                 }
-            } else {
-                e->failed = false;
+            }
+            const ULONGLONG nowMs = GetTickCount64();
+            if (have) {
+                e->gdiGrabInFlight = false;
+                if (GdiUpload(*e, impl_->device, impl_->context, px, pw, ph)) e->failed = false;
+            }
+            if (!e->gdiGrabInFlight && nowMs >= e->gdiNextMs) {
+                std::lock_guard<std::mutex> lk(impl_->grabMx);
+                if (impl_->grabQueue.size() < 8) {
+                    impl_->grabQueue.push_back(hwnd);
+                    e->gdiGrabInFlight = true;
+                    e->gdiNextMs = nowMs + 2000;
+                }
             }
             continue;
         }
@@ -570,6 +659,8 @@ void CapturePool::LogStats() const {
 }
 
 void CapturePool::Shutdown() {
+    impl_->grabStop.store(true);
+    if (impl_->grabThread.joinable()) impl_->grabThread.join();
     for (auto& [hwnd, e] : impl_->entries) StopEntry(e);
     impl_->entries.clear();
     impl_->winrtDevice = nullptr;
