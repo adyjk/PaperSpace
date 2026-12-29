@@ -57,6 +57,8 @@ public:
     ID3D11DeviceContext* Context() const { return context_.Get(); }
     UINT WidthPx()  const { return width_; }
     UINT HeightPx() const { return height_; }
+    // Present 返回 DEVICE_REMOVED/DEVICE_RESET 后置位；调用方可据此退出或重建（当前只打日志不阻塞）。
+    bool DeviceLost() const { return deviceLost_; }
     // 用 CPU 端 BGRA 像素（top-down，pitch = 每行字节数）建一张 immutable 纹理并返回 SRV（调用方 Release）
     ID3D11ShaderResourceView* CreateBgraSrv(const void* bgra, int w, int h, int pitch);
 
@@ -111,7 +113,14 @@ private:
     float sceneLight_[32]{};           // 统一场景光缓存
     float probeDirs_[kMaxProbeCards][4]{};
     float probeCols_[kMaxProbeCards][4]{};
+    bool  probeCardsValid_ = false;    // 首次提交之前不比较（全 0 探针也要烘焙一次）
     ULONGLONG lastProbeBake_ = 0;
+    // Present 计时（每 3 s 一行 [perf]）：定位"整帧卡 2 秒"到底卡在呈现还是在渲染。
+    double    presentAccumMs_ = 0.0;
+    double    presentMaxMs_ = 0.0;
+    uint64_t  presentFrames_ = 0;
+    ULONGLONG lastPerfLogMs_ = 0;
+    bool      deviceLost_ = false;
     UINT width_  = 0;
     UINT height_ = 0;
 };

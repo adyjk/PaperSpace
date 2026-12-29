@@ -30,6 +30,14 @@ inline std::wstring RecentLogLines() {
     return out;
 }
 
+inline std::wstring TimestampPrefix() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[32];
+    swprintf_s(buf, L"%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return buf;
+}
+
 inline void LogLine(std::wstring_view msg) {
     std::wstring line(msg.begin(), msg.end());
     std::lock_guard<std::mutex> lk(LogMutex());
@@ -38,7 +46,9 @@ inline void LogLine(std::wstring_view msg) {
         ring.push_back(line);
         if (ring.size() > 12) ring.pop_front();
     }
-    std::wstring nl = line;
+    // 行首时间戳：出问题（未响应/被 Windows 关掉）时能和事件查看器、watchdog_*.log 的时间对齐。
+    std::wstring nl = TimestampPrefix();
+    nl += line;
     nl.push_back(L'\n');
     OutputDebugStringW(nl.c_str());
 
@@ -53,6 +63,12 @@ inline void LogLine(std::wstring_view msg) {
             if (slash != std::wstring::npos) {
                 path.resize(slash + 1);
                 path += L"paperspace.log";
+                // 无上限追加会涨到几百 MB（实测 207 MB / 333 万行）；超过 64 MB 时滚成 .1
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+                    fad.nFileSizeHigh == 0 && fad.nFileSizeLow > (64u << 20)) {
+                    MoveFileExW(path.c_str(), (path + L".1").c_str(), MOVEFILE_REPLACE_EXISTING);
+                }
                 // _SH_DENYNO: 允许进程运行时从外部读取日志
                 file = _wfsopen(path.c_str(), L"a, ccs=UTF-8", _SH_DENYNO);
             }

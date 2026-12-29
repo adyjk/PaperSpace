@@ -458,7 +458,16 @@ bool Renderer::Init(HWND hwnd, UINT width, UINT height) {
     scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
 
-    hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &scd, nullptr, nullptr, &swapChain_);
+    // 本机实测：CreateSwapChainForHwnd 偶发返回 DXGI_ERROR_INVALID_CALL(0x887A0001)，
+    // 隔一会儿重试即可成功（此前只试一次 → 弹框退出，用户只能再双击一次）。
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &scd, nullptr, nullptr, &swapChain_);
+        if (SUCCEEDED(hr)) break;
+        Logf(L"[perf] CreateSwapChainForHwnd attempt=%d failed hr=0x%08X", attempt,
+             static_cast<unsigned>(hr));
+        swapChain_.Reset();
+        Sleep(static_cast<DWORD>(120 * attempt));
+    }
     if (FAILED(hr)) {
         LogHr(L"CreateSwapChainForHwnd", hr);
         return false;
@@ -561,8 +570,16 @@ void Renderer::SetSceneLight(const SceneLightData& light) {
 }
 
 void Renderer::SetProbeCards(const float dirs[kMaxProbeCards][4], const float cols[kMaxProbeCards][4]) {
+    // 调用方每帧都会提交同一份卡片墙数据；只有内容真的变了才请求重烘焙。
+    // （此前无条件 lastProbeBake_ = 0，导致 "~1 Hz 烘焙" 变成每帧烘焙 64x64x6 + 每帧一条 [probe] 日志。）
+    if (probeCardsValid_ &&
+        memcmp(probeDirs_, dirs, sizeof(probeDirs_)) == 0 &&
+        memcmp(probeCols_, cols, sizeof(probeCols_)) == 0) {
+        return;
+    }
     memcpy(probeDirs_, dirs, sizeof(probeDirs_));
     memcpy(probeCols_, cols, sizeof(probeCols_));
+    probeCardsValid_ = true;
     lastProbeBake_ = 0;   // layout changed -> bake on the next SetSceneLight
 }
 
@@ -1049,11 +1066,47 @@ bool Renderer::CaptureBackBuffer(std::vector<uint8_t>& bgra, UINT& outW, UINT& o
 void Renderer::EndFrame() {
     ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
     context_->PSSetShaderResources(0, 2, none);
+
+    LARGE_INTEGER t0, t1, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
     const HRESULT hr = swapChain_->Present(1, 0);  // vsync
+    QueryPerformanceCounter(&t1);
+    const double presentMs =
+        double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
+
+    ++presentFrames_;
+    presentAccumMs_ += presentMs;
+    if (presentMs > presentMaxMs_) presentMaxMs_ = presentMs;
+
     static int failLogged = 0;
-    if (FAILED(hr) && failLogged < 8) {
-        ++failLogged;
-        LogHr(L"Present", hr);
+    if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            // 设备真的没了：只报一次，并把原因（TDR/驱动升级/物理移除）记下来，供事后取证。
+            if (!deviceLost_) {
+                deviceLost_ = true;
+                Logf(L"[perf] DEVICE_LOST present_hr=0x%08X removed_reason=0x%08X",
+                     static_cast<unsigned>(hr),
+                     device_ ? static_cast<unsigned>(device_->GetDeviceRemovedReason()) : 0u);
+            }
+        } else if (failLogged < 8) {
+            ++failLogged;
+            LogHr(L"Present", hr);
+        }
+    }
+
+    // 每 3 s 一行：把"整帧卡 2 秒"拆成 present 段 vs 其余段，并暴露 vsync 长阻塞。
+    const ULONGLONG nowMs = GetTickCount64();
+    if (lastPerfLogMs_ == 0) lastPerfLogMs_ = nowMs;
+    if (nowMs - lastPerfLogMs_ >= 3000) {
+        const double avg = presentFrames_ ? presentAccumMs_ / double(presentFrames_) : 0.0;
+        Logf(L"[perf] presents=%llu present_avg=%.1fms present_max=%.1fms window=%.1fs lost=%d",
+             static_cast<unsigned long long>(presentFrames_), avg, presentMaxMs_,
+             double(nowMs - lastPerfLogMs_) / 1000.0, deviceLost_ ? 1 : 0);
+        lastPerfLogMs_ = nowMs;
+        presentAccumMs_ = 0.0;
+        presentMaxMs_ = 0.0;
+        presentFrames_ = 0;
     }
 }
 

@@ -44,6 +44,7 @@ struct Entry {
     bool                            tokenValid = false;
     winrt::Windows::Graphics::SizeInt32                  poolSize{0, 0};
     bool                            failed = false;
+    ULONGLONG                       failedAtMs = 0;   // 失败时刻：冷却后允许重试（此前失败条目永久不重试）
     // 弹层（菜单/剪贴板）是静态画面：抓到第一帧就复制成冻结纹理并停掉 WGC 会话，资源开销趋近于零
     bool                            staticPopup = false;
     bool                            staticDone = false;
@@ -198,6 +199,7 @@ std::shared_ptr<Entry> StartEntry(HWND hwnd, const std::wstring& title, ID3D11De
         if (!e->item) {
             Logf(L"[capture] hwnd=%p (%s): CreateForWindow returned null item", hwnd, title.c_str());
             e->failed = true;
+            e->failedAtMs = GetTickCount64();
             return e;
         }
 
@@ -206,6 +208,7 @@ std::shared_ptr<Entry> StartEntry(HWND hwnd, const std::wstring& title, ID3D11De
             Logf(L"[capture] hwnd=%p (%s): empty item size %dx%d", hwnd, title.c_str(),
                  e->poolSize.Width, e->poolSize.Height);
             e->failed = true;
+            e->failedAtMs = GetTickCount64();
             return e;
         }
 
@@ -234,10 +237,12 @@ std::shared_ptr<Entry> StartEntry(HWND hwnd, const std::wstring& title, ID3D11De
         Logf(L"[capture] start FAILED hwnd=%p (%s) hr=0x%08X msg=%s", hwnd, title.c_str(),
              static_cast<unsigned>(ex.code().value), ex.message().c_str());
         e->failed = true;
+        e->failedAtMs = GetTickCount64();
         return e;
     } catch (...) {
         Logf(L"[capture] start FAILED hwnd=%p (%s) unknown", hwnd, title.c_str());
         e->failed = true;
+        e->failedAtMs = GetTickCount64();
         return e;
     }
 }
@@ -300,11 +305,16 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
     }
 
     // 关闭已消失 / 不再可抓的会话
+    const ULONGLONG nowMs = GetTickCount64();
     for (auto it = impl_->entries.begin(); it != impl_->entries.end();) {
-        if (!wanted.count(it->first)) {
+        const bool gone = !wanted.count(it->first);
+        // 启动失败的条目（窗口还没建好/尺寸为 0 等）冷却 5 s 后重试：此前会永久停留在 failed，卡片一直空白。
+        const bool retry = it->second->failed && nowMs - it->second->failedAtMs >= 5000;
+        if (gone || retry) {
             StopEntry(it->second);
-            Logf(L"[capture] stopped hwnd=%p \"%s\" (frames=%llu)", it->first, it->second->title.c_str(),
-                 static_cast<unsigned long long>(it->second->frames));
+            Logf(L"[capture] stopped hwnd=%p \"%s\" (frames=%llu, reason=%ls)", it->first,
+                 it->second->title.c_str(), static_cast<unsigned long long>(it->second->frames),
+                 gone ? L"gone" : L"retry_failed");
             it = impl_->entries.erase(it);
         } else {
             ++it;
