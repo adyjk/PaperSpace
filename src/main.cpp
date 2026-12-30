@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -104,6 +105,7 @@ bool           g_firstPerson = false;   // false = 第三人称（默认）
 bool           g_selfTest = false;      // --entity-selftest：固定初始相机/忽略输入，用于自动截图验收实体
 bool           g_wallpaperMode = false; // --wallpaper：把壳挂到桌面背后的 WorkerW（可行性探针）
 bool           g_wallpaperProgman = false; // --wallpaper-progman：挂 Progman 而不是 0x052C 生成的 WorkerW
+bool           g_deskMode = false;         // --desk：墙纸层 + 真窗口隐形贴片（不挡桌面、不挡点击，仍在出帧）
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
 bool           g_prevEscInApp = false;
@@ -1336,8 +1338,82 @@ bool AttachShellToWallpaper(HWND shell, const RECT& rc, int w, int h, bool usePr
     return parent == worker;
 }
 
+// ---------------- --desk 桌面模式：真窗口"隐形贴片" ----------------
+// 墙挂在 Progman 的最底层，任何真实顶层窗口都在它上面 → 只要窗口还在屏幕上，就必然"浮在 3D 桌面上挡事"。
+// 实测（2026-12-30，Doubao 客户端 0xC03D8）：给窗口加 WS_EX_LAYERED | WS_EX_TRANSPARENT 且 alpha=0 之后，
+//   ① 窗口在桌面上完全看不见；② 鼠标点击穿透（点桌面上的位置不会被它接走）；
+//   ③ 但窗口尺寸/位置不变、IsWindowVisible 仍为 true，WGC 帧数继续增长（14607→14757/4s），PrintWindow 也照常拿到画面（93.8% 非黑）。
+// 所以"不挡我、但场景里还是活的"是能做到的。点卡时把这个窗口揭开并激活，离开（ESC）再盖回去。
+struct DeskConcealRec {
+    LONG_PTR exStyle = 0;
+    bool     wasLayered = false;
+};
+std::map<HWND, DeskConcealRec> g_concealed;
+HWND   g_deskActive = nullptr;     // 当前被"揭开"的那扇窗口（其余全部隐形）
+
+void DeskConceal(HWND hwnd) {
+    if (!g_deskMode || !hwnd || !IsWindow(hwnd)) return;
+    if (hwnd == g_shell || hwnd == g_deskActive) return;
+    if (g_concealed.count(hwnd)) return;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    DeskConcealRec rec;
+    rec.exStyle = ex;
+    rec.wasLayered = (ex & WS_EX_LAYERED) != 0;
+    g_concealed[hwnd] = rec;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+}
+
+void DeskReveal(HWND hwnd) {
+    auto it = g_concealed.find(hwnd);
+    if (it == g_concealed.end()) return;
+    if (IsWindow(hwnd)) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, it->second.exStyle);
+        if (it->second.wasLayered) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    }
+    g_concealed.erase(it);
+}
+
+void DeskRevealAll(const wchar_t* why) {
+    if (g_concealed.empty()) return;
+    Logf(L"[desk] reveal-all (%ls) n=%zu", why, g_concealed.size());
+    for (auto& kv : g_concealed) DeskReveal(kv.first);
+    g_concealed.clear();
+}
+
+// 每帧节流调用：把场景里的可抓窗口全部盖成隐形，已消失的清账
+void DeskConcealTick(const std::vector<WindowInfo>& wins) {
+    if (!g_deskMode) return;
+    // "离开即盖回"：被揭开的那扇窗口一旦不再是前台（用户点了别处/切了虚拟桌面/ESC 生效），
+    // 立刻让它回到隐形让位，不依赖 ESC 一定能被本进程读到。
+    if (g_deskActive && GetForegroundWindow() != g_deskActive) {
+        Logf(L"[desk] active lost foreground fg=%p was=%p -> conceal back", GetForegroundWindow(), g_deskActive);
+        g_deskActive = nullptr;
+    }
+    static ULONGLONG last = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - last < 400) return;
+    last = now;
+    size_t newly = 0;
+    for (const auto& w : wins) {
+        // 注意：墙上有些窗口会被 watcher 标成 otherDesktop（capturable=false），它们同样是真窗口、同样会挡桌面，
+        // 所以按 "capturable || otherDesktop" 一起盖，弹层（isPopup，右键菜单/下拉）不碰。
+        if (!(w.capturable || w.otherDesktop) || w.isPopup) continue;
+        if (w.hwnd == g_deskActive) { DeskReveal(w.hwnd); continue; }
+        if (!g_concealed.count(w.hwnd)) ++newly;
+        DeskConceal(w.hwnd);
+    }
+    for (auto it = g_concealed.begin(); it != g_concealed.end();) {
+        if (!IsWindow(it->first)) it = g_concealed.erase(it);
+        else ++it;
+    }
+    if (newly) Logf(L"[desk] conceal +%zu (total=%zu active=%p)", newly, g_concealed.size(), g_deskActive);
+}
+
 void BringShellFront() {
     ShowWindow(g_shell, SW_SHOW);
+    // 墙纸态：壳是 Progman 的子窗，置顶/抢前台会把它从墙纸层拉出来，直接破坏桌面形态。
+    if (g_wallpaperMode) return;
     // 壳是“全屏置顶 3D 壳”：恢复前台时保持 WS_EX_TOPMOST，不能先置顶再取消，
     // 否则残留的置顶目标窗口会盖在 3D 十字准星场景上面（用户看到的“十字键时才有浮窗”）。
     SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1505,12 +1581,48 @@ void EnterDesktopLogic(const wchar_t* why) {
 void ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    if (g_deskMode) {
+        // 桌面模式：把要用的这扇窗口从"隐形贴片"揭出来（保留其他窗口继续隐形），
+        // 壳是墙纸层、不隐藏（隐藏了墙会跟着消失一帧）。
+        g_deskActive = hwnd;
+        DeskReveal(hwnd);
+        // 卡片上的窗口可能在别的虚拟桌面（cloak 状态）：先把它搬到本桌面，否则揭开也看不见。
+        if (!ps::IsWindowOnCurrentDesktop(hwnd)) {
+            const bool moved = ps::MoveWindowToThisDesktop(hwnd);
+            Logf(L"[desk] activate: window was on another virtual desktop, moved=%d hwnd=%p", moved ? 1 : 0, hwnd);
+        }
+    }
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_input.Release();
     const BOOL ok = SetForegroundWindow(hwnd);
-    ShowWindow(g_shell, SW_HIDE);
-    g_shellShown = false;
+    if (!ok && g_deskMode) {
+        // 墙纸态壳是 Progman 子窗，本进程不在前台 → 前台锁会拒绝。沿用 BringShellFront 的老办法：
+        // 轻敲一次 Alt 让系统认为"本进程刚收到输入"，再 AttachThreadInput 抢一次前台。
+        INPUT in[2]{};
+        in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU;
+        in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_MENU; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof(in[0]));
+        g_suppressAltUntil = GetTickCount64() + 250;
+        SetForegroundWindow(hwnd);
+        if (GetForegroundWindow() != hwnd) {
+            const HWND fgNow = GetForegroundWindow();
+            const DWORD fgTid = fgNow ? GetWindowThreadProcessId(fgNow, nullptr) : 0;
+            const DWORD myTid = GetCurrentThreadId();
+            if (fgTid && fgTid != myTid) {
+                AttachThreadInput(myTid, fgTid, TRUE);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                AttachThreadInput(myTid, fgTid, FALSE);
+            }
+        }
+        Logf(L"[desk] activate focus retry: fg=%p targetOk=%d", GetForegroundWindow(), GetForegroundWindow() == hwnd ? 1 : 0);
+    }
+    if (!g_deskMode) {
+        ShowWindow(g_shell, SW_HIDE);
+        g_shellShown = false;
+    }
     g_appActive = true;
     g_prevEscInApp = KeyDown(VK_ESCAPE);   // 需要重新按一次 ESC 才退出
     const HWND fg = GetForegroundWindow();
@@ -1527,6 +1639,9 @@ void ReturnTo3DFromActivatedWindow() {
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     g_shellShown = true;
+    if (g_deskMode) {
+        g_deskActive = nullptr;   // 下一拍 DeskConcealTick 会把它重新盖成隐形
+    }
     BringShellFront();
     g_input.Capture(g_shell);
     g_prevLButton = true;
@@ -4539,6 +4654,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
     g_wallpaperMode = wcsstr(GetCommandLineW(), L"--wallpaper") != nullptr;
     g_wallpaperProgman = wcsstr(GetCommandLineW(), L"--wallpaper-progman") != nullptr;
+    g_deskMode = wcsstr(GetCommandLineW(), L"--desk") != nullptr;
+    if (g_deskMode) {           // 桌面模式默认走"墙纸层 + Progman 挂载"这条稳的路
+        g_wallpaperMode = true;
+        g_wallpaperProgman = true;
+    }
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
     g_startTick = GetTickCount64();
     if (const wchar_t* rt = wcsstr(GetCommandLineW(), L"--ray-test=")) {
@@ -4833,6 +4953,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
             pool.Sync(windows);
+            DeskConcealTick(windows);   // --desk：把场景里的真窗口盖成隐形贴片（点卡才揭开）
             // 灰卡标题纹理缓存：卡片消失就释放对应纹理
             for (auto it = g_greyLabels.begin(); it != g_greyLabels.end();) {
                 if (!g_scene.Find(it->first)) it = g_greyLabels.erase(it);
@@ -5869,6 +5990,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     g_watchdogStop.store(true);
+    DeskRevealAll(L"shutdown");   // 退出前把隐形贴片全部还原，绝不留"看不见但点不到"的窗口
     if (watchdog.joinable()) watchdog.join();
     // 射线模式清理：还原系统光标/壳样式/键盘钩子/RawInput，避免异常退出留下空白光标
     if (g_rayKbHook) { UnhookWindowsHookEx(g_rayKbHook); g_rayKbHook = nullptr; }
