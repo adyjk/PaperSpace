@@ -4,6 +4,8 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cwchar>
 #include <unordered_map>
 #include <unordered_set>
 #include <cwctype>
@@ -83,7 +85,9 @@ bool IsXamlPopupHostClass(const wchar_t* cls) {
            ClassNameContains(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") ||
            // Win11 右键菜单/下拉的真实可见宿主：explorer.exe 承载，标题“主机弹出窗口”
            ClassNameContains(cls, L"PopupWindowSiteBridge") ||
-           ClassNameContains(cls, L"PopupWindowBridge");
+           ClassNameContains(cls, L"PopupWindowBridge") ||
+           // WinUI3 内容岛（菜单/浮层的子级宿主；只认外层会漏掉内层，内层被当成主卡）
+           ClassNameContains(cls, L"DesktopChildSiteBridge");
 }
 
 bool IsExcludedClass(const wchar_t* cls) {
@@ -174,7 +178,17 @@ struct EnumCtx {
     bool                     otherDesktop = false;   // 当前枚举到的窗口是否在别的虚拟桌面
     HWND*                    menuOwner = nullptr;    // 出参：这一帧弹菜单的是哪扇应用主窗
     std::vector<WindowInfo>* out = nullptr;
+    const WindowWatcher*     w = nullptr;            // 只用于 /debug/enum-trace 记录决策
 };
+
+// 记一条枚举决策（供 GET /debug/enum-trace）。cls 自己现取，调用点不用管。
+void TraceDecision(EnumCtx& ctx, const wchar_t* dec, HWND hwnd, HWND menuOwner = nullptr) {
+    if (!ctx.w) return;
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, _countof(cls));
+    ctx.w->TracePush(dec, hwnd, cls, GetWindowLongPtrW(hwnd, GWL_EXSTYLE), GetWindow(hwnd, GW_OWNER),
+                     GetWindowThreadProcessId(hwnd, nullptr), menuOwner);
+}
 
 bool Intersects(const RECT& a, const RECT& b) {
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -246,6 +260,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx.pid) return TRUE;
+    if (ctx.w) ctx.w->NoteFirstSeen(hwnd);   // 记录"第一次被看到"的时刻，供短命窗启发式用
 
     // 其它虚拟桌面的窗口：DWM 里是 cloaked 的，WGC 拿不到活帧，但 **PrintWindow 仍能拿到画面**（实测非全黑）。
     // 所以默认不再整窗丢弃，而是标记 otherDesktop，由 CapturePool 走 GDI 静态抓帧分支（约 2 s 一次）。
@@ -273,8 +288,8 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const bool xamlHost = IsXamlPopupHostClass(cls);
     const bool systemOverlayProc = IsSystemOverlayProcess(procBase);
     const bool systemOverlay = (coreWindow || xamlHost) && systemOverlayProc;
-    if (coreWindow && !systemOverlay) return TRUE;   // 开始菜单/搜索/其他 CoreWindow 仍不抓
-    if (IsExcludedClass(cls)) return TRUE;
+    if (coreWindow && !systemOverlay) { TraceDecision(ctx, L"discard", hwnd); return TRUE; }   // 开始菜单/搜索/其他 CoreWindow 仍不抓
+    if (IsExcludedClass(cls)) { TraceDecision(ctx, L"discard", hwnd); return TRUE; }
     // 右键菜单 / XAML 菜单宿主：不进场景。
     // 理由（实测 + 两份外部评审一致）：真菜单本来就画在壳上面（z 序实测菜单 32 / 壳 38），
     // 场景里再复制一份，用户第一反应必然是"哪个能点"；菜单是 1~2 秒的短命窗口，
@@ -286,10 +301,18 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         static std::unordered_set<HWND> loggedMenu;
         if (loggedMenu.insert(hwnd).second)   // 菜单每 125ms 就枚举到一次，只记一次，别刷日志
             Logf(L"[window] menu skip hwnd=%p class=%ls owner=%p", hwnd, cls, ownerRoot);
+        DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        HWND hwndMenuOwner = nullptr;
+        if (tid && GetGUIThreadInfo(tid, &gti)) hwndMenuOwner = gti.hwndMenuOwner;
+        if (ctx.w)
+            ctx.w->TracePush(L"skip-menu", hwnd, cls, GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+                             GetWindow(hwnd, GW_OWNER), tid, hwndMenuOwner);
         return TRUE;
     }
     // junk class 在进入普通主窗口路径之前就排除；XAML 宿主已移出 junk 白名单，下面走弹层路径。
-    if (!systemOverlay && !xamlHost && IsJunkPopupClass(cls)) return TRUE;
+    if (!systemOverlay && !xamlHost && IsJunkPopupClass(cls)) { TraceDecision(ctx, L"discard", hwnd); return TRUE; }
 
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const bool tool = (ex & WS_EX_TOOLWINDOW) != 0;
@@ -300,6 +323,27 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         title.resize(static_cast<size_t>(titleLen) + 1, L'\0');
         const int got = GetWindowTextW(hwnd, title.data(), titleLen + 1);
         title.resize(static_cast<size_t>(got > 0 ? got : 0));
+    }
+
+    // 启发式兜底：类名白名单会随系统/应用版本漏（Win11 菜单宿主就换过三四次，浏览器自绘菜单
+    // 更是自己的类名）。菜单/瞬时浮层有一套与类名无关的共同外形：
+    //   ① 无标题；② 不抢激活（WS_EX_NOACTIVATE）或 是"无标题的纯 popup"（WS_POPUP 且无 WS_CAPTION，
+    //      Chromium 系菜单就长这样）；③ 尺寸远小于屏幕。
+    // 三条同时成立一律不进场景：宁可少画一块，也不要让它进墙触发整墙重排
+    // （用户看到的“弹窗重复 / 卡全跳”就是它干的）。按住不点也算——不看存活时长。
+    {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const bool noActivate = (ex & WS_EX_NOACTIVATE) != 0;
+        const bool barePopup = (style & WS_POPUP) != 0 && (style & WS_CAPTION) == 0;
+        if (!systemOverlay && !xamlHost && titleLen == 0 && (noActivate || barePopup)) {
+            static std::unordered_set<HWND> loggedShape;
+            if (loggedShape.insert(hwnd).second)
+                Logf(L"[window] skip menu-shaped hwnd=%p class=%ls ex=0x%llX style=0x%llX age=%llums", hwnd, cls,
+                     static_cast<unsigned long long>(ex), static_cast<unsigned long long>(style),
+                     static_cast<unsigned long long>(ctx.w ? ctx.w->AgeMs(hwnd) : 0));
+            TraceDecision(ctx, L"skip-shape", hwnd);
+            return TRUE;
+        }
     }
 
     const long long screenW = static_cast<long long>(ctx.primary.right - ctx.primary.left);
@@ -363,6 +407,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
 
     // 普通主窗口路径：非工具窗 + 有标题 + 不是系统浮层/XAML 弹层宿主 + 不是对话框
     if (!tool && !systemOverlay && !xamlHost && titleLen > 0 && !ownerAnchor) {
+        TraceDecision(ctx, L"main-card", hwnd);
         ClassifyAndPushMain(ctx, hwnd, std::move(title));
         return TRUE;
     }
@@ -390,13 +435,10 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
         std::wstring t = title.empty() ? std::wstring(fallback) : title;
         Logf(L"[window] system overlay hwnd=%p class=%ls proc=%ls \"%ls\" rect=(%ld,%ld)-(%ld,%ld)",
              hwnd, cls, procBase.c_str(), t.c_str(), frame.left, frame.top, frame.right, frame.bottom);
+        TraceDecision(ctx, L"skip-overlay", hwnd);
         PushPopup(ctx, hwnd, frame, std::move(t), nullptr, true);
         return TRUE;
     }
-
-    const long long area = static_cast<long long>(fw) * fh;
-    // 全屏/半屏级的大浮层不当小卡（通知中心等大面板）；小浮窗/菜单/剪贴板都远小于该阈值
-    if (area > screenArea * 60 / 100) return TRUE;
 
     const HWND directOwner = GetWindow(hwnd, GW_OWNER);
     const bool isClassicMenu = EqualsNoCase(cls, L"#32768");
@@ -451,6 +493,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
             }
             std::wstring t = title;
             if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
+            TraceDecision(ctx, L"popup", hwnd);
             PushPopup(ctx, hwnd, frame, std::move(t), parent, false, groupKey);
             return TRUE;
         } else {
@@ -474,6 +517,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     }    std::wstring t = title;
     if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
     if (parent) Logf(L"[window] popup hwnd=%p \"%ls\" parent=%p", hwnd, t.c_str(), parent);
+    TraceDecision(ctx, L"popup", hwnd);
     PushPopup(ctx, hwnd, frame, std::move(t), parent, false);
     return TRUE;
 }
@@ -502,6 +546,7 @@ std::vector<WindowInfo> WindowWatcher::Snapshot() const {
 
     std::vector<WindowInfo> out;
     ctx.out = &out;
+    ctx.w = this;
     EnumWindows(&EnumProc, reinterpret_cast<LPARAM>(&ctx));
 
     // 同组过滤：Win11 XAML 菜单会开多个顶层窗口（主菜单 + "更多选项"条），同属一个 groupKey。
@@ -536,6 +581,98 @@ std::vector<WindowInfo> WindowWatcher::Snapshot() const {
         out.swap(filtered);
     }
     return out;
+}
+
+namespace {
+
+uint64_t NowEpochMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return ticks / 10000ULL - 11644473600000ULL;   // FILETIME(1601) -> Unix 毫秒
+}
+
+std::string JsonEscapeW(const wchar_t* s) {
+    std::string out;
+    out.reserve(64);
+    for (const wchar_t* p = s; p && *p; ++p) {
+        const wchar_t c = *p;
+        if (c == L'"' || c == L'\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c < 0x20) { out += "?"; }
+        else if (c < 0x80) { out.push_back(static_cast<char>(c)); }
+        else { out += "?"; }   // 类名是 ASCII，非 ASCII 极少，不折腾宽字符转义
+    }
+    return out;
+}
+
+std::string HexPtr(uintptr_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "0x%llX", static_cast<unsigned long long>(v));
+    return std::string(b);
+}
+
+}  // namespace
+
+void WindowWatcher::NoteFirstSeen(HWND hwnd) const {
+    std::lock_guard<std::mutex> lk(traceMtx_);
+    if (firstSeen_.size() > 4096) firstSeen_.clear();   // 长时间跑别无限涨
+    firstSeen_.emplace(hwnd, GetTickCount64());
+}
+
+uint64_t WindowWatcher::AgeMs(HWND hwnd) const {
+    std::lock_guard<std::mutex> lk(traceMtx_);
+    auto it = firstSeen_.find(hwnd);
+    if (it == firstSeen_.end()) return 0;               // 刚见到的窗：算"刚出现"
+    return GetTickCount64() - it->second;
+}
+
+void WindowWatcher::TracePush(const wchar_t* decision, HWND hwnd, const wchar_t* cls, LONG_PTR ex,
+                              HWND owner, DWORD tid, HWND menuOwner) const {
+    std::lock_guard<std::mutex> lk(traceMtx_);
+    const wchar_t*& last = lastDecision_[hwnd];
+    if (last == decision) return;                        // 同一窗口、同一决策：不重复记，200 条留给真变化
+    last = decision;
+    if (lastDecision_.size() > 4096) lastDecision_.clear();
+
+    EnumTraceEntry e;
+    e.ts = NowEpochMs();
+    e.hwnd = hwnd;
+    if (cls) {
+        wcsncpy_s(e.cls, cls, _TRUNCATE);
+    }
+    e.ex = ex;
+    e.owner = owner;
+    e.tid = tid;
+    e.menuOwner = menuOwner;
+    e.decision = decision;
+    trace_.push_back(e);
+    while (trace_.size() > 200) trace_.pop_front();
+}
+
+void WindowWatcher::TraceClear() const {
+    std::lock_guard<std::mutex> lk(traceMtx_);
+    trace_.clear();
+    lastDecision_.clear();
+}
+
+std::string WindowWatcher::TraceJson() const {
+    std::lock_guard<std::mutex> lk(traceMtx_);
+    std::string j = "{\"ok\":true,\"count\":" + std::to_string(trace_.size()) + ",\"entries\":[";
+    bool first = true;
+    for (const auto& e : trace_) {
+        if (!first) j += ",";
+        first = false;
+        j += "{\"ts\":" + std::to_string(e.ts) +
+             ",\"hwnd\":\"" + HexPtr(reinterpret_cast<uintptr_t>(e.hwnd)) + "\"" +
+             ",\"class\":\"" + JsonEscapeW(e.cls) + "\"" +
+             ",\"ex\":\"" + HexPtr(static_cast<uintptr_t>(e.ex)) + "\"" +
+             ",\"owner\":\"" + HexPtr(reinterpret_cast<uintptr_t>(e.owner)) + "\"" +
+             ",\"tid\":" + std::to_string(e.tid) +
+             ",\"menuOwner\":\"" + HexPtr(reinterpret_cast<uintptr_t>(e.menuOwner)) + "\"" +
+             ",\"decision\":\"" + JsonEscapeW(e.decision) + "\"}";
+    }
+    j += "]}";
+    return j;
 }
 
 }  // namespace ps

@@ -4610,6 +4610,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         Logf(L"[entity] bridge start failed on 127.0.0.1:%u (continuing without HTTP control)", g_bridgePort);
     } else {
         Logf(L"[entity] bridge listening on 127.0.0.1:%u; POST /entity/move|aim|owner, GET /entity/state", g_bridgePort);
+        // 真实场景观测端点：GET /debug/enum-trace 返回最近 200 条窗口枚举决策
+        g_entityBridge.SetEnumTraceProvider([&watcher]() { return watcher.TraceJson(); });
     }
     if (g_selfTest) {
         // 自动验收模式：固定初始相机、忽略真实键鼠；实体本地青色，指向 0 号卡并移到它前方
@@ -5780,6 +5782,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RemoveTrayIcon();
     if (g_settingsSrv) { g_settingsSrv->Release(); g_settingsSrv = nullptr; }
     g_input.Release();
+    g_entityBridge.SetEnumTraceProvider(nullptr);   // 先摘掉回调，再停线程，避免访问已销毁的 watcher
     g_entityBridge.Stop();
     pool.Shutdown();
     g_renderer.Shutdown();

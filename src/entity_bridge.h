@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -64,6 +65,9 @@ public:
                  uintptr_t focusedHwnd, int focusedIndex, const std::wstring& focusedTitle,
                  const std::vector<EntityCardRef>& cards);
 
+    // GET /debug/enum-trace 的取数回调（窗口枚举决策最近 200 条），由 main 在启动时挂上。
+    void SetEnumTraceProvider(std::function<std::string()> fn) { enumTrace_ = std::move(fn); }
+
 private:
     struct Snapshot {
         uint64_t          seq = 0;
@@ -94,6 +98,8 @@ private:
 
     mutable std::mutex   stateMtx_;
     Snapshot             snap_;
+
+    std::function<std::string()> enumTrace_;
 };
 
 const wchar_t* EntityOwnerName(EntityOwner o);

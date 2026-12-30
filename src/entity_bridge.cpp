@@ -272,6 +272,10 @@ void EntityBridge::HandleClient(uintptr_t sock) {
         SendResponse(s, 200, "OK", SnapshotJson());
         return;
     }
+    if (method == "GET" && (path == "/debug/enum-trace" || path == "/enum-trace")) {
+        SendResponse(s, 200, "OK", enumTrace_ ? enumTrace_() : std::string("{\"ok\":false,\"error\":\"no provider\"}"));
+        return;
+    }
     if (method == "GET" && (path == "/entity/health" || path == "/health")) {
         SendResponse(s, 200, "OK", "{\"ok\":true,\"service\":\"paperspace-entity\",\"port\":" + std::to_string(port_) + "}");
         return;

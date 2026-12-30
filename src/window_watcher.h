@@ -2,7 +2,11 @@
 
 #include <windows.h>
 
+#include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ps {
@@ -38,6 +42,20 @@ struct WindowInfo {
 // 枚举桌面顶层窗口（Z 序）。基础过滤：不可见 / cloaked / 无标题 / 0 尺寸 / 主显示器外 / 本进程 / 壳与任务栏类。
 // 另外把有 owner 的弹层（右键菜单 / 下拉 / 浮动工具面板）与无 owner 的系统浮层（Win+V 剪贴板等）
 // 标成 isPopup，由 SceneGraph 作为前景浮层小卡挂到父卡或当前焦点卡上。
+// 一次窗口枚举的决策记录，供 GET /debug/enum-trace 复盘真实场景（右键菜单到底是哪一类、
+// 有 owner 没有、GetGUIThreadInfo 拿到的 hwndMenuOwner 是不是空、最后被分到哪一档）。
+// 只在真实桌面操作时读，不参与任何渲染逻辑。
+struct EnumTraceEntry {
+    uint64_t       ts = 0;        // 采集时刻（Unix 毫秒）
+    HWND           hwnd{};
+    wchar_t        cls[64]{};
+    LONG_PTR       ex = 0;
+    HWND           owner{};       // GW_OWNER
+    DWORD          tid = 0;       // 该窗口所属线程
+    HWND           menuOwner{};   // GetGUIThreadInfo(tid).hwndMenuOwner（只有菜单决策才填）
+    const wchar_t* decision = L"";// skip-menu / skip-overlay / main-card / popup / discard
+};
+
 class WindowWatcher {
 public:
     explicit WindowWatcher(HWND shellHwnd) : shell_(shellHwnd) {}
@@ -48,9 +66,23 @@ public:
     // 菜单本身不再进场景（真菜单在壳上面本来就看得见），场景只把这张卡亮一下。
     HWND MenuOwnerRoot() const { return menuOwnerRoot_; }
 
+    // 最近 200 条枚举决策的 JSON 数组（渲染线程写、HTTP 线程读，内部加锁）。
+    std::string TraceJson() const;
+    void TraceClear() const;
+    void TracePush(const wchar_t* decision, HWND hwnd, const wchar_t* cls, LONG_PTR ex, HWND owner,
+                   DWORD tid, HWND menuOwner) const;
+    // 首次见到该窗口的时刻 → 用来判断"刚出现 < 3s 的无标题无激活窗"（未知菜单类的启发式兜底）。
+    uint64_t AgeMs(HWND hwnd) const;
+    void NoteFirstSeen(HWND hwnd) const;
+
 private:
     HWND shell_;
     mutable HWND menuOwnerRoot_ = nullptr;
+
+    mutable std::mutex                         traceMtx_;
+    mutable std::deque<EnumTraceEntry>         trace_;
+    mutable std::unordered_map<HWND, uint64_t> firstSeen_;      // hwnd -> 首次被枚举到的时刻（uptime 毫秒）
+    mutable std::unordered_map<HWND, const wchar_t*> lastDecision_;  // 同窗同决策不重复记，避免刷爆 200 条
 };
 
 }  // namespace ps
