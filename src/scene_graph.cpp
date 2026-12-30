@@ -60,6 +60,21 @@ constexpr float kHalfViewW  = kViewDist * kViewTanX * 0.94f;                    
 constexpr float kHalfViewH  = kViewDist * kViewTanX * (9.0f / 16.0f) * 0.90f;   // 0.836 m
 constexpr float kBaseCenterY = 0.52f;
 
+// ---- A 方案：固定 25 槽（kCols × kRowCount）+ 恒定缩放 ----
+// 0.89 是实测口径：5 行 5 列满格时，最外一张卡的外缘仍在 kHalfViewW/H 视野内
+// （横向最外缘 1.139+0.267=1.406 < kHalfViewW 1.551；纵向最外缘 0.672+0.150=0.822 < kHalfViewH 0.836）。
+// 缩放恒定后，卡片大小只跟它自己的窗口宽高比有关，不再随墙上卡片数量变化。
+constexpr int   kRowCount    = 5;
+constexpr int   kSlotCount   = kCols * kRowCount;   // 25
+constexpr float kLayoutScale = 0.89f;
+
+// 槽位中心（世界坐标）。RelayoutSlots 与 PlaceAtSlot 共用，保证同一个槽号永远同一个点。
+inline float SlotX(int col) { return (static_cast<float>(col) - 2.0f) * kColPitch * kLayoutScale; }
+inline float SlotY(int row) {
+    // 5 行以 kBaseCenterY 为垂直中心上下对称：row 0 在最上（+2 行距），row 4 在最下（-2 行距）
+    return kBaseCenterY + (static_cast<float>(kRowCount - 1) * 0.5f - static_cast<float>(row)) * kRowPitch * kLayoutScale;
+}
+
 }  // namespace
 
 // 卡片尺寸按真实窗口宽高比 aspect 算，纹理铺到卡片上是 1:1 比例，不拉伸变形：
@@ -173,8 +188,9 @@ SceneGraph::SceneGraph() = default;
 void SceneGraph::PlaceAtSlot(Card& c, int slot) {
     const int col = slot % kCols;
     const int row = slot / kCols;
-    // 列以 x = 0 对称；行中心由 RelayoutSlots 计算（此处先按单行基准，RelayoutSlots 会立刻重排）
-    c.center = {(static_cast<float>(col) - 2.0f) * kColPitch * layoutScale_, kBaseCenterY - row * kRowPitch * layoutScale_, kWallZ};
+    // A 方案：槽位坐标由 SlotX/SlotY 统一给出（和 RelayoutSlots 同一套公式），
+    // 不再依赖"RelayoutSlots 随后会立刻重排"——固定槽位后填洞的新卡必须自己就落对位置。
+    c.center = {SlotX(col), SlotY(row), kWallZ};
     c.right  = {1.0f, 0.0f, 0.0f};
     c.up     = {0.0f, 1.0f, 0.0f};
     c.normal = {0.0f, 0.0f, -1.0f};   // 朝 -Z，即朝向玩家来的方向
@@ -182,68 +198,46 @@ void SceneGraph::PlaceAtSlot(Card& c, int slot) {
     c.slot   = slot;
 }
 
-// 平墙布局：按每行最高卡片算行高；整块墙以初始视点高度 kBaseCenterY 为垂直中心上下对称铺开，
-// 行数/列数在初始视野里放不下时按比例缩小（layoutScale_），保证所有卡片一进来就在画面里。
+// 平墙布局（A 方案）：5×5 = 25 个固定槽位，缩放恒为 kLayoutScale，行中心只由行号决定。
+// 不再"按每行最高卡算行高、整面墙再按视野等比缩小"：那会让用户每开/关一扇窗就看到整面墙
+// 重算一次大小（跳一下），并带出"删卡不降行数 → 缩放只缩不回弹"的棘轮。
+// 槽位坐标由 SlotX/SlotY 统一给出，和 PlaceAtSlot 用的是同一套公式，
+// 这样新卡填洞时落在该行已有卡的同一条水平线上，不会出现半格错位。
 void SceneGraph::RelayoutSlots() {
-    int mainCount = 0, maxSlot0 = 0;
+    int mainCount = 0;
     for (const auto& c : cards_) {
-        if (c.isPopup || c.arrivalFree) continue;   // 自由落位中的新卡不占槽位，也不许影响行数/缩放
+        if (c.isPopup || c.arrivalFree) continue;   // 自由落位中的新卡不占槽位
         ++mainCount;
-        maxSlot0 = std::max(maxSlot0, c.slot);
     }
     if (mainCount == 0) return;
-    const int cols = std::min(static_cast<int>(kCols), mainCount);
-    const int rows = maxSlot0 / kCols + 1;
 
-    std::vector<float> rowH(static_cast<size_t>(rows), kBaseCardH);
-    for (const auto& c : cards_) {
-        if (c.isPopup || c.arrivalFree) continue;
-        const int r = c.slot / kCols;
-        float w, h;
-        CardDims(c.aspect, w, h);
-        rowH[r] = std::max(rowH[r], h);
-    }
-    float totalH = -kGap;
-    for (float h : rowH) totalH += h + kGap;
-    const float totalW = cols * kColPitch - kGap;
-
-    float s = 1.0f;
-    if (totalW > 2.0f * kHalfViewW) s = std::min(s, 2.0f * kHalfViewW / totalW);
-    if (totalH > 2.0f * kHalfViewH) s = std::min(s, 2.0f * kHalfViewH / totalH);
-    if (s < 0.30f) s = 0.30f;
-    layoutScale_ = s;
-
-    float y = kBaseCenterY + totalH * s * 0.5f;
-    std::vector<float> yOf(static_cast<size_t>(rows), kBaseCenterY);
-    for (int r = 0; r < rows; ++r) {
-        yOf[r] = y - rowH[r] * s * 0.5f;
-        y -= (rowH[r] + kGap) * s;
-    }
+    layoutScale_ = kLayoutScale;
 
     for (auto& c : cards_) {
         if (c.isPopup) continue;
         ApplySize(c);
         if (c.pinned || c.dragging) continue;
-        const int col = c.slot % kCols;
-        const int row = c.slot / kCols;
-        c.center = {(static_cast<float>(col) - 2.0f) * kColPitch * s, yOf[row], kWallZ};
+        if (c.slot < 0) continue;                   // 还没拿到槽位（自由落位）的卡不贴格
+        c.center = {SlotX(c.slot % kCols), SlotY(c.slot / kCols), kWallZ};
         c.right  = {1.0f, 0.0f, 0.0f};
         c.up     = {0.0f, 1.0f, 0.0f};
         c.normal = {0.0f, 0.0f, -1.0f};
     }
-    Logf(L"[scene] layout cards=%d rows=%d cols=%d layoutScale=%.2f totalH=%.2fm (view H=%.2fm)",
-         mainCount, rows, cols, s, totalH * s, 2.0f * kHalfViewH);
+    Logf(L"[scene] layout cards=%d grid=%dx%d layoutScale=%.2f span=%.2fm (view H=%.2fm)",
+         mainCount, kCols, kRowCount, kLayoutScale,
+         static_cast<float>(kRowCount - 1) * kRowPitch * kLayoutScale, 2.0f * kHalfViewH);
 }
 
 void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
     // 移除已消失/不再列出的卡（含弹层：IsWindowVisible 变假后下一帧快照即销毁）
-    // 删掉主卡必须重排：否则洞里永远空着、rows = maxSlot/kCols+1 不降、layoutScale 只缩不回弹（棘轮）。
+    // A 方案：删卡不重排、不再置 needLayout。槽位是固定的 5×5 网格，删掉一张就留一个洞，
+    // 后面的新卡先填这些洞（见下面"填最小空闲槽"），所以不需要整体让位；
+    // 缩放恒为 0.89 之后，"rows 不降 → layoutScale 只缩不回弹"的棘轮也从根上没了。
     bool needLayout = false;
     cards_.erase(std::remove_if(cards_.begin(), cards_.end(),
                                 [&](const Card& c) {
                                     for (const auto& w : windows)
                                         if (w.hwnd == c.hwnd) return false;
-                                    if (!c.isPopup) needLayout = true;
                                     return true;
                                 }),
                  cards_.end());
@@ -277,7 +271,8 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             if (fabsf(aspect - existing->aspect) > 0.01f) {   // 窗口被改大小时卡片跟着换比例
                 existing->aspect = aspect;
                 ApplySize(*existing);
-                needLayout = true;
+                // A 方案：这里不再置 needLayout。缩放恒定后卡片尺寸只跟自身 window 比例有关，
+                // 不会因为"某张卡变高一点"而让整面墙重新算缩放/重新排位（那样用户会看到全墙跳一下）。
             }
             continue;
         }
@@ -321,10 +316,10 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             // 只有重启（冷启动按槽位重铺）才出现。
             // 现在分两种：
             //   ① 冷启动，或"从某张卡里弹出来的子窗"（能找到来源卡）→ 仍走自由落位，位置跟着父卡/墙面；
-            //   ② 无来源的顶层新窗口 → 填**最小空闲槽**并入墙，再 RelayoutSlots 等比缩小让位。
+            //   ② 无来源的顶层新窗口 → 填**最小空闲槽**并入墙（A 方案：槽位固定 5×5，不再让大家让位）。
             //      为什么不是 maxSlot+1：那会让槽号单调上涨（关掉 slot=5 的卡，下次新窗拿 22，
-            //      洞永远留在 5）→ rows = maxSlot/kCols + 1 不降 → layoutScale 只缩不回弹，形成棘轮。
-            //      填洞不改变任何现有卡的相对顺序，不是"整墙重排"。
+            //      洞永远留在 5），测速时表现为"洞一直空着、墙越用越稀"。
+            //      填洞不改变任何现有卡的相对顺序，也不是"整墙重排"。
             Card* srcCard = coldStart ? nullptr : FindSourceCard(w.hwnd);
             if (coldStart || !srcCard) {
                 int slot = 0;
@@ -334,6 +329,11 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
                         if (!e.isPopup && e.slot == slot) { used = true; break; }
                     if (!used) break;
                 }
+                if (slot >= kSlotCount) {   // 25 格已满：超过一页的窗口暂时叠在最末格上，不另起第二页
+                    Logf(L"[scene] wall full (%d slots), card hwnd=%p stacked on slot=%d \"%s\"",
+                         kSlotCount, w.hwnd, kSlotCount - 1, w.title.substr(0, 24).c_str());
+                    slot = kSlotCount - 1;
+                }
                 c.pinned = false;
                 c.arrivalFree = false;
                 c.dragging = false;
@@ -341,7 +341,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
                 Logf(L"[scene] new card hwnd=%p slot=%d %s \"%s\"", c.hwnd, c.slot,
                      c.capturable ? L"live" : L"grey", c.title.substr(0, 24).c_str());
                 cards_.push_back(std::move(c));
-                needLayout = true;
+                // A 方案：不再置 needLayout。卡片已经按固定槽位落好，缩放恒定、别人不用让位。
                 continue;
             }
             c.pinned = true;
