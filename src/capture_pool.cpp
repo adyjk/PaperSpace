@@ -534,10 +534,20 @@ void CapturePool::Tick() {
         if (impl_->statWindowStart == 0) impl_->statWindowStart = nowMs;
         if (nowMs - impl_->statWindowStart >= 3000) {
             const double secs = static_cast<double>(nowMs - impl_->statWindowStart) / 1000.0;
+            // stuck：已入队但到期时刻都过了还没回执的卡数。正常运行应恒为 0，
+            // 一旦 >0 就说明某张卡又冻结了（P0b 回归的唯一硬判据）。
+            // gdiGrabInFlight / gdiNextMs 只由主线程（本函数）改写，这里无需加锁。
+            uint32_t stuck = 0, gdiCards = 0;
+            for (auto& kv : impl_->entries) {
+                const auto& e = kv.second;
+                if (!e->gdiStatic) continue;
+                ++gdiCards;
+                if (e->gdiGrabInFlight && nowMs >= e->gdiNextMs) ++stuck;
+            }
             std::lock_guard<std::mutex> lk(impl_->grabMx);
-            Logf(L"[cap] gdi_grabs=%u avg=%.1f/s max=%ums queue_peak=%u",
+            Logf(L"[cap] gdi_grabs=%u avg=%.1f/s max=%ums queue_peak=%u cards=%u stuck=%u",
                  impl_->statGrabs, impl_->statGrabs / (secs > 0 ? secs : 1.0),
-                 impl_->statGrabMaxMs, impl_->statQueuePeak);
+                 impl_->statGrabMaxMs, impl_->statQueuePeak, gdiCards, stuck);
             impl_->statWindowStart = nowMs;
             impl_->statGrabs = 0;
             impl_->statGrabMaxMs = 0;
