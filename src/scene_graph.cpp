@@ -534,7 +534,15 @@ void SceneGraph::ResetLayout() {
         if (c.arrivalFree) {       // 自由落位的新卡：R 重置时才正式入墙（排到墙尾）
             c.arrivalFree = false;
             c.arriveAnim = false;
-            c.slot = ++maxSlot;
+            // A 方案：墙只有 25 格，排到墙尾也不能越过 kSlotCount-1，否则 SlotY 会把卡送到视野下方。
+            int next = maxSlot + 1;
+            if (next >= kSlotCount) {
+                Logf(L"[scene] wall full (%d slots) on reset, card hwnd=%p stacked on slot=%d",
+                     kSlotCount, c.hwnd, kSlotCount - 1);
+                next = kSlotCount - 1;
+            }
+            c.slot = next;
+            maxSlot = next;
         }
         PlaceAtSlot(c, c.slot);
         c.scale = 1.0f;
