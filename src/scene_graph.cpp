@@ -237,10 +237,13 @@ void SceneGraph::RelayoutSlots() {
 
 void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
     // 移除已消失/不再列出的卡（含弹层：IsWindowVisible 变假后下一帧快照即销毁）
+    // 删掉主卡必须重排：否则洞里永远空着、rows = maxSlot/kCols+1 不降、layoutScale 只缩不回弹（棘轮）。
+    bool needLayout = false;
     cards_.erase(std::remove_if(cards_.begin(), cards_.end(),
                                 [&](const Card& c) {
                                     for (const auto& w : windows)
                                         if (w.hwnd == c.hwnd) return false;
+                                    if (!c.isPopup) needLayout = true;
                                     return true;
                                 }),
                  cards_.end());
@@ -256,7 +259,6 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             else ++it;
         }
     }
-    bool needLayout = false;
     std::vector<size_t> newIdx;
     for (size_t wi = 0; wi < windows.size(); ++wi) {
         const auto& w = windows[wi];
