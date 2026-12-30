@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -368,8 +369,10 @@ struct CapturePool::Impl {
     uint32_t                               gdiPhaseSeq = 0;   // 相位分配用的序号（只在新建 GDI 条目的首次入队时自增）
     // 打点：抓帧耗时与队列峰值，每 3 秒打一行 [cap] 日志
     ULONGLONG                              statWindowStart = 0;
-    uint32_t                               statGrabs = 0;
+    uint32_t                               statGrabs = 0;      // 尝试次数（含失败）
+    uint32_t                               statFails = 0;      // 其中失败次数（PrintWindow 返回 FALSE / 窗口失效）
     uint32_t                               statGrabMaxMs = 0;
+    uint32_t                               statUploadMaxMs = 0; // GdiUpload（主线程 UpdateSubresource）最慢一次
     uint32_t                               statQueuePeak = 0;
     std::map<HWND, std::vector<BYTE>>       grabDone;
     std::map<HWND, std::pair<UINT, UINT>>   grabDoneSize;
@@ -409,10 +412,20 @@ bool CapturePool::Init(ID3D11Device* device, ID3D11DeviceContext* context) {
                 Sleep(20);
                 continue;
             }
-            if (!IsWindow(h)) continue;
+            if (!IsWindow(h)) {
+                // 窗口在入队和处理之间被销毁/暂时失效（Sync 的 erase 有时滞，hwnd 也可能被复用）。
+                // 这里 continue 不投回执，主线程 have 永远 false、gdiGrabInFlight 永不复位，
+                // 又变成"卡片永久冻结"——和 PrintWindow 失败是同一个洞的两个口子，必须一起堵。
+                // 若条目已经不在了，这条回执没人取，留在 grabDone 里也无害（hwnd 复用时会被覆盖）。
+                std::lock_guard<std::mutex> lk(impl->grabMx);
+                impl->grabDone[h] = std::vector<BYTE>();
+                impl->grabDoneSize[h] = std::make_pair(0u, 0u);
+                continue;
+            }
             const ULONGLONG t0 = GetTickCount64();
             std::vector<BYTE> px;
             UINT w = 0, hh = 0;
+            bool failed = false;
             if (PrintWindowToBgra(h, px, w, hh)) {
                 std::lock_guard<std::mutex> lk(impl->grabMx);
                 impl->grabDone[h] = std::move(px);
@@ -423,11 +436,13 @@ bool CapturePool::Init(ID3D11Device* device, ID3D11DeviceContext* context) {
                 std::lock_guard<std::mutex> lk(impl->grabMx);
                 impl->grabDone[h] = std::vector<BYTE>();
                 impl->grabDoneSize[h] = std::make_pair(0u, 0u);
+                failed = true;
             }
             {
                 const uint32_t dt = static_cast<uint32_t>(GetTickCount64() - t0);
                 std::lock_guard<std::mutex> lk(impl->grabMx);
-                impl->statGrabs++;
+                impl->statGrabs++;                 // 尝试次数（含失败）
+                if (failed) impl->statFails++;     // 失败次数：avg 看的是成功率，不能混
                 if (dt > impl->statGrabMaxMs) impl->statGrabMaxMs = dt;
             }
         }
@@ -545,12 +560,17 @@ void CapturePool::Tick() {
                 if (e->gdiGrabInFlight && nowMs >= e->gdiNextMs) ++stuck;
             }
             std::lock_guard<std::mutex> lk(impl_->grabMx);
-            Logf(L"[cap] gdi_grabs=%u avg=%.1f/s max=%ums queue_peak=%u cards=%u stuck=%u",
-                 impl_->statGrabs, impl_->statGrabs / (secs > 0 ? secs : 1.0),
-                 impl_->statGrabMaxMs, impl_->statQueuePeak, gdiCards, stuck);
+            // tries=尝试次数（含失败），ok=成功张数/秒（验收口径看这个），fails=失败次数，
+            // max=PrintWindow 最慢，upmax=GdiUpload 最慢（主线程尖刺），stuck 见上。
+            const uint32_t okGrabs = impl_->statGrabs - impl_->statFails;
+            Logf(L"[cap] gdi_tries=%u ok=%u fails=%u ok/s=%.1f max=%ums upmax=%ums queue_peak=%u cards=%u stuck=%u",
+                 impl_->statGrabs, okGrabs, impl_->statFails, okGrabs / (secs > 0 ? secs : 1.0),
+                 impl_->statGrabMaxMs, impl_->statUploadMaxMs, impl_->statQueuePeak, gdiCards, stuck);
             impl_->statWindowStart = nowMs;
             impl_->statGrabs = 0;
+            impl_->statFails = 0;
             impl_->statGrabMaxMs = 0;
+            impl_->statUploadMaxMs = 0;
             impl_->statQueuePeak = 0;
         }
     }
@@ -608,17 +628,27 @@ void CapturePool::Tick() {
             const ULONGLONG nowMs = GetTickCount64();
             if (have) {
                 e->gdiGrabInFlight = false;
-                if (pw && ph && GdiUpload(*e, impl_->device, impl_->context, px, pw, ph)) {
+                const ULONGLONG u0 = GetTickCount64();
+                const bool uploaded = (pw && ph && GdiUpload(*e, impl_->device, impl_->context, px, pw, ph));
+                {
+                    // 上传（UpdateSubresource 31.6MiB/张）在主线程，慢上传会直接顶住整个帧循环，
+                    // 所以它必须单独打点，不能被 PrintWindow 的 max 掩盖掉。
+                    const uint32_t udt = static_cast<uint32_t>(GetTickCount64() - u0);
+                    std::lock_guard<std::mutex> lk(impl_->grabMx);
+                    if (udt > impl_->statUploadMaxMs) impl_->statUploadMaxMs = udt;
+                }
+                if (uploaded) {
                     e->failed = false;
                     e->gdiFailStreak = 0;
                 } else {
                     // 0×0 回执 = 抓帧失败。不复位 inFlight 就是原来那个"永久冻结"的 bug；
                     // 但复位之后若仍按 2 秒节奏重试，长期失败的窗口会一直占掉 8 个队列位子之一，
-                    // 所以这里做指数退避（4s→8→16→32→60s 封顶），一旦抓到就回到 2 秒。
+                    // 所以这里做指数退避，序列 4→8→16→32→60s 封顶，一旦抓到就回到 2 秒。
+                    // （sh 上限必须取 5：4 只能到 32s，60000 那个截断永远用不上。）
                     // 注意：不能复用 failed/failedAtMs，因为清理段（429-436）会 StopEntry+erase，
                     // GDI 条目被删要重走 concealed→300ms WGC→GDI，卡片会闪一下。
                     ++e->gdiFailStreak;
-                    const unsigned sh = e->gdiFailStreak < 5 ? static_cast<unsigned>(e->gdiFailStreak) : 4u;
+                    const unsigned sh = e->gdiFailStreak < 5 ? static_cast<unsigned>(e->gdiFailStreak) : 5u;
                     const ULONGLONG backoff = (2000ull << sh) > 60000ull ? 60000ull : (2000ull << sh);
                     e->gdiNextMs = nowMs + backoff;
                     if (e->gdiFailStreak == 1 || e->gdiFailStreak % 10 == 0)
@@ -628,7 +658,11 @@ void CapturePool::Tick() {
             }
             if (!e->gdiGrabInFlight && nowMs >= e->gdiNextMs) {
                 std::lock_guard<std::mutex> lk(impl_->grabMx);
-                if (impl_->grabQueue.size() < 8) {
+                // 去重：条目被 erase 后重建时，队列里可能还残留同一个 hwnd 的旧请求，
+                // 再入队就会抓两次、两条回执只消费一条，剩下那条会在下一次 Tick 被当成本次结果，
+                // 把 inFlight 提前复位（回执错配）。入队前先查一遍最省事，且不需要工作线程去摸 entries。
+                const bool dup = std::find(impl_->grabQueue.begin(), impl_->grabQueue.end(), hwnd) != impl_->grabQueue.end();
+                if (!dup && impl_->grabQueue.size() < 8) {
                     impl_->grabQueue.push_back(hwnd);
                     if (impl_->grabQueue.size() > impl_->statQueuePeak)
                         impl_->statQueuePeak = static_cast<uint32_t>(impl_->grabQueue.size());
