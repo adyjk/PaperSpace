@@ -102,6 +102,8 @@ bool           g_resetKey = false;
 bool           g_toggleView = false;
 bool           g_firstPerson = false;   // false = 第三人称（默认）
 bool           g_selfTest = false;      // --entity-selftest：固定初始相机/忽略输入，用于自动截图验收实体
+bool           g_wallpaperMode = false; // --wallpaper：把壳挂到桌面背后的 WorkerW（可行性探针）
+bool           g_wallpaperProgman = false; // --wallpaper-progman：挂 Progman 而不是 0x052C 生成的 WorkerW
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
 bool           g_prevEscInApp = false;
@@ -1274,6 +1276,66 @@ int FixStrayTopmost() {
 //   ② SendInput 轻敲一次 Alt，让系统认为本进程“刚收到输入”，解除前台锁后再 SetForegroundWindow；
 //   ③ 仍不行就 AttachThreadInput 附着到当前前台线程再抢。
 // 抢到前台才能收到 WM_MOUSEWHEEL（滚轮消息按前台/光标下窗口路由）。
+// ---- --wallpaper 可行性探针 ------------------------------------------------
+// 经典手法（Wallpaper Engine 同款）：给 Progman 发 0x052C，让它生成一个位于图标层后面的
+// WorkerW；再把我们的窗口 SetParent 进去 → 画面变成"桌面墙纸"，所有真实窗口都在它上面。
+// 这样做是为了验证一条路线：壳不再是 topmost，右键菜单/对话框/输入法全部原生，
+// 就不需要 owner 链、菜单 skip、亮卡、气泡这一整套补丁。
+static BOOL CALLBACK FindWorkerWProc(HWND h, LPARAM lp) {
+    HWND def = FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (def) {
+        HWND w = FindWindowExW(nullptr, h, L"WorkerW", nullptr);
+        if (w) {
+            *reinterpret_cast<HWND*>(lp) = w;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool AttachShellToWallpaper(HWND shell, const RECT& rc, int w, int h, bool useProgman) {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (!progman) {
+        Logf(L"[wallpaper] no Progman window");
+        return false;
+    }
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1500, &res);
+    HWND worker = nullptr;
+    if (useProgman) {
+        worker = progman;   // 变体 B：直接挂在 Progman 上（Progman 不随桌面重排消失）
+    } else {
+        EnumWindows(FindWorkerWProc, reinterpret_cast<LPARAM>(&worker));
+        if (!worker) worker = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);   // Win11 变体
+    }
+    if (!worker) {
+        Logf(L"[wallpaper] no WorkerW after 0x052C");
+        return false;
+    }
+
+    LONG_PTR style = GetWindowLongPtrW(shell, GWL_STYLE);
+    style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD;
+    SetWindowLongPtrW(shell, GWL_STYLE, style);
+    SetParent(shell, worker);
+    SetWindowPos(shell, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // 变体 B（挂 Progman）时的 z 序：Progman 里 DefView(桌面图标) 在上、WorkerW(壁纸绘制) 在下。
+    // 直接放最底会被壁纸盖住，放最上会盖住图标 —— 插到 DefView 正下方：图标在上，我们在中间，壁纸在下。
+    if (useProgman) {
+        HWND defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+        SetWindowPos(shell, defView ? defView : HWND_TOP, 0, 0, w, h,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    LONG_PTR ex = GetWindowLongPtrW(shell, GWL_EXSTYLE);
+    ex &= ~static_cast<LONG_PTR>(WS_EX_TOPMOST);
+    SetWindowLongPtrW(shell, GWL_EXSTYLE, ex);
+
+    const HWND parent = GetParent(shell);
+    const bool top = (GetWindowLongPtrW(shell, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    Logf(L"[wallpaper] attached shell=%p worker=%p parent=%p topmost=%d monitor=(%d,%d)-(%d,%d) size=%dx%d",
+         shell, worker, parent, top ? 1 : 0, rc.left, rc.top, rc.right, rc.bottom, w, h);
+    return parent == worker;
+}
+
 void BringShellFront() {
     ShowWindow(g_shell, SW_SHOW);
     // 壳是“全屏置顶 3D 壳”：恢复前台时保持 WS_EX_TOPMOST，不能先置顶再取消，
@@ -4475,6 +4537,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
+    g_wallpaperMode = wcsstr(GetCommandLineW(), L"--wallpaper") != nullptr;
+    g_wallpaperProgman = wcsstr(GetCommandLineW(), L"--wallpaper-progman") != nullptr;
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
     g_startTick = GetTickCount64();
     if (const wchar_t* rt = wcsstr(GetCommandLineW(), L"--ray-test=")) {
@@ -4565,6 +4629,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    // --wallpaper：可行性探针。把壳挂到桌面背后的 WorkerW 上（Wallpaper Engine 同一手法），
+    // 壳从"全屏置顶"变成"桌面墙纸"：真实窗口、右键菜单、对话框、输入法全在壳前面、全部原生，
+    // 再不需要 owner 链/菜单 skip/亮卡这一整套补丁。代价：视角不能飞（飞行态仍需镜像）。
+    if (g_wallpaperMode) {
+        if (!AttachShellToWallpaper(g_shell, rc, w, h, g_wallpaperProgman)) {
+            Logf(L"[wallpaper] attach failed (falling back to normal topmost shell)");
+        }
+    }
+
     if (!g_renderer.Init(g_shell, static_cast<UINT>(w), static_cast<UINT>(h))) {
         MessageBoxW(g_shell, L"Renderer init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
         return 2;
@@ -4603,7 +4676,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
          SceneGraph::SlotPitchY() * 100.0f, g_scene.Cards().size());
 
     RegisterHotKey(g_shell, kHotkeyToggle, MOD_CONTROL | MOD_ALT, VK_SPACE);
-    if (wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
+    if (!g_wallpaperMode && wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
     if (!g_selfTest) g_input.Capture(g_shell);
 
     if (!g_entityBridge.Start(g_bridgePort)) {
@@ -5749,6 +5822,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
         }
         g_loopPhase.store(4);   // present
+        // --wallpaper 探针：父窗（WorkerW）一旦被桌面重排销毁，壳会跟着被销毁 —— 必须喊出来，
+        // 否则进程还在跑、屏幕上什么都没有（"僵尸实例"）。
+        if (g_wallpaperMode) {
+            static ULONGLONG wpChk = 0, wpLog = 0, wpZLog = 0;
+            const ULONGLONG t = GetTickCount64();
+            if (t - wpChk > 700) {
+                wpChk = t;
+                const HWND wpParent = GetParent(g_shell);
+                const bool shellAlive = IsWindow(g_shell) != FALSE;
+                const bool parentAlive = wpParent && IsWindow(wpParent);
+                if (!shellAlive || !parentAlive) {
+                    if (t - wpLog > 5000) {
+                        wpLog = t;
+                        Logf(L"[wallpaper] LOST shell=%p shellAlive=%d parent=%p parentAlive=%d（窗口已被父窗销毁带走）",
+                             g_shell, shellAlive ? 1 : 0, wpParent, parentAlive ? 1 : 0);
+                    }
+                } else if (g_wallpaperProgman) {
+                    // 换壁纸 / 个性化设置会让 explorer 重造"壁纸绘制层"，它插在 DefView 下方把我们挤下去，
+                    // 于是墙被壁纸盖住。每次检查都断言"我们紧贴 DefView 下方"，挤下去就重新插回去。
+                    const HWND defView = FindWindowExW(wpParent, nullptr, L"SHELLDLL_DefView", nullptr);
+                    if (defView) {
+                        const HWND prev = GetWindow(g_shell, GW_HWNDPREV);
+                        if (prev != defView) {
+                            SetWindowPos(g_shell, defView, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            if (t - wpZLog > 2000) {
+                                wpZLog = t;
+                                Logf(L"[wallpaper] z-order re-assert: prev=%p defView=%p", prev, defView);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         g_renderer.EndFrame();
         if (wantFullShot) {
             std::vector<BYTE> bgra;
