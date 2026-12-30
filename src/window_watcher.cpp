@@ -266,10 +266,22 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     // 锚点用 GW_OWNER 链自己上溯，而不是 GA_ROOTOWNER：WinForms ShowDialog 的弹窗带
     // WS_EX_APPWINDOW（实测 ex=0x50100），GA_ROOTOWNER 会直接返回它自己。
     // 找不到合格主窗（可见 / 非工具窗 / 有标题 / 非排除类）就退回主窗口路径，别把窗悄悄丢掉。
+    // 两道保险，缺一不可：
+    //  ① 取链上【最外层】那扇合格主窗当锚点（不是第一个合格的）。浮层不能套浮层，
+    //     A(主窗)→B(对话框)→C(B 里再弹的错误框) 里 B、C 都必须落到 A 头上，否则 C 会挂到
+    //     B 的浮卡上，SceneGraph 只认“主卡当父卡”，找不到就把 C 甩到焦点卡，层级乱。
+    //  ② 判“这是对话框”必须有硬证据（#32770 / WS_EX_DLGMODALFRAME / WS_EX_CONTROLPARENT /
+    //     比锚点小），不能只看“有 owner”：有些程序的主窗 owner 是个可见的启动器/splash，
+    //     只看 owner 会把主窗从墙上吞掉，比多占一格严重。证据不足宁可多占一格。
+    constexpr int kMaxOwnerHops = 4;
     HWND ownerAnchor = nullptr;
     if (!tool && !systemOverlay && !xamlHost && titleLen > 0) {
+        const LONG_PTR hex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        bool dialogish = EqualsNoCase(cls, L"#32770") || (hex & WS_EX_DLGMODALFRAME) != 0 ||
+                         (hex & WS_EX_CONTROLPARENT) != 0;
         HWND up = GetWindow(hwnd, GW_OWNER);
-        for (int guard = 0; up && guard < 4; ++guard) {
+        int hops = 0;
+        for (; up && hops < kMaxOwnerHops; ++hops) {
             const HWND top = GetAncestor(up, GA_ROOT);
             if (!top || top == hwnd || top == ctx.shell) break;
             wchar_t ocls[160] = {};
@@ -278,10 +290,29 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
             if (IsWindowVisible(top) && !(oex & WS_EX_TOOLWINDOW) && GetWindowTextLengthW(top) > 0 &&
                 !IsExcludedClass(ocls) && !EqualsNoCase(ocls, L"Windows.UI.Core.CoreWindow") &&
                 !IsXamlPopupHostClass(ocls)) {
-                ownerAnchor = top;
-                break;
+                ownerAnchor = top;      // 不 break：继续往上走，最后留下最外层那扇
             }
             up = GetWindow(top, GW_OWNER);
+        }
+        if (up && hops >= kMaxOwnerHops) {
+            Logf(L"[window] owner chain truncated hwnd=%p hops=%d -> %s", hwnd, hops,
+                 ownerAnchor ? L"popup" : L"main");
+        }
+        if (!dialogish && ownerAnchor) {   // 真对话框通常比父窗小；主窗被小 splash 拥有时反过来
+            RECT af{}, sf{};
+            if (GetFrameRect(ownerAnchor, &af) && GetFrameRect(hwnd, &sf)) {
+                const long long aarea = static_cast<long long>(af.right - af.left) * (af.bottom - af.top);
+                const long long sarea = static_cast<long long>(sf.right - sf.left) * (sf.bottom - sf.top);
+                if (aarea > 0 && sarea > 0 && sarea < aarea) dialogish = true;
+            }
+        }
+        if (ownerAnchor && !dialogish) {
+            Logf(L"[window] owned, no dialog evidence -> keep main hwnd=%p class=%ls anchor=%p", hwnd, cls, ownerAnchor);
+            ownerAnchor = nullptr;
+        }
+        if (ownerAnchor) {
+            Logf(L"[window] dialog -> popup hwnd=%p class=%ls ex=0x%llX anchor=%p", hwnd, cls,
+                 static_cast<unsigned long long>(hex), ownerAnchor);
         }
     }
 
@@ -326,6 +357,14 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const bool isClassicMenu = EqualsNoCase(cls, L"#32768");
     // XAML 宿主即使无 owner（Win11 右键菜单常见）也必须走弹层路径，后续按焦点卡做窗口相对定位。
     if (!tool && !directOwner && !isClassicMenu && !xamlHost) return TRUE;   // 其它无 owner 的普通顶层窗交给主路径/忽略
+
+    // 对话框内部的辅助条（文件对话框里那条窄工具条）：无标题、自己还有 owner（即 owner 本身也是被拥有的弹窗）。
+    // 画出来看不清也点不了，只是噪音。判据用 owner 链而不是宽高——按尺寸过滤换个 DPI 就失效。
+    if (!systemOverlay && !isClassicMenu && !xamlHost && title.empty() && directOwner &&
+        GetWindow(directOwner, GW_OWNER)) {
+        Logf(L"[window] skip dialog helper hwnd=%p class=%ls owner=%p (无标题且挂在弹窗上)", hwnd, cls, directOwner);
+        return TRUE;
+    }
 
     HWND parent = nullptr;
     const HWND root = GetAncestor(hwnd, GA_ROOTOWNER);

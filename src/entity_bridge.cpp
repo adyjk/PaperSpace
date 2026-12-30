@@ -405,9 +405,13 @@ std::string EntityBridge::SnapshotJson() const {
         std::lock_guard<std::mutex> lock(stateMtx_);
         s = snap_;
     }
+    int wallCount = 0, popupCount = 0;
+    for (const auto& c : s.cards) (c.popup ? popupCount : wallCount) += 1;
     std::ostringstream o;
     o << std::fixed << std::setprecision(3);
-    o << "{\"ok\":true,\"seq\":" << s.seq
+    // wallCount / popupCount 是聚合字段：消费者别自己数 cards.length（cards 里混了浮层）
+    o << "{\"ok\":true,\"wallCount\":" << wallCount << ",\"popupCount\":" << popupCount
+      << ",\"seq\":" << s.seq
       << ",\"owner\":\"" << JsonEscW(EntityOwnerName(s.owner)) << "\""
       << ",\"phase\":\"" << JsonEscW(EntityPhaseName(s.phase)) << "\""
       << ",\"moving\":" << (s.moving ? "true" : "false")

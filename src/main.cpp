@@ -661,13 +661,14 @@ Card* AgentFindCard(const std::wstring& title, int preferIndex) {
     const auto& cards = g_scene.Cards();
     if (preferIndex >= 0 && preferIndex < static_cast<int>(cards.size())) {
         const Card& c = cards[static_cast<size_t>(preferIndex)];
-        if (AgentTitleMatch(c.title, title)) return g_scene.At(preferIndex);
+        if (!c.isPopup && AgentTitleMatch(c.title, title)) return g_scene.At(preferIndex);
     }
     // 标题不唯一时取离实体最近的那张（消歧规则固定，不靠手感）
     Card* best = nullptr;
     float bestD = 0.0f;
     for (size_t i = 0; i < cards.size(); ++i) {
         const Card& c = cards[i];
+        if (c.isPopup) continue;   // 浮层是静态贴图：能匹配上但不能拖，否则数值 0.00% 通过、现实没动（假绿）
         if (!AgentTitleMatch(c.title, title)) continue;
         const float dx = c.center.x - g_entity.pos.x;
         const float dy = c.center.y - g_entity.pos.y;
@@ -676,6 +677,13 @@ Card* AgentFindCard(const std::wstring& title, int preferIndex) {
         if (!best || d < bestD) { best = g_scene.At(static_cast<int>(i)); bestD = d; }
     }
     return best;
+}
+
+// 意图只在浮层里命中（例如用户说"另存为"）——要能给一句人话，而不是静默丢弃
+bool AgentTitleOnlyInPopups(const std::wstring& title) {
+    for (const Card& c : g_scene.Cards())
+        if (c.isPopup && AgentTitleMatch(c.title, title)) return true;
+    return false;
 }
 
 void AgentAbort(const wchar_t* why) {
@@ -821,6 +829,8 @@ void EntityAgentSubmit(bool userActive) {
             it->uTarget = std::max(-0.5f, std::min(0.5f, it->uTarget));
             it->vTarget = std::max(-0.5f, std::min(0.5f, it->vTarget));
             Logf(L"[agent] WARN clamped uv -> (%.2f,%.2f)", it->uTarget, it->vTarget);
+            // 不静默改写：说一句到哪为止，否则事后对不上账
+            SayBubble(L"到头了，最远只能到卡边", 2000);
         }
         Logf(L"[agent] intent src=%s target=%s title=\"%s\" press(%.2f,%.2f)->(%.2f,%.2f) ttl=%dms matches=%zu%s",
              ps::IntentSourceName(it->source), ps::TargetSourceName(it->targetSource),
@@ -871,7 +881,18 @@ void EntityAgentStep() {
         Card* c = AgentFindCard(it.titleMatch, it.preferIndex);
         if (!c) {
             g_intentQueue.NoteGateDrop();
-            Logf(L"[agent] gate: title \"%s\" not in scene, drop seq=%llu", it.titleMatch.c_str(), it.seq);
+            if (AgentTitleOnlyInPopups(it.titleMatch)) {
+                Logf(L"[agent] gate: title \"%s\" only in popup (static, not draggable), drop seq=%llu",
+                     it.titleMatch.c_str(), it.seq);
+                // 规则适配器每帧都会产一条，气泡不能跟着每帧喊：2 秒最多说一次
+                static uint64_t popupSaidAtMs = 0;
+                if (AgentNow() - popupSaidAtMs > 2000) {
+                    popupSaidAtMs = AgentNow();
+                    SayBubble(L"这是弹窗，我碰不了", 2500);
+                }
+            } else {
+                Logf(L"[agent] gate: title \"%s\" not in scene, drop seq=%llu", it.titleMatch.c_str(), it.seq);
+            }
             return;
         }
         if (c->claim == CardClaim::User) {
@@ -5519,10 +5540,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             };
             const float hl[4] = {1.0f, 0.55f, 0.15f, 1.0f};   // 用户拖动中：橙
             const float nb[4] = {0.25f, 0.70f, 1.00f, 1.0f};   // 用户悬停：蓝
+            const float popCol[4] = {1.00f, 0.72f, 0.22f, 1.0f};   // 弹层常驻：琥珀
             if (g_mode == InputMode::Scene && g_settings.showHoverBorder) {
                 drawBorder(c.hoverBy[0], (c.claim == CardClaim::User && c.dragging) ? hl : nb);
             }
             drawBorder(c.hoverBy[1], entityCol);
+            // 弹层是静态贴图（点了不会真的动对话框）：常驻琥珀描边，先让人看出"这是预览不是活窗口"，
+            // 否则用户会去点、会以为卡死。（二期开活帧 + 输入直通后再换成正常描边）
+            if (c.isPopup) drawBorder(1.0f, popCol);
 
             ID3D11ShaderResourceView* srv = nullptr;
             UINT tw = 0, th = 0;
