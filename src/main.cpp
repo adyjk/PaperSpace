@@ -106,6 +106,7 @@ bool           g_selfTest = false;      // --entity-selftest：固定初始相�
 bool           g_wallpaperMode = false; // --wallpaper：把壳挂到桌面背后的 WorkerW（可行性探针）
 bool           g_wallpaperProgman = false; // --wallpaper-progman：挂 Progman 而不是 0x052C 生成的 WorkerW
 bool           g_deskMode = false;         // --desk：墙纸层 + 真窗口隐形贴片（不挡桌面、不挡点击，仍在出帧）
+bool           g_deskArmed = false;        // --desk：是否"接管"了墙（true 才抓光标/能转头点卡；默认 false = 鼠标完全归用户）
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
 bool           g_prevEscInApp = false;
@@ -1410,6 +1411,20 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
     if (newly) Logf(L"[desk] conceal +%zu (total=%zu active=%p)", newly, g_concealed.size(), g_deskActive);
 }
 
+// --desk 的"接管/交还"开关：墙是桌面本身，默认绝不能把系统光标锁死（否则用户整台电脑都动不了）。
+// 只有 arm=1（Ctrl+Alt+Space）时才 Capture：此时才有准星、才能转头/点卡；点卡揭开真窗或按 ESC 立刻交还。
+void DeskArmToggle() {
+    if (!g_deskMode) return;
+    g_deskArmed = !g_deskArmed;
+    if (g_deskArmed) {
+        g_input.Capture(g_shell);
+        g_prevLButton = true;   // 接管瞬间的残留按键不当成一次点击
+    } else {
+        g_input.Release();
+    }
+    Logf(L"[desk] arm=%d (Ctrl+Alt+Space 切换；arm 时抓光标可转头/点卡)", g_deskArmed ? 1 : 0);
+}
+
 void BringShellFront() {
     ShowWindow(g_shell, SW_SHOW);
     // 墙纸态：壳是 Progman 的子窗，置顶/抢前台会把它从墙纸层拉出来，直接破坏桌面形态。
@@ -2158,7 +2173,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HOTKEY:
         // 射线模式下前台是目标窗口、热键会进目标；此处只处理 3D/桌面逻辑下的呼出/隐藏
-        if (wp == kHotkeyToggle && g_mode != InputMode::RayPointer) ToggleShell();
+        if (wp == kHotkeyToggle && g_mode != InputMode::RayPointer) {
+            // --desk：Ctrl+Alt+Space 不是"隐藏壳"（墙就是桌面，隐藏了只剩裸桌面），而是"接管/交还"光标
+            if (g_deskMode) DeskArmToggle();
+            else ToggleShell();
+        }
         return 0;
     case WM_INPUT: {
         // 射线模式：物理鼠标位移走 RawInput（与光标被 SetCursorPos 钉住无关），累积后移动虚拟瞄准点
@@ -2234,7 +2253,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         LeaveSettingsToScene();   // 设置页 ESC 固定保留：回到 3D 场景
                     }
                 } else if (g_mode == InputMode::Scene) {
-                    EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页（固定保留）
+                    if (!g_deskMode) EnterSettings(L"ESC in 3D");   // 3D 第一下：先进入设置页（固定保留）
+                    // --desk：ESC 是"交还鼠标"，由帧循环里的 DeskArmToggle 处理（墙纸态设置页拿不到键盘焦点）
                 }
                 // 射线/卡片指针模式：退出键由 RayKeyboardProc / 帧循环轮询 exitKey 处理，
                 // 不再硬编码 ESC（改绑后 ESC 可原样传给目标窗口）
@@ -4678,6 +4698,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LoadUserSettings(g_settings);
     ps::SetOnlyCurrentDesktop(g_settings.onlyCurrentDesktop);
     g_firstPerson = g_settings.firstPerson;
+    if (g_deskMode && g_firstPerson) {
+        // --desk 强制第三人称总览：第一人称会站在卡片中间，桌面只剩两三张卡（用户感知=场景没渲染了）
+        g_firstPerson = false;
+        g_settings.firstPerson = false;
+        Logf(L"[desk] force third-person overview (first-person unavailable in --desk)");
+    }
     Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls confineKey=%ls enterKey=%ls resetKey=%ls viewKey=%ls",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
          g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
@@ -4797,7 +4823,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     RegisterHotKey(g_shell, kHotkeyToggle, MOD_CONTROL | MOD_ALT, VK_SPACE);
     if (!g_wallpaperMode && wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
-    if (!g_selfTest) g_input.Capture(g_shell);
+    if (!g_selfTest && !g_deskMode) g_input.Capture(g_shell);
+    else if (g_deskMode) Logf(L"[desk] cursor left FREE at startup (Ctrl+Alt+Space = 接管墙；ESC = 交还)");
 
     if (!g_entityBridge.Start(g_bridgePort)) {
         Logf(L"[entity] bridge start failed on 127.0.0.1:%u (continuing without HTTP control)", g_bridgePort);
@@ -5083,9 +5110,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_settingsTab = tab;
             RebuildSettingsSrv();
         }
-        // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
+        // --desk 未"接管"时不跑 3D 操控轮询：Poll 会把系统光标拉回屏幕中心（用户感知=鼠标被墙抢走）。
+        // 这时候墙只是一张活的桌面画，鼠标键盘全归用户；Ctrl+Alt+Space 接管后才有准星。
+        const bool deskPassive = g_deskMode && !g_deskArmed;
         float mdx = 0.0f, mdy = 0.0f;
-        if (g_mode == InputMode::Scene && !g_selfTest && !g_chat.open) {
+        if (g_mode == InputMode::Scene && !g_selfTest && !g_chat.open && !deskPassive) {
+        // --desk 接管态：ESC = 交还鼠标（不是进设置、不是退出），因为墙纸态壳抢不到前台、设置页也用不了键盘。
+        if (g_deskMode) {
+            static bool prevEscArmed = false;
+            const bool escNow = KeyDown(VK_ESCAPE);
+            if (escNow && !prevEscArmed) { prevEscArmed = true; DeskArmToggle(); }
+            else if (!escNow) prevEscArmed = false;
+        }
         // 3D 场景快捷操作（默认 Enter 进入选中窗口 / R 重置布局 / V 切换视角），均可在设置里改绑
         {
             static bool prevEnter = false, prevReset = false, prevView = false;
@@ -5637,6 +5673,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_resetKey) {
             g_resetKey = false;
             g_scene.ResetLayout();
+            if (g_deskMode) {
+                // 桌面模式多一条：把相机也"回正"朝向墙。否则在别处转头/低头之后再按 R，
+                // 墙还是看不见（用户会觉得"场景不渲染了"）。
+                pl.pos = XMFLOAT3(0.0f, kPlayerStartY, 0.0f);
+                pl.yaw = 0.0f;
+                pl.pitch = 0.0f;
+                Logf(L"[desk] camera reset -> facing wall (yaw=0 pitch=0)");
+            }
         }
 
         // ---------------- 6. 单击（松开且未拖动）→ 进入真实窗口（选4：不搬/不缩窗口，原生操作，ESC 回 3D）----------------
@@ -5645,8 +5689,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (userClick >= 0) {
             Card* c = g_scene.At(userClick);
             if (c) {
-                Logf(L"[click] src=user card=%d hwnd=%p -> EnterRayPointer (射线指针模式，ESC 回 3D)", userClick, c->hwnd);
-                EnterRayPointer(c, cam, viewTanHalfX, w, h);
+                if (g_deskMode && !c->isPopup) {
+                    // --desk：点卡 = 把那扇窗口从隐形贴片里揭上来并抢前台（走 ActivateWindow 的 desk 分支）。
+                    // 不走射线指针：射线指针要"把系统光标钉到壳后面看得见的真窗口"，而 desk 下它是 alpha=0，
+                    // 钉过去只会得到一个看不见、点不到的目标（用户感知就是"点了没反应"）。
+                    Logf(L"[click] src=user card=%d hwnd=%p -> ActivateWindow (--desk 揭开真窗)", userClick, c->hwnd);
+                    g_deskArmed = false;
+                    ActivateWindow(c->hwnd);
+                } else {
+                    Logf(L"[click] src=user card=%d hwnd=%p -> EnterRayPointer (射线指针模式，ESC 回 3D)", userClick, c->hwnd);
+                    EnterRayPointer(c, cam, viewTanHalfX, w, h);
+                }
             }
         }
         g_prevLButton = userLmb;
@@ -5655,8 +5708,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_enterKey) {
             g_enterKey = false;
             if (hoverCard) {
-                Logf(L"[click] src=user-enter card hwnd=%p -> EnterRayPointer", hoverCard->hwnd);
-                EnterRayPointer(hoverCard, cam, viewTanHalfX, w, h);
+                if (g_deskMode && !hoverCard->isPopup) {
+                    Logf(L"[click] src=user-enter card hwnd=%p -> ActivateWindow (--desk)", hoverCard->hwnd);
+                    g_deskArmed = false;
+                    ActivateWindow(hoverCard->hwnd);
+                } else {
+                    Logf(L"[click] src=user-enter card hwnd=%p -> EnterRayPointer", hoverCard->hwnd);
+                    EnterRayPointer(hoverCard, cam, viewTanHalfX, w, h);
+                }
             }
         }
         }   // end else (g_mode == InputMode::Scene)
