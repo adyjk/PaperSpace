@@ -64,6 +64,9 @@ struct Entry {
     // 就能拿到活帧；到 deadline 还是一帧没有，才降级成 GDI 静态。
     bool                             otherDesktopTry = false;
     bool                             gdiGrabInFlight = false;   // 已把抓帧请求丢给工作线程
+    int                              gdiFailStreak = 0;        // 连续抓帧/上传失败次数，用于指数退避（成功即清零）
+    uint32_t                         phaseOffsetMs = 0;        // 首轮相位偏移：把 25 张卡的到期时刻摊开，避免挤在同一帧
+    bool                             phaseInit = false;        // 相位是否已经分配过（只偏一次，之后一律 +2000）
     uint64_t                         framesAtStart = 0;         // 建会话时的帧数（判断"真在出帧"还是只闪了一帧）
 
     // 以下由 mtx 保护
@@ -362,6 +365,12 @@ struct CapturePool::Impl {
     // PrintWindow 抓帧工作线程（PrintWindow 会阻塞到目标窗口响应，绝不能跑在主循环上）
     std::mutex                             grabMx;
     std::vector<HWND>                      grabQueue;
+    uint32_t                               gdiPhaseSeq = 0;   // 相位分配用的序号（只在新建 GDI 条目的首次入队时自增）
+    // 打点：抓帧耗时与队列峰值，每 3 秒打一行 [cap] 日志
+    ULONGLONG                              statWindowStart = 0;
+    uint32_t                               statGrabs = 0;
+    uint32_t                               statGrabMaxMs = 0;
+    uint32_t                               statQueuePeak = 0;
     std::map<HWND, std::vector<BYTE>>       grabDone;
     std::map<HWND, std::pair<UINT, UINT>>   grabDoneSize;
     std::atomic<bool>                      grabStop{false};
@@ -401,12 +410,25 @@ bool CapturePool::Init(ID3D11Device* device, ID3D11DeviceContext* context) {
                 continue;
             }
             if (!IsWindow(h)) continue;
+            const ULONGLONG t0 = GetTickCount64();
             std::vector<BYTE> px;
             UINT w = 0, hh = 0;
             if (PrintWindowToBgra(h, px, w, hh)) {
                 std::lock_guard<std::mutex> lk(impl->grabMx);
                 impl->grabDone[h] = std::move(px);
                 impl->grabDoneSize[h] = std::make_pair(w, hh);
+            } else {
+                // 失败也必须投递一个 0×0 的回执：否则主线程的 have 永远为 false，
+                // gdiGrabInFlight 永不复位，这张卡就永久冻结在最后一帧（日志里只表现为"不再刷新"）。
+                std::lock_guard<std::mutex> lk(impl->grabMx);
+                impl->grabDone[h] = std::vector<BYTE>();
+                impl->grabDoneSize[h] = std::make_pair(0u, 0u);
+            }
+            {
+                const uint32_t dt = static_cast<uint32_t>(GetTickCount64() - t0);
+                std::lock_guard<std::mutex> lk(impl->grabMx);
+                impl->statGrabs++;
+                if (dt > impl->statGrabMaxMs) impl->statGrabMaxMs = dt;
             }
         }
     });
@@ -505,6 +527,23 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
 
 void CapturePool::Tick() {
     if (impl_->entries.empty()) return;
+    {
+        // 每 3 秒打一行抓帧打点：gdi 抓了多少张、单张最慢多少、队列峰值多少。
+        // 验收口径：queue_peak 应长期 ≤8（硬上限）且多数时间 0–2；avg=grabs*3000/窗口内秒数。
+        const ULONGLONG nowMs = GetTickCount64();
+        if (impl_->statWindowStart == 0) impl_->statWindowStart = nowMs;
+        if (nowMs - impl_->statWindowStart >= 3000) {
+            const double secs = static_cast<double>(nowMs - impl_->statWindowStart) / 1000.0;
+            std::lock_guard<std::mutex> lk(impl_->grabMx);
+            Logf(L"[cap] gdi_grabs=%u avg=%.1f/s max=%ums queue_peak=%u",
+                 impl_->statGrabs, impl_->statGrabs / (secs > 0 ? secs : 1.0),
+                 impl_->statGrabMaxMs, impl_->statQueuePeak);
+            impl_->statWindowStart = nowMs;
+            impl_->statGrabs = 0;
+            impl_->statGrabMaxMs = 0;
+            impl_->statQueuePeak = 0;
+        }
+    }
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
@@ -559,14 +598,41 @@ void CapturePool::Tick() {
             const ULONGLONG nowMs = GetTickCount64();
             if (have) {
                 e->gdiGrabInFlight = false;
-                if (GdiUpload(*e, impl_->device, impl_->context, px, pw, ph)) e->failed = false;
+                if (pw && ph && GdiUpload(*e, impl_->device, impl_->context, px, pw, ph)) {
+                    e->failed = false;
+                    e->gdiFailStreak = 0;
+                } else {
+                    // 0×0 回执 = 抓帧失败。不复位 inFlight 就是原来那个"永久冻结"的 bug；
+                    // 但复位之后若仍按 2 秒节奏重试，长期失败的窗口会一直占掉 8 个队列位子之一，
+                    // 所以这里做指数退避（4s→8→16→32→60s 封顶），一旦抓到就回到 2 秒。
+                    // 注意：不能复用 failed/failedAtMs，因为清理段（429-436）会 StopEntry+erase，
+                    // GDI 条目被删要重走 concealed→300ms WGC→GDI，卡片会闪一下。
+                    ++e->gdiFailStreak;
+                    const unsigned sh = e->gdiFailStreak < 5 ? static_cast<unsigned>(e->gdiFailStreak) : 4u;
+                    const ULONGLONG backoff = (2000ull << sh) > 60000ull ? 60000ull : (2000ull << sh);
+                    e->gdiNextMs = nowMs + backoff;
+                    if (e->gdiFailStreak == 1 || e->gdiFailStreak % 10 == 0)
+                        Logf(L"[cap] printwindow failed hwnd=%p streak=%d backoff=%llums", hwnd,
+                             e->gdiFailStreak, static_cast<unsigned long long>(backoff));
+                }
             }
             if (!e->gdiGrabInFlight && nowMs >= e->gdiNextMs) {
                 std::lock_guard<std::mutex> lk(impl_->grabMx);
                 if (impl_->grabQueue.size() < 8) {
                     impl_->grabQueue.push_back(hwnd);
+                    if (impl_->grabQueue.size() > impl_->statQueuePeak)
+                        impl_->statQueuePeak = static_cast<uint32_t>(impl_->grabQueue.size());
                     e->gdiGrabInFlight = true;
-                    e->gdiNextMs = nowMs + 2000;
+                    if (!e->phaseInit) {
+                        // 首轮把 25 张卡的到期时刻均匀摊在一个 2 秒周期里（每张 80ms 一档），
+                        // 否则它们会在同一帧集体到期，队列瞬时打满、尾部要排队等 8×T。
+                        // 只偏一次：之后一律 +2000，周期恒为 2 秒，不会越拖越长。
+                        e->phaseInit = true;
+                        e->phaseOffsetMs = (impl_->gdiPhaseSeq++ % 25u) * 80u;
+                        e->gdiNextMs = nowMs + 80 + e->phaseOffsetMs;
+                    } else {
+                        e->gdiNextMs = nowMs + 2000;
+                    }
                 }
             }
             continue;
