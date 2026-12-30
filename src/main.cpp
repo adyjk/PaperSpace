@@ -11,6 +11,12 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <imm.h>
+#include <shobjidl.h>
+#include <propsys.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 
@@ -29,6 +35,7 @@
 #include "crosshair_input.h"
 #include "desktop_tiler.h"
 #include "entity_bridge.h"
+#include "entity_agent.h"
 #include "interactor.h"
 #include "renderer.h"
 #include "scene_graph.h"
@@ -234,6 +241,24 @@ struct ModelIntent {
 };
 ModelIntent   g_modelIntent;
 
+// ---------------- 实体决策槽（壳内的“谁在决策”） ----------------
+// 上游 DecisionAdapter 只表达“想干什么”，下游 IntentQueue→闸门→Interactor→ApplyEntityCommand
+// 决定“能不能干”。8077 命令流保持原样，槽位只是多了一个本地来源，两者共用同一执行出口。
+ps::RuleAdapter   g_ruleAdapter;
+ps::IntentQueue   g_intentQueue;
+uint16_t          g_bridgePort = 8077;          // --bridge-port=（dev 实例用 8078，避开在跑的那份）
+bool              g_agentEnabled = false;        // 决策槽是否接管实体
+std::wstring      g_agentPendingTitle;           // --agent-drag="标题|u|v" 待场景就绪后生效
+float             g_agentPendingU = 0.0f, g_agentPendingV = 0.0f;
+int               g_agentDragOk = 0, g_agentDragBad = 0;
+bool              g_agentAbortFlag = false;    // 驱动端 stop/reset 触发（第 4 种让位条件）
+int               g_agentDwellMs = 0;          // 到位后等多久再量（判别“卡还没收敛”还是“几何就不对”）
+float             g_agentDragDur = 0.35f;      // 拖动那一段的 entity 位移时长（判别时序截断）
+int               g_agentRepeatLeft = 0;       // 同一目标连拖几次（测 gain 收敛与 claim 归还）
+bool              g_agentDragDirect = true;    // true=直设卡心（单写路径）；false=老射线推卡（对照开关）
+std::wstring      g_agentGoalTitle;
+float             g_agentGoalU = 0.0f, g_agentGoalV = 0.0f;
+
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -409,6 +434,7 @@ void ApplyEntityCommand(const EntityCommand& cmd) {
         Logf(L"[entity] owner -> %s", EntityOwnerName(cmd.owner));
         break;
     case T::Stop:
+        g_agentAbortFlag = true;      // 驱动端断开/叫停 → 决策槽让位（第 4 种让位条件）
         g_entity.moving = false;
         g_entity.targetPos = g_entity.pos;
         ++g_entity.seq;
@@ -553,6 +579,472 @@ void PublishEntityState() {
     g_entityBridge.Publish(g_entity.seq, g_entity.owner, g_entity.phase, g_entity.pos, g_entity.targetPos,
                            g_entity.moving, reinterpret_cast<uintptr_t>(g_entity.focusHwnd),
                            g_entity.focusIndex, g_entity.focusTitle, cards);
+}
+
+// ================= 实体决策槽执行侧 =================
+// 一条线：Adapter.Submit/Poll → IntentQueue(TTL) → 闸门 → Interactor → ApplyEntityCommand。
+// 不另开执行路径：这里所有动作最终都落到 ApplyEntityCommand。
+struct AgentPlan {
+    bool       active = false;
+    int        step = 0;
+    int        pass = 0;                 // 已经拖了几趟
+    ps::Intent it;
+    HWND       hwnd = nullptr;
+    XMFLOAT3   passCenter{};             // 本趟按下瞬间的卡心（量残差用）
+    XMFLOAT3   startCenter0{};           // 整个目标的起点卡心
+    XMFLOAT3   dragTo{};
+    float      planDx = 0.0f, planDy = 0.0f;   // 本趟实际下发的位移
+    float      totalPlanX = 0.0f, totalPlanY = 0.0f;
+    float      remainX = 0.0f, remainY = 0.0f; // 还差多少（闭环修正）
+    float      cardW = 1.0f;
+    int64_t    t0 = 0;
+    int64_t    stepT0 = 0;
+    int64_t    arriveT0 = 0;              // 到位时刻（dwell 从这里算）
+    // ---- 直设卡心模式（单一写路径）----
+    bool       direct = false;
+    DirectX::XMFLOAT3 fr{}, fu{};         // 按下瞬间冻结的卡片基向量（不是世界轴）
+    DirectX::XMFLOAT3 pressCenter{};      // 按下瞬间的卡心
+    DirectX::XMFLOAT3 handOffset{};       // 实体相对卡心的固定偏移（表观“手”跟着卡走）
+    int64_t    dragT0 = 0;
+    int        wallClamp = 0;             // 连续被约束拦下的帧数 → WALL_CLAMP
+};
+AgentPlan g_plan;
+// 实体平移 → 卡片位移的实测比例（第一趟量出来，之后反向补偿）。
+// 开环算出来的位移和实际跟手量不是 1:1，必须有这个系数，否则只能靠调参蒙。
+float     g_dragGain = 1.0f;
+int64_t   g_agentFreezeUntil = 0;      // 让位后冻结这段时间，避免一停就抢回来
+
+int64_t AgentNow() { return static_cast<int64_t>(GetTickCount64()); }
+
+// 场景内表达层（定义在后面「跟模型对话 / 头顶气泡」一节）：
+// 模型把话直接说在自己头顶，不在角落堆仪表盘。
+void SayBubble(const std::wstring& text, int ms = 2000);
+
+// 场景内对话框：WndProc 要能在字符/输入法消息到达时把字塞进输入框（实现在后面「跟模型对话」一节）
+bool ChatIsOpen();
+bool ChatIsComposingIme();
+void ChatAppendText(const wchar_t* s, int len);
+void ChatBackspace();
+void ChatSubmit();
+void ChatCloseChat();
+void ChatSetImeComposing(bool on);
+void ChatSetCompText(const wchar_t* s, int len);   // 输入法正在拼的组合串（GCS_COMPSTR）
+// 附件（图片/视频）：粘贴、选文件（实现在同一节）
+void ChatPasteClipboard();
+void ChatPickFiles();
+void ChatSyncImeWindow(HWND hwnd);   // 让输入法候选窗贴着面板光标，而不是飘在屏幕角落
+bool ChatAddExternalFile(const std::wstring& path);   // 验收/外部投喂：按白名单收一个文件
+void ChatClearAttachments();
+
+// 验收开关（wWinMain 参数解析时置位）：启动即打开对话输入框 / 预填文字
+bool g_chatBootOpen = false;
+std::wstring g_chatBootText;
+std::vector<std::wstring> g_chatBootAttach;   // 验收：--chat-attach=<路径>（可多次）启动即挂附件
+int g_bootShotAtMs = 0;
+int g_bootSettingsTab = -1;   // 验收：>=0 时启动直接进设置页并切到该分类
+int g_testTakeoverAtMs = 0;   // 验收：到点强制一次“用户介入”（真机注入键鼠被全局钩子吃掉，用这条通路验证反应）
+int g_testEnterAtMs = 0;      // 验收：到点自动提交对话输入框里的文字
+int g_testPasteAtMs = 0;      // 验收：到点自动走一次「剪贴板粘贴」通路（键鼠注入被全局钩子吞，只能从内部触发）
+
+bool AgentTitleMatch(const std::wstring& title, const std::wstring& needle) {
+    if (needle.empty()) return false;
+    std::wstring t = title, n = needle;
+    for (auto& ch : t) ch = static_cast<wchar_t>(towlower(ch));
+    for (auto& ch : n) ch = static_cast<wchar_t>(towlower(ch));
+    return t.find(n) != std::wstring::npos;
+}
+
+Card* AgentFindCard(const std::wstring& title, int preferIndex) {
+    const auto& cards = g_scene.Cards();
+    if (preferIndex >= 0 && preferIndex < static_cast<int>(cards.size())) {
+        const Card& c = cards[static_cast<size_t>(preferIndex)];
+        if (AgentTitleMatch(c.title, title)) return g_scene.At(preferIndex);
+    }
+    // 标题不唯一时取离实体最近的那张（消歧规则固定，不靠手感）
+    Card* best = nullptr;
+    float bestD = 0.0f;
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const Card& c = cards[i];
+        if (!AgentTitleMatch(c.title, title)) continue;
+        const float dx = c.center.x - g_entity.pos.x;
+        const float dy = c.center.y - g_entity.pos.y;
+        const float dz = c.center.z - g_entity.pos.z;
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (!best || d < bestD) { best = g_scene.At(static_cast<int>(i)); bestD = d; }
+    }
+    return best;
+}
+
+void AgentAbort(const wchar_t* why) {
+    const bool grabActive = g_interactor.GrabOf(ps::InputSource::Model).active;
+    const bool hadPlan = g_plan.active;
+    if (!grabActive && !hadPlan && g_intentQueue.Size() == 0) return;
+    if (grabActive) {
+        // 只清意图不清 Grab = 拖拽残影；这里必须真的把那只手放开。
+        g_interactor.ForceRelease(ps::InputSource::Model, g_scene);
+        Logf(L"[agent] guard hit -> CancelGrab(Model) (%s)", why);
+    } else if (hadPlan) {
+        Logf(L"[agent] guard hit -> plan dropped step=%d (%s)", g_plan.step, why);
+        if (wcscmp(why, L"user took over") == 0) SayBubble(L"让位给你，我停手了", 2200);
+    }
+    g_modelIntent = ModelIntent{};
+    // 直设模式没有 Grab，让位时必须自己把 claim 交回 Free，否则用户下一次按同一张卡会被拒。
+    if (hadPlan && g_plan.direct) {
+        const int idx = g_scene.IndexOf(g_plan.hwnd);
+        if (idx >= 0) {
+            g_scene.TrySetDragging(idx, false, CardClaim::Model);
+            g_scene.ReleaseClaim(idx, CardClaim::Model);
+        }
+        Logf(L"[agent] direct release -> claim back to Free (smooth exit, keep pos)");
+    }
+    // 让位时实体本身也要停：否则它会照着旧计划的终点继续滑过去，
+    // 松手后卡不动了、实体还在飘，看起来像“拖着空气走”。
+    g_entity.moving = false;
+    g_entity.targetPos = g_entity.pos;
+    g_intentQueue.Clear();
+    g_plan = AgentPlan{};
+    ++g_entity.seq;
+}
+
+// 四种让位条件：用户介入 / 目标卡消失 / TTL 到期（在队列里） / 驱动端断开。
+// 挂在渲染循环里每帧跑 → 响应是 16ms 级，满足“用户输入后 50ms 内 Grab.active == false”。
+// 明确级只认“按左键 / 已经按住”（悬停不算接手，保持模型动作连续）。
+void GuardTick(bool userActive) {
+    if (g_testTakeoverAtMs > 0 && AgentNow() - g_startTick >= g_testTakeoverAtMs) {
+        g_testTakeoverAtMs = 0;
+        userActive = true;
+        Logf(L"[agent] TEST takeover injected (--takeover-at)");
+    }
+    const Grab& mGrab = g_interactor.GrabOf(ps::InputSource::Model);
+    const Grab& uGrab = g_interactor.GrabOf(ps::InputSource::User);
+    const int64_t now = AgentNow();
+    // 暗示级：射线停在模型正在动的卡上超过 300ms → 只问一句，不撒手。
+    {
+        static int64_t hoverSince = 0;
+        static HWND    hoverHwnd = nullptr;
+        static bool    hintSaid = false;
+        const HWND moving = uGrab.active ? nullptr : (mGrab.active ? mGrab.hwnd : (g_plan.active ? g_plan.hwnd : nullptr));
+        const int uh = g_interactor.State(ps::InputSource::User).hover;
+        Card* hc = g_scene.At(uh);
+        if (!moving || !hc || hc->hwnd != moving) {
+            hoverSince = 0; hoverHwnd = nullptr;
+        } else if (hoverHwnd != moving) {
+            hoverHwnd = moving; hoverSince = now; hintSaid = false;
+        } else if (!hintSaid && now - hoverSince > 300) {
+            hintSaid = true;
+            SayBubble(L"要我让开吗？按左键我就退", 2600);
+            Logf(L"[agent] hover hint hwnd=%p (>300ms, no release)", moving);
+        }
+    }
+    if (g_agentAbortFlag) { g_agentAbortFlag = false; AgentAbort(L"driver stop/reset"); return; }
+    if (userActive || uGrab.active) {
+        if (mGrab.active || g_plan.active) {
+            AgentAbort(L"user took over");
+            // 让位后不自动重抢：目标当场作废，只有“新目标 / 明说 continue”才再动（TRAE 状态机口径）。
+            g_ruleAdapter.Abandon();
+            g_agentFreezeUntil = now + 3000;   // 冷却 3s（元宝的兜底值），期间即使有新目标也压着
+            Logf(L"[agent] freeze until +3000ms (goal abandoned, no auto-resume)");
+        }
+        return;
+    }
+    if (now < g_agentFreezeUntil) { if (mGrab.active || g_plan.active) AgentAbort(L"freezing"); return; }
+    if (g_plan.active && !g_scene.Find(g_plan.hwnd)) { AgentAbort(L"target card closed"); return; }
+    if (mGrab.active && !g_plan.active) {
+        // 没有计划却还按着 = 上一次流程没收尾，直接放开
+        AgentAbort(L"orphan grab");
+    }
+}
+
+void AgentBuildObservation(ps::EntityObservation& o, bool userActive) {
+    o.entityPos = g_entity.pos;
+    o.entityBusy = g_entity.moving;
+    o.focusIndex = g_entity.focusIndex;
+    o.focusHwnd = g_entity.focusHwnd;
+    const Grab& mGrab = g_interactor.GrabOf(ps::InputSource::Model);
+    o.grabActive = mGrab.active;
+    o.grabHwnd = mGrab.hwnd;
+    o.userInputActive = userActive;
+    o.nowMs = AgentNow();
+    o.cards.clear();
+    const auto& cards = g_scene.Cards();
+    o.cards.reserve(cards.size());
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const Card& c = cards[i];
+        ps::CardView v;
+        v.index = static_cast<int>(i);
+        v.hwnd = c.hwnd;
+        v.title = c.title;
+        v.center = c.center;
+        v.right = c.right;
+        v.up = c.up;
+        v.halfW = c.halfW;
+        v.halfH = c.halfH;
+        v.scale = c.scale;
+        v.claim = static_cast<int>(c.claim);
+        const float dx = c.center.x - g_entity.pos.x;
+        const float dy = c.center.y - g_entity.pos.y;
+        const float dz = c.center.z - g_entity.pos.z;
+        v.distToEntity = dx * dx + dy * dy + dz * dz;
+        o.cards.push_back(std::move(v));
+    }
+}
+
+// 上游：投递观测 + 取一条意图入队。两段都不阻塞（Rule 当场算完）。
+void EntityAgentSubmit(bool userActive) {
+    if (!g_agentEnabled) return;
+    if (!g_ruleAdapter.HasGoal() && !g_agentPendingTitle.empty() && !g_scene.Cards().empty()) {
+        g_ruleAdapter.SetGoal(g_agentPendingTitle, g_agentPendingU, g_agentPendingV);
+        g_agentGoalTitle = g_agentPendingTitle;      // 记住目标，供 --agent-repeat 连续重跑
+        g_agentGoalU = g_agentPendingU;
+        g_agentGoalV = g_agentPendingV;
+        g_agentPendingTitle.clear();
+        g_entity.owner = EntityOwner::Local;   // 槽位接管时实体必须有主，否则 MakeModelSample 直接 invalid
+        ++g_entity.seq;
+        Logf(L"[agent] goal set title=\"%s\" target uv(%.2f,%.2f) owner=local",
+             g_ruleAdapter.GoalTitle().c_str(), g_agentPendingU, g_agentPendingV);
+        SayBubble(L"接到目标：" + g_ruleAdapter.GoalTitle(), 2000);
+    }
+    if (!g_ruleAdapter.HasGoal()) return;
+    if (g_plan.active) return;              // 一个动作没走完，上游不许再产意图（防重复排队）
+    if (AgentNow() < g_agentFreezeUntil) return;
+    ps::EntityObservation obs;
+    AgentBuildObservation(obs, userActive);
+    g_ruleAdapter.Submit(obs);
+    if (std::optional<ps::Intent> it = g_ruleAdapter.Poll()) {
+        Logf(L"[agent] intent src=%s target=%s title=\"%s\" press(%.2f,%.2f)->(%.2f,%.2f) ttl=%dms matches=%zu%s",
+             ps::IntentSourceName(it->source), ps::TargetSourceName(it->targetSource),
+             it->titleMatch.c_str(), it->pressU, it->pressV, it->uTarget, it->vTarget, it->ttlMs,
+             g_ruleAdapter.LastMatchCount(), g_ruleAdapter.LastMatchAmbiguous() ? L" (ambiguous->nearest)" : L"");
+        g_intentQueue.Push(*it, ++g_entity.seq);
+    }
+}
+
+// 一个目标收尾：标记规则完成（不自动重试）+ 清计划 + 打统计。
+void AgentFinishPlan() {
+    g_ruleAdapter.Abandon();
+    g_plan = AgentPlan{};
+    Logf(L"[agent] plan finished ok=%d bad=%d queue(gen=%llu exec=%llu ttl=%llu gate=%llu sup=%llu) gain=%.3f",
+         g_agentDragOk, g_agentDragBad,
+         g_intentQueue.S().generated, g_intentQueue.S().executed, g_intentQueue.S().droppedTtl,
+         g_intentQueue.S().droppedGate, g_intentQueue.S().droppedSuperseded, g_dragGain);
+    if (g_agentRepeatLeft > 0) {   // 同一目标连拖：验 gain 跨趟收敛 + CardClaim 是否真的归还
+        --g_agentRepeatLeft;
+        g_ruleAdapter.SetGoal(g_agentGoalTitle, g_agentGoalU, g_agentGoalV);
+        Logf(L"[agent] repeat queued left=%d title=\"%s\"", g_agentRepeatLeft, g_agentGoalTitle.c_str());
+    } else {
+        SayBubble(g_agentDragBad == 0 ? L"弄好了" : L"没弄成，要我再试一次吗", 2000);
+    }
+}
+
+// 下游：一次推进一步（等上一步完成再动，不抢帧）。
+void EntityAgentStep() {
+    if (!g_plan.active) {
+        const bool busy = g_entity.moving || g_interactor.GrabOf(ps::InputSource::Model).active;
+        ps::Intent it;
+        if (!g_intentQueue.PopReady(AgentNow(), busy, it)) return;
+        Card* c = AgentFindCard(it.titleMatch, it.preferIndex);
+        if (!c) {
+            g_intentQueue.NoteGateDrop();
+            Logf(L"[agent] gate: title \"%s\" not in scene, drop seq=%llu", it.titleMatch.c_str(), it.seq);
+            return;
+        }
+        if (c->claim == CardClaim::User) {
+            g_intentQueue.NoteGateDrop();
+            Logf(L"[agent] gate: card \"%s\" held by user, drop seq=%llu", c->title.substr(0, 24).c_str(), it.seq);
+            return;
+        }
+        g_plan = AgentPlan{};
+        g_plan.active = true;
+        g_plan.step = 1;
+        g_plan.it = it;
+        g_plan.hwnd = c->hwnd;
+        g_plan.cardW = std::max(c->halfW * 2.0f * c->scale, 1e-4f);
+        // 总目标位移：按下点 (pressU,pressV) 要落到 (uTarget,vTarget)
+        g_plan.totalPlanX = (it.uTarget - it.pressU) * 2.0f * c->halfW * c->scale;
+        g_plan.totalPlanY = (it.vTarget - it.pressV) * 2.0f * c->halfH * c->scale;
+        g_plan.remainX = g_plan.totalPlanX;
+        g_plan.remainY = g_plan.totalPlanY;
+        g_plan.startCenter0 = c->center;
+        g_plan.t0 = AgentNow();
+        g_plan.stepT0 = g_plan.t0;
+        EntityCommand mv;
+        mv.type = EntityCommand::Type::MoveToCard;
+        mv.card = g_scene.IndexOf(c->hwnd);
+        mv.standoff = it.standoff;
+        mv.duration = it.duration;
+        Logf(L"[agent] plan start card=%d hwnd=%p \"%s\" cardW=%.4f total=(%.4f,%.4f) gain=%.3f",
+             mv.card, c->hwnd, c->title.substr(0, 24).c_str(), g_plan.cardW,
+             g_plan.totalPlanX, g_plan.totalPlanY, g_dragGain);
+        ApplyEntityCommand(mv);
+        return;
+    }
+
+    Card* c = g_scene.Find(g_plan.hwnd);
+    if (!c) { AgentAbort(L"target card closed"); return; }
+    const int64_t now = AgentNow();
+
+    switch (g_plan.step) {
+    case 1: {  // 走到位 → 按下；本趟下发的位移 = 剩余量 / 已学到的手感比
+        if (g_entity.moving) return;
+        if (now - g_plan.stepT0 > 2500) { AgentAbort(L"move timeout"); return; }
+        if (g_agentDragDirect) {
+            // 直设卡心：不靠“推实体→射线扫平面”，拿 claim 后由时间轴直接算出卡心。
+            // 基向量在按下瞬间从**当前卡**冻结，拖动中不重算，保证映射 1:1 线性。
+            const int idx = g_scene.IndexOf(g_plan.hwnd);
+            if (idx < 0) { AgentAbort(L"target card closed"); return; }
+            if (!g_scene.TryClaim(idx, CardClaim::Model)) { AgentAbort(L"claim denied"); return; }
+            g_scene.TrySetDragging(idx, true, CardClaim::Model);
+            g_plan.direct = true;
+            g_plan.fr = c->right;
+            g_plan.fu = c->up;
+            g_plan.pressCenter = c->center;
+            g_plan.handOffset.x = g_entity.pos.x - c->center.x;
+            g_plan.handOffset.y = g_entity.pos.y - c->center.y;
+            g_plan.handOffset.z = g_entity.pos.z - c->center.z;
+            g_plan.dragT0 = now;
+            g_plan.wallClamp = 0;
+            g_plan.step = 4;
+            Logf(L"[agent] direct press card=%d uv(%.2f,%.2f) total=(%.4f,%.4f) dur=%.2fs hand-offset=(%.3f,%.3f,%.3f)",
+                 idx, g_plan.it.pressU, g_plan.it.pressV, g_plan.totalPlanX, g_plan.totalPlanY,
+                 g_agentDragDur, g_plan.handOffset.x, g_plan.handOffset.y, g_plan.handOffset.z);
+            return;
+        }
+        EntityCommand press;
+        press.type = EntityCommand::Type::Press;
+        press.card = g_scene.IndexOf(g_plan.hwnd);
+        press.u = g_plan.it.pressU;
+        press.v = g_plan.it.pressV;
+        ApplyEntityCommand(press);
+        g_plan.passCenter = c->center;
+        const float gain = Clampf(g_dragGain, 0.3f, 3.0f);
+        g_plan.planDx = g_plan.remainX / gain;
+        g_plan.planDy = g_plan.remainY / gain;
+        g_plan.dragTo = {g_entity.pos.x + c->right.x * g_plan.planDx + c->up.x * g_plan.planDy,
+                         g_entity.pos.y + c->right.y * g_plan.planDx + c->up.y * g_plan.planDy,
+                         g_entity.pos.z + c->right.z * g_plan.planDx + c->up.z * g_plan.planDy};
+        g_plan.step = 2;
+        g_plan.stepT0 = now;
+        g_plan.arriveT0 = 0;
+        Logf(L"[agent] pass=%d press uv(%.2f,%.2f) remain=(%.4f,%.4f) gain=%.3f -> move (%.4f,%.4f)",
+             g_plan.pass, g_plan.it.pressU, g_plan.it.pressV, g_plan.remainX, g_plan.remainY, gain,
+             g_plan.planDx, g_plan.planDy);
+        return;
+    }
+    case 2: {  // 平移实体 = 拖动卡片（frozenDir 保证 1:1 跟手）
+        EntityCommand mv;
+        mv.type = EntityCommand::Type::MoveTo;
+        mv.x = g_plan.dragTo.x;
+        mv.y = g_plan.dragTo.y;
+        mv.z = g_plan.dragTo.z;
+        mv.duration = g_agentDragDur;
+        g_plan.step = 3;
+        g_plan.stepT0 = now;
+        g_plan.arriveT0 = 0;
+        ApplyEntityCommand(mv);
+        return;
+    }
+    case 3: {  // 到位（+dwell）→ 量本趟实际位移 → 不够就“保持按住”继续补，够准再松手
+        if (g_entity.moving) { g_plan.arriveT0 = 0; return; }
+        if (g_plan.arriveT0 == 0) g_plan.arriveT0 = now;
+        if (now - g_plan.arriveT0 < g_agentDwellMs) return;   // dwell：判别“卡还在收敛”还是“几何就不对”
+        if (now - g_plan.stepT0 > 4000) { AgentAbort(L"drag timeout"); return; }
+        const float dx = c->center.x - g_plan.passCenter.x;
+        const float dy = c->center.y - g_plan.passCenter.y;
+        const float remainX = g_plan.remainX - dx;
+        const float remainY = g_plan.remainY - dy;
+        if (fabsf(g_plan.planDx) > 1e-4f) {
+            // 学到“下发多少 → 实际走多少”，下一趟用它反向补偿
+            const float g = Clampf(dx / g_plan.planDx, 0.3f, 3.0f);
+            g_dragGain = g_dragGain * 0.5f + g * 0.5f;
+            if (g_dragGain < 0.85f || g_dragGain > 1.15f) {
+                Logf(L"[agent] WARN gain=%.3f out of [0.85,1.15] (ray mode only, 只记录)", g_dragGain);
+            }
+        }
+        const float remLen = sqrtf(remainX * remainX + remainY * remainY);
+        const float errPct = remLen / g_plan.cardW * 100.0f;
+        Logf(L"[agent] pass=%d actual=(%.4f,%.4f) remain=(%.4f,%.4f) err=%.2f%%cardwidth gain=%.3f",
+             g_plan.pass, dx, dy, remainX, remainY, errPct, g_dragGain);
+        g_plan.passCenter = c->center;
+        g_plan.remainX = remainX;
+        g_plan.remainY = remainY;
+        if (remLen < 0.05f * g_plan.cardW || g_plan.pass >= 2) {
+            EntityCommand rel;
+            rel.type = EntityCommand::Type::Release;
+            ApplyEntityCommand(rel);
+            const bool ok = remLen < 0.05f * g_plan.cardW;   // 验收①：落点误差 < 卡宽 5%
+            if (ok) ++g_agentDragOk; else ++g_agentDragBad;
+            Logf(L"[agent] drag %s after %d pass(es), err=%.2f%%cardwidth",
+                 ok ? L"PASS" : L"FAIL", g_plan.pass + 1, errPct);
+            AgentFinishPlan();
+            return;
+        }
+        // 关键：修正期间不松手、不重按。重按会撞 CardClaim 闸门（实测第二趟位移恒为 0），
+        // 保持按住只平移实体，卡跟着手，闭环才成立。
+        ++g_plan.pass;
+        const float gain = Clampf(g_dragGain, 0.3f, 3.0f);
+        g_plan.planDx = remainX / gain;
+        g_plan.planDy = remainY / gain;
+        g_plan.dragTo = {g_entity.pos.x + c->right.x * g_plan.planDx + c->up.x * g_plan.planDy,
+                         g_entity.pos.y + c->right.y * g_plan.planDx + c->up.y * g_plan.planDy,
+                         g_entity.pos.z + c->right.z * g_plan.planDx + c->up.z * g_plan.planDy};
+        g_plan.step = 2;
+        g_plan.stepT0 = now;
+        Logf(L"[agent] correct pass=%d remain=(%.4f,%.4f) gain=%.3f -> move (%.4f,%.4f) (holding)",
+             g_plan.pass, remainX, remainY, gain, g_plan.planDx, g_plan.planDy);
+        return;
+    }
+    case 4: {  // 直设卡心：卡由同一条时间轴 1:1 驱动，实体按同一 t 跟随（不是每帧追卡心）
+        if (now - g_plan.dragT0 > 20000) { AgentAbort(L"direct drag timeout"); return; }
+        const int idx = g_scene.IndexOf(g_plan.hwnd);
+        if (idx < 0) { AgentAbort(L"target card closed"); return; }
+        const float durS = std::max(g_agentDragDur, 0.05f);
+        float t = static_cast<float>(now - g_plan.dragT0) / (durS * 1000.0f);
+        if (t > 1.0f) t = 1.0f;
+        const float s = t * t * (3.0f - 2.0f * t);            // smoothstep，起停都软
+        const float wx = g_plan.totalPlanX * s;
+        const float wy = g_plan.totalPlanY * s;
+        const XMFLOAT3 want{g_plan.pressCenter.x + g_plan.fr.x * wx + g_plan.fu.x * wy,
+                            g_plan.pressCenter.y + g_plan.fr.y * wx + g_plan.fu.y * wy,
+                            g_plan.pressCenter.z + g_plan.fr.z * wx + g_plan.fu.z * wy};
+        if (!g_interactor.SetCardCenter(idx, want, ps::InputSource::Model, g_scene)) {
+            AgentAbort(L"write gate denied");
+            return;
+        }
+        // 约束被违反要报错，不要静默夹住：连续 8 帧写不进去 = WALL_CLAMP，直接收手。
+        const float devx = c->center.x - want.x, devy = c->center.y - want.y, devz = c->center.z - want.z;
+        const float dev = sqrtf(devx * devx + devy * devy + devz * devz);
+        if (dev > 1e-3f) {
+            if (++g_plan.wallClamp >= 8) {
+                Logf(L"[agent] WALL_CLAMP card=%d dev=%.4f -> abort", idx, dev);
+                AgentAbort(L"WALL_CLAMP");
+                return;
+            }
+        } else {
+            g_plan.wallClamp = 0;
+        }
+        // 表观“手”：位置由同一个 t 算出来，不是每帧追卡心（否则会卡先走、手后到）
+        g_entity.pos = {c->center.x + g_plan.handOffset.x,
+                        c->center.y + g_plan.handOffset.y,
+                        c->center.z + g_plan.handOffset.z};
+        g_entity.moving = false;
+        g_entity.targetPos = g_entity.pos;
+        if (t >= 1.0f) {
+            const float ex = c->center.x - want.x, ey = c->center.y - want.y;
+            const float errPct = sqrtf(ex * ex + ey * ey) / g_plan.cardW * 100.0f;
+            const bool ok = errPct < 1.5f;      // 新机制口径：首次就该 ≤1.5% 卡宽
+            if (ok) ++g_agentDragOk; else ++g_agentDragBad;
+            Logf(L"[agent] direct done card=%d err=%.2f%%cardwidth -> %s (shot=%.0fms)",
+                 idx, errPct, ok ? L"PASS" : L"FAIL", static_cast<double>(now - g_plan.t0));
+            g_scene.TrySetDragging(idx, false, CardClaim::Model);
+            g_scene.ReleaseClaim(idx, CardClaim::Model);
+            AgentFinishPlan();
+        }
+        return;
+    }
+    default:
+        AgentFinishPlan();
+        return;
+    }
 }
 
 // 向目标窗口投递消息并检查返回值：UIPI（目标窗口以管理员/更高完整性级别运行，而 PaperSpace 不是）
@@ -1498,6 +1990,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;   // 吞掉 Alt 触发的系统菜单/提示音；Alt 升降在帧循环里轮询
     case WM_KEYDOWN:
     case WM_KEYUP:
+        if (ChatIsOpen() && wp == VK_ESCAPE && msg == WM_KEYDOWN) {
+            if (!ChatIsComposingIme()) { ChatCloseChat(); return 0; }   // 输入法正在拼字时 ESC 让给输入法取消组合
+        }
+        if (ChatIsOpen() && msg == WM_KEYDOWN && !ChatIsComposingIme()) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && wp == 'V') { ChatPasteClipboard(); return 0; }
+            if (ctrl && wp == 'O') { ChatPickFiles(); return 0; }
+            // 退格不在这里处理：WM_CHAR 0x08 自带按键重复，按住就是连删
+        }
         if (wp == VK_ESCAPE) {
             if (msg == WM_KEYDOWN) {
                 if (g_mode == InputMode::Settings) {
@@ -1523,7 +2024,50 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;   // Enter / R / V 改为帧循环轮询边沿：中文输入法激活时会吞掉字母/回车的 WM_KEYDOWN
     case WM_CHAR:
         if (g_mode == InputMode::CardPointer) return 0;
+        if (ChatIsOpen()) {
+            // 输入框要的是字符，不是按键：这里收 WM_CHAR（含中文输入法提交后的字），不再靠轮询 VK
+            if (wp == 0x0D) { ChatSubmit(); return 0; }
+            if (wp == 0x08) { ChatBackspace(); return 0; }
+            if (wp >= 0x20 && wp != 0x7F) { const wchar_t ch = static_cast<wchar_t>(wp); ChatAppendText(&ch, 1); return 0; }
+        }
         return 0;
+    case WM_IME_STARTCOMPOSITION:
+        if (ChatIsOpen()) {
+            ChatSetImeComposing(true);
+            ChatSyncImeWindow(hwnd);   // 候选窗贴面板光标
+            return 0;                  // 组合串自己画在面板里，不让 DefWindowProc 画一份飘着的
+        }
+        break;
+    case WM_IME_ENDCOMPOSITION:
+        if (ChatIsOpen()) ChatSetImeComposing(false);
+        break;
+    case WM_IME_COMPOSITION: {
+        if (!ChatIsOpen()) break;
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) break;
+        if (lp & GCS_RESULTSTR) {
+            const LONG n = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+            if (n > 0) {
+                std::wstring s(static_cast<size_t>(n / sizeof(wchar_t)), L'\0');
+                ImmGetCompositionStringW(himc, GCS_RESULTSTR, &s[0], n);
+                ChatAppendText(s.c_str(), static_cast<int>(s.size()));   // 中文上屏：整段追加
+            }
+            ChatSetCompText(nullptr, 0);
+        }
+        if (lp & GCS_COMPSTR) {
+            const LONG n = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+            if (n > 0) {
+                std::wstring s(static_cast<size_t>(n / sizeof(wchar_t)), L'\0');
+                ImmGetCompositionStringW(himc, GCS_COMPSTR, &s[0], n);
+                ChatSetCompText(s.c_str(), static_cast<int>(s.size()));   // 拼音阶段（还没上屏）
+            } else {
+                ChatSetCompText(nullptr, 0);
+            }
+        }
+        ImmReleaseContext(hwnd, himc);
+        ChatSyncImeWindow(hwnd);
+        return 0;
+    }
     case WM_CLOSE:
         PostQuitMessage(0);
         return 0;
@@ -1786,6 +2330,1177 @@ ID3D11ShaderResourceView* GreyLabelSrv(const Card& c) {
     return e.srv.Get();
 }
 
+// ================= 「跟模型对话」输入框 + 头顶气泡（L3 表达层） =================
+// 设计口径（TRAE + 元宝两份评审合并）：
+//   * 模型不靠角落仪表盘说话，把话直接说在自己头顶（气泡），2 秒淡出；
+//   * 用户用可改绑的快捷键（默认 F9）唤出输入框下达目标 / stop / continue；
+//   * 输入框打开时场景操控暂停（避免打字触发 R/V/Enter 等场景键）。
+
+static ID3D11ShaderResourceView* BuildHudTextSrv(const std::wstring& text, int W, int H, int fontPx,
+                                                 COLORREF bg, COLORREF fg, COLORREF edge) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!dc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    {
+        HBRUSH b = CreateSolidBrush(bg);
+        RECT all{0, 0, W, H};
+        FillRect(dc, &all, b);
+        DeleteObject(b);
+    }
+    {
+        HPEN p = CreatePen(PS_SOLID, 2, edge);
+        HGDIOBJ op = SelectObject(dc, p);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, 2, 2, W - 2, H - 2, 24, 24);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(p);
+    }
+    HFONT font = CreateFontW(-fontPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                             L"Microsoft YaHei UI");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, fg);
+    RECT tr{20, 12, W - 20, H - 10};
+    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &tr,
+              DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    GdiFlush();
+    // GDI 不写 alpha：这里统一补成不透明，避免 HUD 混合后整块消失
+    unsigned char* p = static_cast<unsigned char*>(bits);
+    for (int i = 0; i < W * H; ++i) p[i * 4 + 3] = 255;
+    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return srv;
+}
+
+struct SpeechBubbleState {
+    std::wstring text;
+    std::wstring drawn;
+    int64_t      until = 0;
+    ID3D11ShaderResourceView* srv = nullptr;
+};
+SpeechBubbleState g_bubbleState;
+
+void SayBubble(const std::wstring& text, int ms) {
+    g_bubbleState.text = text;
+    g_bubbleState.until = AgentNow() + (ms > 0 ? ms : 2000);
+    Logf(L"[bubble] %s", text.c_str());
+}
+
+// 输入框里的一个附件：一期只做「收集 + 落盘 + 回执」，不喂给模型（Intent 不碰附件）
+struct ChatAttachment {
+    std::wstring kind;      // L"image" / L"video"
+    std::wstring path;      // 图片：已复制进 attachments/<时间戳>/；视频：记原路径（不搬大文件）
+    std::wstring name;      // 显示名（文件名）
+    std::wstring summary;   // 例 L"1024×768" / L"00:12 · 1920×1080"
+    std::vector<uint8_t> px;   // 96×54 BGRA 缩略图（CPU 侧，直接 blit 进面板 DIB）
+    int tw = 0, th = 0;
+};
+
+struct ModelChatState {
+    bool         open = false;
+    std::wstring input;
+    std::wstring comp;          // 输入法正在拼、还没上屏的组合串（GCS_COMPSTR）
+    std::wstring status;
+    int64_t      statusUntil = 0;
+    std::wstring drawnKey;
+    ID3D11ShaderResourceView* srv = nullptr;
+    std::vector<ChatAttachment> attach;
+    std::wstring sessionDir;    // attachments/<时间戳>/，每次提交后重置
+    float        caretPxX = 0, caretPxY = 0;   // 面板里光标的客户区像素坐标（InputMethod 候选窗贴它）
+};
+ModelChatState g_chat;
+bool g_imeComposing = false;
+
+void ChatExecute();   // 实现在下面（解析指令 → 决策槽）
+
+bool ChatIsOpen() { return g_chat.open; }
+bool ChatIsComposingIme() { return g_imeComposing; }
+void ChatSetImeComposing(bool on) {
+    g_imeComposing = on;
+    if (!on) g_chat.comp.clear();
+}
+void ChatSetCompText(const wchar_t* s, int len) {
+    if (!g_chat.open) return;
+    if (!s || len <= 0) {
+        g_chat.comp.clear();
+        return;
+    }
+    g_chat.comp.assign(s, static_cast<size_t>(len));
+}
+void ChatAppendText(const wchar_t* s, int len) {
+    if (!g_chat.open || len <= 0) return;
+    g_chat.input.append(s, static_cast<size_t>(len));
+}
+void ChatBackspace() {
+    if (!g_chat.open || g_chat.input.empty()) return;
+    g_chat.input.pop_back();
+}
+void ChatSubmit() {
+    if (!g_chat.open) return;
+    ChatExecute();
+}
+void ChatCloseChat() {
+    g_chat.open = false;
+    g_imeComposing = false;
+    g_chat.comp.clear();
+    ChatClearAttachments();   // ESC 是"算了"，草稿附件一并丢弃
+    Logf(L"[chat] console closed (esc)");
+}
+
+void ChatSetStatus(const std::wstring& s) {
+    g_chat.status = s;
+    g_chat.statusUntil = AgentNow() + 2600;
+    Logf(L"[chat] %s", s.c_str());
+}
+
+// ================= 附件收集层（图片 / 视频） =================
+// 一期口径（TRAE + 元宝 评审合并）：模型侧现在没有受理人——Intent 只有 title/uv，
+// 8712 那套 V-JEPA 看的是"接下来发生什么物理变化"而不是"图里是什么"。
+// 所以这里只做「能贴进来 / 能收住 / 有回执」，不做「喂给模型」：
+//   图片 → 复制进 %LOCALAPPDATA%\PaperSpace\attachments\<时间戳>\（原件可能被移走）
+//   视频 → 只记原路径 + 首帧缩略图 + 时长/分辨率（不搬大文件、不抽帧、不引 FFmpeg）
+//   每次提交 → 追加一条 chatlog.jsonl（将来接 VLM 直接读这段，不用改协议）
+using Microsoft::WRL::ComPtr;
+
+static constexpr int kThumbW = 150;
+static constexpr int kThumbH = 84;
+static constexpr int kWholePanelH = 336;   // 有附件时面板长高（190 塞不下缩略条）
+
+static std::wstring PsLowerPath(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+static bool PsImageExt(const std::wstring& low) {
+    return low.ends_with(L".png") || low.ends_with(L".jpg") || low.ends_with(L".jpeg") ||
+           low.ends_with(L".bmp") || low.ends_with(L".gif") || low.ends_with(L".webp");
+}
+static bool PsVideoExt(const std::wstring& low) {
+    return low.ends_with(L".mp4") || low.ends_with(L".mov") || low.ends_with(L".webm") ||
+           low.ends_with(L".mkv") || low.ends_with(L".avi") || low.ends_with(L".m4v");
+}
+// 文件类附件（文档/表格/压缩包/代码/文本）：除了"可执行/脚本"，一律当普通文件收
+static bool PsBlockedExt(const std::wstring& low) {
+    return low.ends_with(L".exe") || low.ends_with(L".bat") || low.ends_with(L".cmd") ||
+           low.ends_with(L".com") || low.ends_with(L".scr") || low.ends_with(L".msi") ||
+           low.ends_with(L".dll") || low.ends_with(L".lnk") || low.ends_with(L".ps1") ||
+           low.ends_with(L".vbs") || low.ends_with(L".sys") || low.ends_with(L".ocx");
+}
+
+static std::wstring PsAttachRoot() {
+    const std::wstring sp = ps::UserSettingsPath();
+    const size_t p = sp.find_last_of(L'\\');
+    std::wstring dir = (p == std::wstring::npos) ? std::wstring(L".") : sp.substr(0, p);
+    dir += L"\\attachments";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+static std::wstring ChatSessionDir() {
+    if (!g_chat.sessionDir.empty()) return g_chat.sessionDir;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[64] = {};
+    swprintf(buf, 64, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+             st.wMinute, st.wSecond);
+    std::wstring d = PsAttachRoot() + L"\\" + buf;
+    CreateDirectoryW(d.c_str(), nullptr);
+    g_chat.sessionDir = d;
+    return d;
+}
+
+static bool PsComReady() {
+    static int st = 0;
+    if (st) return st > 0;
+    // 壳里可能有别的组件先 CoInitialize 了不同模型，RPC_E_CHANGED_MODE 也算能用
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    st = (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) ? 1 : -1;
+    return st > 0;
+}
+
+// 取缩略图原始像素（BGRA）。shellFirst=true 时先用系统缩略图（视频最省事，零解码），
+// 拿不到再退回 WIC 解码。ow/oh 是原始尺寸（图片用于显示 1024×768 这类摘要）。
+static bool PsDecodeThumb(const std::wstring& path, bool shellFirst, std::vector<uint8_t>& raw,
+                          int& rw, int& rh, int& ow, int& oh) {
+    raw.clear();
+    rw = rh = ow = oh = 0;
+    if (!PsComReady()) return false;
+    constexpr UINT kMaxSide = 192;
+    if (shellFirst) {
+        ComPtr<IShellItemImageFactory> fac;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&fac)))) {
+            HBITMAP hbm = nullptr;
+            const SIZE sz{kMaxSide, kMaxSide * 9 / 16};
+            if (SUCCEEDED(fac->GetImage(sz, SIIGBF_BIGGERSIZEOK, &hbm)) && hbm) {
+                BITMAP bm{};
+                bool ok = false;
+                if (GetObjectW(hbm, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+                    const int w = bm.bmWidth, h = bm.bmHeight;
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = w;
+                    bi.bmiHeader.biHeight = -h;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    std::vector<uint8_t> tmp(static_cast<size_t>(w) * h * 4);
+                    if (HDC dc = CreateCompatibleDC(nullptr)) {
+                        ok = GetDIBits(dc, hbm, 0, static_cast<UINT>(h), tmp.data(), &bi, DIB_RGB_COLORS) ==
+                             static_cast<UINT>(h);
+                        DeleteDC(dc);
+                    }
+                    if (ok) {
+                        raw.swap(tmp);
+                        rw = ow = w;
+                        rh = oh = h;
+                        DeleteObject(hbm);
+                        return true;
+                    }
+                }
+                DeleteObject(hbm);
+            }
+        }
+        raw.clear();
+    }
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))))
+        return false;
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnDemand, &dec)))
+        return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame))) return false;
+    UINT fw = 0, fh = 0;
+    if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) return false;
+    ow = static_cast<int>(fw);
+    oh = static_cast<int>(fh);
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(fac->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr,
+                                0.0, WICBitmapPaletteTypeCustom)))
+        return false;
+    const double sc = (std::min)(1.0, static_cast<double>(kMaxSide) / static_cast<double>((std::max)(fw, fh)));
+    const UINT tw = static_cast<UINT>((std::max)(1.0, fw * sc));
+    const UINT th2 = static_cast<UINT>((std::max)(1.0, fh * sc));
+    ComPtr<IWICBitmapScaler> scaler;
+    if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) &&
+        SUCCEEDED(scaler->Initialize(frame.Get(), tw, th2, WICBitmapInterpolationModeFant))) {
+        ComPtr<IWICFormatConverter> cv2;
+        if (SUCCEEDED(fac->CreateFormatConverter(&cv2)) &&
+            SUCCEEDED(cv2->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                      nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            raw.resize(static_cast<size_t>(tw) * th2 * 4);
+            if (SUCCEEDED(cv2->CopyPixels(nullptr, tw * 4, static_cast<UINT>(raw.size()), raw.data()))) {
+                rw = static_cast<int>(tw);
+                rh = static_cast<int>(th2);
+                return true;
+            }
+        }
+    }
+    raw.resize(static_cast<size_t>(fw) * fh * 4);
+    if (FAILED(conv->CopyPixels(nullptr, fw * 4, static_cast<UINT>(raw.size()), raw.data()))) return false;
+    rw = static_cast<int>(fw);
+    rh = static_cast<int>(fh);
+    return true;
+}
+
+// 等比居中铺进 96×54 画布（深色底，避免缩略图空块看着像坏图）
+static void PsFitCanvas(const std::vector<uint8_t>& raw, int rw, int rh, std::vector<uint8_t>& out) {
+    out.assign(static_cast<size_t>(kThumbW) * kThumbH * 4, 0);
+    for (int i = 0; i < kThumbW * kThumbH; ++i) {
+        out[i * 4 + 0] = 20;
+        out[i * 4 + 1] = 26;
+        out[i * 4 + 2] = 38;
+        out[i * 4 + 3] = 255;
+    }
+    if (rw <= 0 || rh <= 0 || raw.empty()) return;
+    const double sc = (std::min)(static_cast<double>(kThumbW) / rw, static_cast<double>(kThumbH) / rh);
+    const int dw = (std::max)(1, static_cast<int>(rw * sc));
+    const int dh = (std::max)(1, static_cast<int>(rh * sc));
+    const int ox = (kThumbW - dw) / 2, oy = (kThumbH - dh) / 2;
+    for (int y = 0; y < dh; ++y) {
+        const int sy = (std::min)(rh - 1, static_cast<int>(y / sc));
+        for (int x = 0; x < dw; ++x) {
+            const int sx = (std::min)(rw - 1, static_cast<int>(x / sc));
+            const size_t si = (static_cast<size_t>(sy) * rw + sx) * 4;
+            const size_t di = (static_cast<size_t>(oy + y) * kThumbW + (ox + x)) * 4;
+            out[di + 0] = raw[si + 0];
+            out[di + 1] = raw[si + 1];
+            out[di + 2] = raw[si + 2];
+            out[di + 3] = 255;
+        }
+    }
+}
+
+static bool PsSaveBgraPng(const std::wstring& path, const uint8_t* px, int w, int h) {
+    if (!PsComReady() || w <= 0 || h <= 0) return false;
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))))
+        return false;
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(fac->CreateBitmapFromMemory(static_cast<UINT>(w), static_cast<UINT>(h),
+                                           GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(w) * 4,
+                                           static_cast<UINT>(w) * 4 * static_cast<UINT>(h),
+                                           const_cast<BYTE*>(px), &bmp)))
+        return false;
+    ComPtr<IWICStream> stream;
+    if (FAILED(fac->CreateStream(&stream))) return false;
+    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    ComPtr<IWICBitmapEncoder> enc;
+    if (FAILED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))) return false;
+    if (FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> props;
+    if (FAILED(enc->CreateNewFrame(&frame, &props))) return false;
+    if (FAILED(frame->Initialize(props.Get()))) return false;
+    if (FAILED(frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h)))) return false;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&fmt))) return false;
+    if (FAILED(frame->WritePixels(static_cast<UINT>(h), static_cast<UINT>(w) * 4,
+                                  static_cast<UINT>(w) * 4 * static_cast<UINT>(h),
+                                  const_cast<BYTE*>(px))))
+        return false;
+    if (FAILED(frame->Commit())) return false;
+    return SUCCEEDED(enc->Commit());
+}
+
+// 视频的时长/分辨率走属性系统（比起 Media Foundation 轻，拿到什么算什么）
+static void PsProbeMedia(const std::wstring& path, double& durSec, int& vw, int& vh) {
+    durSec = 0;
+    vw = vh = 0;
+    if (!PsComReady()) return;
+    ComPtr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(&store))))
+        return;
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    if (SUCCEEDED(store->GetValue(PKEY_Media_Duration, &pv)) && pv.vt == VT_UI8 && pv.uhVal.QuadPart > 0)
+        durSec = static_cast<double>(pv.uhVal.QuadPart) / 10000000.0;
+    PropVariantClear(&pv);
+    PropVariantInit(&pv);
+    if (SUCCEEDED(store->GetValue(PKEY_Video_FrameWidth, &pv)) && pv.vt == VT_UI4)
+        vw = static_cast<int>(pv.ulVal);
+    PropVariantClear(&pv);
+    PropVariantInit(&pv);
+    if (SUCCEEDED(store->GetValue(PKEY_Video_FrameHeight, &pv)) && pv.vt == VT_UI4)
+        vh = static_cast<int>(pv.ulVal);
+    PropVariantClear(&pv);
+}
+
+static std::wstring PsBaseName(const std::wstring& path) {
+    const size_t p = path.find_last_of(L"\\/");
+    return p == std::wstring::npos ? path : path.substr(p + 1);
+}
+
+// 普通文件的缩略图：画一张"纸片"带扩展名，没有解码器也能一眼看出来是什么格式
+static void PsFileBadge(const std::wstring& name, std::vector<uint8_t>& out) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = kThumbW;
+    bi.bmiHeader.biHeight = -kThumbH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    out.assign(static_cast<size_t>(kThumbW) * kThumbH * 4, 0);
+    if (!dc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        for (size_t i = 0; i < out.size() / 4; ++i) out[i * 4 + 3] = 255;
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, bmp);
+    {
+        HBRUSH bg = CreateSolidBrush(RGB(24, 30, 44));
+        RECT all{0, 0, kThumbW, kThumbH};
+        FillRect(dc, &all, bg);
+        DeleteObject(bg);
+    }
+    // 三条"文字行"，暗示这是个文档
+    {
+        HBRUSH bar = CreateSolidBrush(RGB(76, 92, 118));
+        for (int i = 0; i < 3; ++i) {
+            RECT r{14, 16 + i * 12, kThumbW - 34, 20 + i * 12};
+            FillRect(dc, &r, bar);
+        }
+        DeleteObject(bar);
+    }
+    const size_t dot = name.find_last_of(L'.');
+    std::wstring ext = (dot == std::wstring::npos || dot + 1 >= name.size()) ? L"FILE" : name.substr(dot + 1);
+    if (ext.size() > 5) ext.resize(5);
+    for (auto& c : ext) c = static_cast<wchar_t>(towupper(c));
+    HFONT f = CreateFontW(-30, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                          L"Microsoft YaHei UI");
+    HGDIOBJ of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(150, 190, 240));
+    RECT tr{10, kThumbH - 40, kThumbW - 10, kThumbH - 6};
+    DrawTextW(dc, ext.c_str(), static_cast<int>(ext.size()), &tr,
+              DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    {
+        HPEN p = CreatePen(PS_SOLID, 1, RGB(70, 130, 210));
+        HGDIOBJ op = SelectObject(dc, p);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, 0, 0, kThumbW, kThumbH);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(p);
+    }
+    GdiFlush();
+    memcpy(out.data(), bits, out.size());
+    unsigned char* p = out.data();
+    for (int i = 0; i < kThumbW * kThumbH; ++i) p[i * 4 + 3] = 255;
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+static std::wstring PsSizeText(uint64_t size) {
+    wchar_t b[64] = {};
+    if (size >= (1ull << 20))
+        swprintf(b, 64, L"%.1f MB", static_cast<double>(size) / 1048576.0);
+    else if (size >= 1024)
+        swprintf(b, 64, L"%llu KB", static_cast<unsigned long long>(size / 1024));
+    else
+        swprintf(b, 64, L"%llu B", static_cast<unsigned long long>(size));
+    return b;
+}
+
+// 收一个附件：
+//   图片 → 复制进本次会话目录（原件可能被移走），WIC 出缩略图
+//   视频 → 只记原路径（不搬大文件），系统缩略图 + 时长/分辨率
+//   其它文件（pdf/docx/xlsx/zip/代码/文本…）→ 小于 32 MB 复制进来，缩略图画成带扩展名的纸片
+//   可执行/脚本一律不收（防手滑把程序当附件发出去）
+static bool ChatAddPath(const std::wstring& src) {
+    const std::wstring low = PsLowerPath(src);
+    if (PsBlockedExt(low)) {
+        ChatSetStatus(L"可执行文件不收（exe/bat/msi/ps1 这类）");
+        Logf(L"[chat] attach rejected (blocked ext): %s", src.c_str());
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fad) == 0) {
+        ChatSetStatus(L"文件不存在：" + PsBaseName(src));
+        return false;
+    }
+    const bool isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDir) {
+        ChatSetStatus(L"只收文件，不收文件夹");
+        return false;
+    }
+    const uint64_t size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    const bool img = PsImageExt(low);
+    const bool vid = PsVideoExt(low);
+
+    ChatAttachment a;
+    a.kind = img ? L"image" : (vid ? L"video" : L"file");
+    a.name = PsBaseName(src);
+
+    const bool copyIn = img || (a.kind == L"file" && size <= 32ull * 1024 * 1024);
+    if (copyIn) {
+        std::wstring dst = ChatSessionDir() + L"\\" + a.name;
+        // 同名去重：a.png / a_1.png
+        if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const size_t dot = a.name.find_last_of(L'.');
+            const std::wstring stem = dot == std::wstring::npos ? a.name : a.name.substr(0, dot);
+            const std::wstring ext = dot == std::wstring::npos ? L"" : a.name.substr(dot);
+            for (int i = 1; i < 100; ++i) {
+                wchar_t suf[16] = {};
+                swprintf(suf, 16, L"_%d", i);
+                dst = ChatSessionDir() + L"\\" + stem + suf + ext;
+                if (GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+            }
+        }
+        if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+            ChatSetStatus(L"复制失败：" + a.name);
+            Logf(L"[chat] attach copy failed (%lu): %s", GetLastError(), src.c_str());
+            return false;
+        }
+        a.path = dst;
+        a.name = PsBaseName(dst);   // 去重后可能叫 a_1.png，显示名跟着实际文件走
+    } else {
+        a.path = src;   // 视频/大文件不搬，避免动辄几百 MB 的复制
+    }
+
+    a.tw = kThumbW;
+    a.th = kThumbH;
+    if (a.kind == L"file") {
+        PsFileBadge(a.name, a.px);
+        a.summary = PsSizeText(size);
+    } else {
+        std::vector<uint8_t> raw;
+        int rw = 0, rh = 0, ow = 0, oh = 0;
+        const bool gotThumb = PsDecodeThumb(a.path, !img, raw, rw, rh, ow, oh);
+        PsFitCanvas(raw, rw, rh, a.px);
+        if (img) {
+            wchar_t b[64] = {};
+            swprintf(b, 64, L"%d×%d", ow, oh);
+            a.summary = b;
+        } else {
+            double dur = 0;
+            int vw = 0, vh = 0;
+            PsProbeMedia(a.path, dur, vw, vh);
+            wchar_t b[96] = {};
+            const int sec = static_cast<int>(dur + 0.5);
+            if (vw > 0 && vh > 0)
+                swprintf(b, 96, L"%02d:%02d · %d×%d", sec / 60, sec % 60, vw, vh);
+            else if (sec > 0)
+                swprintf(b, 96, L"%02d:%02d", sec / 60, sec % 60);
+            else
+                swprintf(b, 96, L"视频");
+            a.summary = b;
+            if (!gotThumb) Logf(L"[chat] video thumb not available: %s", a.path.c_str());
+        }
+    }
+
+    g_chat.attach.push_back(std::move(a));
+    Logf(L"[chat] attach +%s (%s) %s", g_chat.attach.back().kind.c_str(),
+         g_chat.attach.back().summary.c_str(), g_chat.attach.back().path.c_str());
+    ChatSetStatus(L"已加入：" + g_chat.attach.back().name);
+    return true;
+}
+
+bool ChatAddExternalFile(const std::wstring& path) { return ChatAddPath(path); }
+
+void ChatClearAttachments() {
+    g_chat.attach.clear();
+    g_chat.sessionDir.clear();
+}
+
+// 剪贴板粘贴：只读、不清空、不写入，所以不需要"备份还原"（那是往剪贴板写东西时的规矩）
+void ChatPasteClipboard() {
+    if (!g_chat.open) return;
+    if (!OpenClipboard(g_shell)) {
+        ChatSetStatus(L"剪贴板被别的程序占着，稍后再试");
+        return;
+    }
+    int added = 0;
+    if (const HANDLE h = GetClipboardData(CF_HDROP)) {
+        HDROP drop = static_cast<HDROP>(h);
+        const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n; ++i) {
+            wchar_t buf[MAX_PATH * 2] = {};
+            if (DragQueryFileW(drop, i, buf, MAX_PATH * 2) > 0 && ChatAddPath(buf)) ++added;
+        }
+    } else if (const HANDLE h = GetClipboardData(CF_DIB)) {
+        const BITMAPINFO* pbi = static_cast<const BITMAPINFO*>(h);
+        const int bw = static_cast<int>(pbi->bmiHeader.biWidth);
+        const int bh2 = std::abs(static_cast<int>(pbi->bmiHeader.biHeight));
+        const int bitCount = pbi->bmiHeader.biBitCount <= 8
+                                 ? (pbi->bmiHeader.biClrUsed ? static_cast<int>(pbi->bmiHeader.biClrUsed)
+                                                            : (1 << pbi->bmiHeader.biBitCount))
+                                 : 0;
+        const BYTE* bits = reinterpret_cast<const BYTE*>(pbi) + pbi->bmiHeader.biSize + bitCount * 4;
+        HDC screen = GetDC(nullptr);
+        HBITMAP hb = screen ? CreateDIBitmap(screen, &pbi->bmiHeader, CBM_INIT, bits, pbi, DIB_RGB_COLORS) : nullptr;
+        if (screen) ReleaseDC(nullptr, screen);
+        if (hb && bw > 0 && bh2 > 0) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = bw;
+            bi.bmiHeader.biHeight = -bh2;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void* dstBits = nullptr;
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP dst = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &dstBits, nullptr, 0) : nullptr;
+            bool ok = false;
+            if (dst && dstBits) {
+                HGDIOBJ o1 = SelectObject(dc, dst);
+                HDC srcDc = CreateCompatibleDC(nullptr);
+                HGDIOBJ o2 = srcDc ? SelectObject(srcDc, hb) : nullptr;
+                ok = srcDc && BitBlt(dc, 0, 0, bw, bh2, srcDc, 0, 0, SRCCOPY);
+                GdiFlush();
+                if (srcDc) {
+                    SelectObject(srcDc, o2);
+                    DeleteDC(srcDc);
+                }
+                SelectObject(dc, o1);
+            }
+            if (ok && dstBits) {
+                wchar_t name[64] = {};
+                swprintf(name, 64, L"paste_%02zu.png", g_chat.attach.size() + 1);
+                const std::wstring out = ChatSessionDir() + L"\\" + name;
+                if (PsSaveBgraPng(out, static_cast<const uint8_t*>(dstBits), bw, bh2)) {
+                    if (ChatAddPath(out)) ++added;
+                }
+            }
+            if (dst) DeleteObject(dst);
+            if (dc) DeleteDC(dc);
+        }
+        if (hb) DeleteObject(hb);
+    } else if (const HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* t = static_cast<const wchar_t*>(GlobalLock(h))) {
+            ChatAppendText(t, static_cast<int>(wcsnlen(t, 4096)));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    Logf(L"[chat] paste done: added=%d, total=%zu", added, g_chat.attach.size());
+    if (added > 0) ChatSetStatus(L"已粘贴 " + std::to_wstring(added) + L" 个附件");
+}
+
+// 选文件：弹窗前把壳临时降 topmost，弹完恢复（不然对话框藏在壳下面，用户以为没反应）
+void ChatPickFiles() {
+    if (!g_chat.open) return;
+    if (!PsComReady()) {
+        ChatSetStatus(L"选文件失败：COM 没起来");
+        return;
+    }
+    SetWindowPos(g_shell, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    int added = 0;
+    {
+        ComPtr<IFileOpenDialog> dlg;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&dlg)))) {
+            const COMDLG_FILTERSPEC filters[] = {
+                {L"图片 / 视频 / 文件", L"*.*"},
+                {L"图片与视频", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.mp4;*.mov;*.webm;*.mkv"},
+                {L"文档与表格", L"*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.md;*.csv"},
+                {L"压缩包", L"*.zip;*.7z;*.rar"},
+            };
+            dlg->SetFileTypes(4, filters);
+            dlg->SetTitle(L"选择要发给模型的图片 / 视频 / 文件");
+            DWORD opts = 0;
+            if (SUCCEEDED(dlg->GetOptions(&opts)))
+                dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+            if (SUCCEEDED(dlg->Show(g_shell))) {
+                ComPtr<IShellItemArray> items;
+                if (SUCCEEDED(dlg->GetResults(&items))) {
+                    DWORD n = 0;
+                    items->GetCount(&n);
+                    for (DWORD i = 0; i < n; ++i) {
+                        ComPtr<IShellItem> item;
+                        if (FAILED(items->GetItemAt(i, &item))) continue;
+                        LPWSTR psz = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                            if (ChatAddPath(psz)) ++added;
+                            CoTaskMemFree(psz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (GetForegroundWindow() != g_shell) SetForegroundWindow(g_shell);
+    Logf(L"[chat] pick files done: added=%d, total=%zu", added, g_chat.attach.size());
+}
+
+// 输入法候选窗贴着面板光标：不调这个，候选窗会飘在屏幕角落，中文根本没法用
+void ChatSyncImeWindow(HWND hwnd) {
+    if (!hwnd) return;
+    HIMC himc = ImmGetContext(hwnd);
+    if (!himc) return;
+    POINT pt{static_cast<LONG>(g_chat.caretPxX), static_cast<LONG>(g_chat.caretPxY)};
+    ClientToScreen(hwnd, &pt);
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = pt;
+    ImmSetCompositionWindow(himc, &cf);
+    CANDIDATEFORM cdf{};
+    cdf.dwIndex = 0;
+    cdf.dwStyle = CFS_CANDIDATEPOS;
+    cdf.ptCurrentPos = pt;
+    cdf.rcArea = RECT{pt.x, pt.y, pt.x, pt.y};
+    ImmSetCandidateWindow(himc, &cdf);
+    ImmReleaseContext(hwnd, himc);
+}
+
+static std::wstring PsJsonEsc(const std::wstring& s) {
+    std::wstring o;
+    o.reserve(s.size() + 8);
+    for (wchar_t c : s) {
+        if (c == L'"' || c == L'\\') {
+            o.push_back(L'\\');
+            o.push_back(c);
+        } else if (c == L'\n') {
+            o += L"\\n";
+        } else if (c >= 0x20) {
+            o.push_back(c);
+        }
+    }
+    return o;
+}
+
+// 每次提交留一条档：将来接 VLM 直接读 refs，不用改协议；现在模型侧忽略它
+static void ChatLogSubmission(const std::wstring& text) {
+    const std::wstring p = PsAttachRoot() + L"\\chatlog.jsonl";
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t ts[64] = {};
+    swprintf(ts, 64, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+             st.wMinute, st.wSecond);
+    std::wstring line = L"{\"ts\":\"" + std::wstring(ts) + L"\",\"text\":\"" + PsJsonEsc(text) + L"\",\"refs\":[";
+    for (size_t i = 0; i < g_chat.attach.size(); ++i) {
+        if (i) line += L",";
+        line += L"{\"kind\":\"" + g_chat.attach[i].kind + L"\",\"path\":\"" +
+                PsJsonEsc(g_chat.attach[i].path) + L"\",\"summary\":\"" + PsJsonEsc(g_chat.attach[i].summary) +
+                L"\"}";
+    }
+    line += L"]}\r\n";
+    FILE* f = _wfopen(p.c_str(), L"ab");
+    if (!f) {
+        Logf(L"[chat] chatlog open failed: %s", p.c_str());
+        return;
+    }
+    std::string utf8;
+    utf8.resize(line.size() * 3 + 4);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), &utf8[0],
+                                      static_cast<int>(utf8.size()), nullptr, nullptr);
+    if (n > 0) fwrite(utf8.data(), 1, static_cast<size_t>(n), f);
+    fclose(f);
+    Logf(L"[chat] chatlog +1 (%zu refs)", g_chat.attach.size());
+}
+
+void ChatExecute() {
+    std::wstring cmd = g_chat.input;
+    const size_t b = cmd.find_first_not_of(L" \t");
+    const size_t e = cmd.find_last_not_of(L" \t");
+    int nImg = 0, nVid = 0, nFile = 0;
+    for (const auto& a : g_chat.attach) {
+        if (a.kind == L"image") ++nImg;
+        else if (a.kind == L"video") ++nVid;
+        else ++nFile;
+    }
+    const int nAtt = nImg + nVid + nFile;
+
+    if (b == std::wstring::npos) {
+        // 只挂了附件没说要干什么：收住、记档、问一句，别装作听懂了
+        if (nAtt > 0) {
+            ChatLogSubmission(L"");
+            ChatSetStatus(L"附件收到了，但没说要干什么");
+            SayBubble(L"收到 " + std::to_wstring(nAtt) + L" 个附件，你要我做什么？", 2400);
+            g_chat.input.clear();
+            ChatClearAttachments();
+            return;
+        }
+        g_chat.input.clear();
+        return;
+    }
+    cmd = cmd.substr(b, e - b + 1);
+    {   // 先记档再执行：附件是"说给模型听的话"的一部分，执行层（Intent）不碰它
+        ChatLogSubmission(cmd);
+    }
+    std::wstring low = cmd;
+    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+    std::wstring tail;   // 回执里"附带 N 图 M 视频"的尾巴
+    if (nImg) tail += std::to_wstring(nImg) + L" 图";
+    if (nVid) {
+        if (!tail.empty()) tail += L" ";
+        tail += std::to_wstring(nVid) + L" 视频";
+    }
+    if (nFile) {
+        if (!tail.empty()) tail += L" ";
+        tail += std::to_wstring(nFile) + L" 文件";
+    }
+    if (low == L"stop" || low == L"停" || low == L"停手") {
+        AgentAbort(L"user stop via chat");
+        g_ruleAdapter.Abandon();
+        g_agentFreezeUntil = AgentNow() + 3000;
+        ChatSetStatus(L"已停手（目标作废，3 秒冷却）");
+        SayBubble(L"停手了", 1800);
+    } else if (low == L"continue" || low == L"继续") {
+        if (g_agentGoalTitle.empty()) {
+            ChatSetStatus(L"没有可继续的目标");
+            SayBubble(L"没有能继续的目标", 1800);
+        } else {
+            g_agentEnabled = true;
+            g_agentPendingTitle = g_agentGoalTitle;
+            g_agentPendingU = g_agentGoalU;
+            g_agentPendingV = g_agentGoalV;
+            ChatSetStatus(L"继续：" + g_agentGoalTitle);
+            SayBubble(L"接着来：" + g_agentGoalTitle, 2000);
+        }
+    } else if (low == L"help" || low == L"帮助") {
+        ChatSetStatus(L"用法：<标题> <u> <v>（如 QQ 0.30 -0.20）／stop／continue");
+        SayBubble(L"说「标题 u v」我就动；Ctrl+V 贴图，Ctrl+O 选文件", 2600);
+    } else {
+        // 取最后两个浮点数为目标 uv，前面全部当标题
+        std::vector<std::wstring> tok;
+        size_t i = 0;
+        while (i < cmd.size()) {
+            while (i < cmd.size() && cmd[i] == L' ') ++i;
+            if (i >= cmd.size()) break;
+            const size_t j = cmd.find(L' ', i);
+            tok.push_back(cmd.substr(i, j == std::wstring::npos ? std::wstring::npos : j - i));
+            i = (j == std::wstring::npos) ? cmd.size() : j + 1;
+        }
+        if (tok.size() >= 3) {
+            float uv[2] = {0.0f, 0.0f};
+            bool ok = true;
+            for (int k = 0; k < 2; ++k) {
+                try { uv[k] = std::stof(tok[tok.size() - 2 + k]); }
+                catch (...) { ok = false; break; }
+            }
+            if (ok) {
+                std::wstring title;
+                for (size_t k = 0; k + 2 < tok.size(); ++k) {
+                    if (!title.empty()) title += L' ';
+                    title += tok[k];
+                }
+                g_agentEnabled = true;
+                g_agentPendingTitle = title;
+                g_agentPendingU = uv[0];
+                g_agentPendingV = uv[1];
+                ChatSetStatus(L"目标已下发：" + title + (tail.empty() ? L"" : L"（" + tail + L"）"));
+                // 元宝那条：提交后必须有回执，用户才知道"它听见了"
+                SayBubble(L"收到，去拖" + title + (tail.empty() ? L"" : L"（" + tail + L"）"), 2400);
+            } else {
+                ChatSetStatus(L"用法：<标题> <u> <v>（如 QQ 0.30 -0.20）");
+                SayBubble(L"没听明白要往哪拖", 2000);
+            }
+        } else {
+            ChatSetStatus(L"用法：<标题> <u> <v>／stop／continue");
+            SayBubble(L"说「标题 u v」我才好动", 2000);
+        }
+    }
+    g_chat.input.clear();
+    g_chat.comp.clear();
+    ChatClearAttachments();
+}
+
+// 打字：只处理可打印 ASCII + 退格/回车/ESC（轮询边沿，绕开中文输入法吞 WM_KEYDOWN 的老问题）
+void ChatTick() {
+    static bool prevHot = false;
+    static bool prevKey[256] = {};
+    static bool bootDone = false;
+    if (!bootDone) {
+        bootDone = true;
+        if (g_chatBootOpen) {
+            g_chat.open = true;
+            g_chat.input = g_chatBootText;
+            for (const auto& p : g_chatBootAttach) ChatAddPath(p);   // 验收：--chat-attach 直接灌附件
+            if (g_plan.active || g_interactor.GrabOf(ps::InputSource::Model).active) {
+                AgentAbort(L"chat opened");
+                g_ruleAdapter.Abandon();
+                SayBubble(L"先停一下，听你说", 1800);
+            }
+            Logf(L"[chat] boot open (arg) text=\"%s\"", g_chat.input.c_str());
+        }
+    }
+    const bool hot = KeyHeldExactAsync(g_settings.modelChatKey);
+    if (hot && !prevHot) {
+        g_chat.open = !g_chat.open;
+        if (g_chat.open) {
+            g_chat.input.clear();
+            g_imeComposing = false;
+            // 给壳开输入法上下文：否则中文输入法在游戏式窗口里根本不出候选窗
+            if (g_shell) {
+                ImmAssociateContextEx(g_shell, nullptr, IACE_DEFAULT);
+                if (GetForegroundWindow() == g_shell) SetFocus(g_shell);
+                Logf(L"[chat] ime context associated (himc=%p)",
+                     static_cast<void*>(ImmGetContext(g_shell)));
+            }
+            // 输入框打开 = 场景操控暂停：正在动的动作就地收尾，别让卡停在半空
+            if (g_plan.active || g_interactor.GrabOf(ps::InputSource::Model).active) {
+                AgentAbort(L"chat opened");
+                g_ruleAdapter.Abandon();
+                SayBubble(L"先停一下，听你说", 1800);
+            }
+        } else {
+            g_imeComposing = false;
+            g_chat.comp.clear();
+            ChatClearAttachments();   // 收起 = 草稿作废，别把上一轮的图带到下一次
+            // 收起来就把输入法解绑，回到场景时中文输入法不再弹候选框/吞按键
+            if (g_shell) ImmAssociateContext(g_shell, nullptr);
+        }
+        Logf(L"[chat] console %s", g_chat.open ? L"open" : L"closed");
+    }
+    prevHot = hot;
+    if (g_testPasteAtMs > 0 && AgentNow() - g_startTick >= g_testPasteAtMs) {
+        g_testPasteAtMs = 0;
+        Logf(L"[chat] TEST auto-paste (--chat-paste-at)");
+        ChatPasteClipboard();
+    }
+    if (g_testEnterAtMs > 0 && AgentNow() - g_startTick >= g_testEnterAtMs) {
+        g_testEnterAtMs = 0;
+        Logf(L"[chat] TEST auto-enter (--chat-enter-at) input=\"%s\"", g_chat.input.c_str());
+        ChatExecute();
+    }
+}
+
+// 面板签名：输入文字 + 组合串 + 附件 + 状态 + 光标相位，任一变化才重画 DIB
+static std::wstring ChatPanelSig() {
+    std::wstring s = g_chat.input;
+    s += L'\x01';
+    s += g_chat.comp;
+    s += L'\x02';
+    for (const auto& a : g_chat.attach) {
+        s += a.kind;
+        s += L'|';
+        s += a.name;
+        s += L'|';
+        s += a.summary;
+        s += L'#';
+    }
+    s += L'\x03';
+    if (!g_chat.status.empty() && AgentNow() < g_chat.statusUntil) s += g_chat.status;
+    return s;
+}
+
+static int PsTextW(HDC dc, const std::wstring& s) {
+    if (s.empty()) return 0;
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, s.c_str(), static_cast<int>(s.size()), &sz);
+    return sz.cx;
+}
+
+// 画整个对话面板：输入行（含输入法组合串下划线、闪烁光标）+ 附件缩略条 + 状态行 + 快捷键提示。
+// 有附件时面板从 190 长高到 268（190 塞不下缩略条，元宝那条成立）。
+static ID3D11ShaderResourceView* BuildChatPanelSrv(int W, int H, bool caretOn, float panelX0, float panelY0) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!dc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    {
+        HBRUSH b = CreateSolidBrush(RGB(10, 16, 28));
+        RECT all{0, 0, W, H};
+        FillRect(dc, &all, b);
+        DeleteObject(b);
+    }
+    {
+        HPEN p = CreatePen(PS_SOLID, 2, RGB(70, 130, 210));
+        HGDIOBJ op = SelectObject(dc, p);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, 2, 2, W - 2, H - 2, 24, 24);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(p);
+    }
+    SetBkMode(dc, TRANSPARENT);
+
+    const bool hasAttach = !g_chat.attach.empty();
+    const int lineTop = 12;
+    const int fInput = 40;
+    HFONT fBig = CreateFontW(-fInput, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                             L"Microsoft YaHei UI");
+    HFONT fSmall = CreateFontW(-20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                               L"Microsoft YaHei UI");
+    HFONT fStatus = CreateFontW(-26, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                                L"Microsoft YaHei UI");
+
+    const int x0 = 26;
+    const std::wstring prefix = L"跟模型说： ";
+    // --- 输入行 ---
+    HGDIOBJ oldFont = SelectObject(dc, fBig);
+    SetTextColor(dc, RGB(232, 240, 255));
+    TextOutW(dc, x0, lineTop, prefix.c_str(), static_cast<int>(prefix.size()));
+    const int prefixW = PsTextW(dc, prefix);
+    int caretX = x0 + prefixW + PsTextW(dc, g_chat.input);
+    if (!g_chat.input.empty()) TextOutW(dc, x0 + prefixW, lineTop, g_chat.input.c_str(),
+                                       static_cast<int>(g_chat.input.size()));
+    if (g_chat.input.empty() && g_chat.comp.empty()) {
+        SetTextColor(dc, RGB(120, 140, 170));
+        const std::wstring ph = L"（说一句话，也可以先贴张图 / 拖个文件）";
+        TextOutW(dc, caretX, lineTop, ph.c_str(), static_cast<int>(ph.size()));
+    }
+    if (!g_chat.comp.empty()) {
+        // 输入法正在拼的那串：浅蓝 + 下划线（只取结果串的话，拼音阶段框里是空的，用户会以为输入法坏了）
+        SetTextColor(dc, RGB(150, 200, 255));
+        TextOutW(dc, caretX, lineTop, g_chat.comp.c_str(), static_cast<int>(g_chat.comp.size()));
+        const int cw = PsTextW(dc, g_chat.comp);
+        HPEN up = CreatePen(PS_SOLID, 2, RGB(150, 200, 255));
+        HGDIOBJ oup = SelectObject(dc, up);
+        MoveToEx(dc, caretX, lineTop + fInput + 4, nullptr);
+        LineTo(dc, caretX + cw, lineTop + fInput + 4);
+        SelectObject(dc, oup);
+        DeleteObject(up);
+        caretX += cw;
+    }
+    if (caretOn) {
+        HPEN cp = CreatePen(PS_SOLID, 3, RGB(232, 240, 255));
+        HGDIOBJ ocp = SelectObject(dc, cp);
+        MoveToEx(dc, caretX + 2, lineTop + 2, nullptr);
+        LineTo(dc, caretX + 2, lineTop + fInput + 8);
+        SelectObject(dc, ocp);
+        DeleteObject(cp);
+    }
+    // 输入法候选窗要贴着这个位置：记成客户区像素，WndProc 再用 ClientToScreen 换算
+    g_chat.caretPxX = panelX0 + static_cast<float>(caretX);
+    g_chat.caretPxY = panelY0 + static_cast<float>(lineTop + fInput + 6);
+    SelectObject(dc, oldFont);
+
+    // --- 附件缩略条 ---
+    if (hasAttach) {
+        const int ty = 76;
+        int tx = x0;
+        for (const auto& a : g_chat.attach) {
+            if (tx + kThumbW > W - x0) break;   // 一排放满就截断，不做横向滚动（一期够用）
+            if (a.px.size() >= static_cast<size_t>(kThumbW) * kThumbH * 4) {
+                BITMAPINFO tb{};
+                tb.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                tb.bmiHeader.biWidth = kThumbW;
+                tb.bmiHeader.biHeight = -kThumbH;
+                tb.bmiHeader.biPlanes = 1;
+                tb.bmiHeader.biBitCount = 32;
+                tb.bmiHeader.biCompression = BI_RGB;
+                SetDIBitsToDevice(dc, tx, ty, static_cast<DWORD>(kThumbW), static_cast<DWORD>(kThumbH), 0, 0,
+                                  0, static_cast<UINT>(kThumbH), a.px.data(), &tb, DIB_RGB_COLORS);
+            }
+            HPEN bp = CreatePen(PS_SOLID, 1, RGB(70, 130, 210));
+            HGDIOBJ obp = SelectObject(dc, bp);
+            HGDIOBJ obb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, tx, ty, tx + kThumbW, ty + kThumbH);
+            SelectObject(dc, obb);
+            SelectObject(dc, obp);
+            DeleteObject(bp);
+            oldFont = SelectObject(dc, fSmall);
+            SetTextColor(dc, RGB(170, 190, 220));
+            RECT r{tx, ty + kThumbH + 4, tx + kThumbW, ty + kThumbH + 26};
+            DrawTextW(dc, a.name.c_str(), static_cast<int>(a.name.size()), &r,
+                      DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, RGB(130, 150, 180));
+            RECT r2{tx, ty + kThumbH + 24, tx + kThumbW, ty + kThumbH + 44};
+            DrawTextW(dc, a.summary.c_str(), static_cast<int>(a.summary.size()), &r2,
+                      DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+            tx += kThumbW + 12;
+        }
+    }
+
+    // --- 状态行 ---
+    oldFont = SelectObject(dc, fStatus);
+    const std::wstring status = (!g_chat.status.empty() && AgentNow() < g_chat.statusUntil)
+                                    ? g_chat.status
+                                    : L"例：QQ 0.30 -0.20　｜　stop　｜　continue";
+    SetTextColor(dc, RGB(150, 190, 240));
+    RECT sr{x0, hasAttach ? 216 : 112, W - x0, hasAttach ? 246 : 144};
+    DrawTextW(dc, status.c_str(), static_cast<int>(status.size()), &sr,
+              DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+
+    // --- 快捷键提示 ---
+    oldFont = SelectObject(dc, fSmall);
+    SetTextColor(dc, RGB(110, 130, 160));
+    const std::wstring hint = hasAttach
+        ? L"Ctrl+V 贴图/文件　·　Ctrl+O 选文件　·　Enter 发送　·　ESC 收起"
+        : L"Ctrl+V 贴图/文件　·　Ctrl+O 选文件　·　Enter 发送　·　ESC 收起";
+    RECT hr{x0, hasAttach ? 296 : 152, W - x0, hasAttach ? 320 : 174};
+    DrawTextW(dc, hint.c_str(), static_cast<int>(hint.size()), &hr, DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+
+    DeleteObject(fBig);
+    DeleteObject(fSmall);
+    DeleteObject(fStatus);
+    GdiFlush();
+    // GDI 不写 alpha：统一补成不透明，否则 HUD 混合后整块看不见
+    unsigned char* p = static_cast<unsigned char*>(bits);
+    for (int i = 0; i < W * H; ++i) p[i * 4 + 3] = 255;
+    ID3D11ShaderResourceView* srv = g_renderer.CreateBgraSrv(bits, W, H, W * 4);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return srv;
+}
+
+void DrawAgentSpeech(const FrameContext& fc) {
+    const int64_t now = AgentNow();
+    // --- 头顶气泡 ---
+    if (!g_bubbleState.text.empty() && now <= g_bubbleState.until) {
+        if (!g_bubbleState.srv || g_bubbleState.drawn != g_bubbleState.text) {
+            if (g_bubbleState.srv) { g_bubbleState.srv->Release(); g_bubbleState.srv = nullptr; }
+            g_bubbleState.srv = BuildHudTextSrv(g_bubbleState.text, 620, 96, 40, RGB(14, 22, 36),
+                                                RGB(230, 240, 255), RGB(92, 148, 220));
+            g_bubbleState.drawn = g_bubbleState.text;
+        }
+        if (g_bubbleState.srv) {
+            XMFLOAT3 head = g_entity.pos;
+            head.y += 0.32f;   // 头顶
+            const float sy = sinf(fc.camYaw), cy = cosf(fc.camYaw);
+            const float sp = sinf(fc.camPitch), cp = cosf(fc.camPitch);
+            const XMFLOAT3 right{cy, 0.0f, -sy};
+            const XMFLOAT3 up{-sy * sp, cp, -cy * sp};
+            const float dx = head.x - fc.camPos.x, dy = head.y - fc.camPos.y, dz = head.z - fc.camPos.z;
+            const float depth = dx * fc.camFwd.x + dy * fc.camFwd.y + dz * fc.camFwd.z;
+            if (depth > 0.06f) {
+                const float tanHalfX = fc.tanHalfX;
+                const float tanHalfY = tanHalfX * static_cast<float>(fc.vpH) / static_cast<float>(fc.vpW);
+                const float u = (dx * right.x + dy * right.y + dz * right.z) / (depth * tanHalfX);
+                const float v = (dx * up.x + dy * up.y + dz * up.z) / (depth * tanHalfY);
+                const float sx = (u * 0.5f + 0.5f) * static_cast<float>(fc.vpW);
+                const float syPix = (0.5f - v * 0.5f) * static_cast<float>(fc.vpH);
+                const float bw = 440.0f, bh = 68.0f;
+                const float x0 = sx - bw * 0.5f, y0 = syPix - bh - 34.0f;
+                const float nx0 = x0 / fc.vpW * 2.0f - 1.0f;
+                const float nx1 = (x0 + bw) / fc.vpW * 2.0f - 1.0f;
+                const float ny0 = 1.0f - y0 / fc.vpH * 2.0f;
+                const float ny1 = 1.0f - (y0 + bh) / fc.vpH * 2.0f;
+                const XMFLOAT3 q[4] = {{nx0, ny0, 0.1f}, {nx1, ny0, 0.1f}, {nx1, ny1, 0.1f}, {nx0, ny1, 0.1f}};
+                const float left = static_cast<float>(g_bubbleState.until - now);
+                const float a = left < 600.0f ? (left / 600.0f) : 1.0f;
+                const float col[4] = {1.0f, 1.0f, 1.0f, a};
+                g_renderer.DrawHudQuad(g_bubbleState.srv, q, col);
+            }
+        }
+    }
+    // --- 对话输入框（底部居中；有附件时面板长高）---
+    if (g_chat.open) {
+        const bool hasAttach = !g_chat.attach.empty();
+        const int bhI = hasAttach ? kWholePanelH : 190;
+        const bool caretOn = ((now / 500) & 1) == 0;
+        const std::wstring want = ChatPanelSig() + (caretOn ? L"1" : L"0") +
+                                  (hasAttach ? L"A" : L"B") + std::to_wstring(bhI);
+        const float bw = 1240.0f, bh = static_cast<float>(bhI);
+        const float x0 = fc.vpW * 0.5f - bw * 0.5f;
+        const float y0 = fc.vpH * 0.96f - bh;
+        if (!g_chat.srv || g_chat.drawnKey != want) {
+            if (g_chat.srv) { g_chat.srv->Release(); g_chat.srv = nullptr; }
+            g_chat.srv = BuildChatPanelSrv(1240, bhI, caretOn, x0, y0);
+            g_chat.drawnKey = want;
+        }
+        if (g_chat.srv) {
+            const float nx0 = x0 / fc.vpW * 2.0f - 1.0f;
+            const float nx1 = (x0 + bw) / fc.vpW * 2.0f - 1.0f;
+            const float ny0 = 1.0f - y0 / fc.vpH * 2.0f;
+            const float ny1 = 1.0f - (y0 + bh) / fc.vpH * 2.0f;
+            const XMFLOAT3 q[4] = {{nx0, ny0, 0.1f}, {nx1, ny0, 0.1f}, {nx1, ny1, 0.1f}, {nx0, ny1, 0.1f}};
+            const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            g_renderer.DrawHudQuad(g_chat.srv, q, white);
+        }
+    }
+}
+
 // ================= 场景内设置页（GDI 文本贴图 + 全屏 HUD overlay） =================
 // ESC 进入；鼠标系统箭头可见，点击分类/开关/加减/按钮；ESC 返回 3D。
 // 所有改动写入 %LOCALAPPDATA%\PaperSpace\settings.ini 并即时生效。
@@ -1804,7 +3519,7 @@ enum : int {
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
     kSetKeyBase = 60,   // 60..71 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角 改绑
 };
-constexpr int kKeyActionCount = 12;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角
+constexpr int kKeyActionCount = 13;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
@@ -1832,7 +3547,7 @@ void ShowSettingsToast(const std::wstring& msg) {
 const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
         L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
-        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称"};
+        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -1850,6 +3565,7 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 9: return &g_settings.enterCardKey;
     case 10: return &g_settings.resetLayoutKey;
     case 11: return &g_settings.toggleViewKey;
+    case 12: return &g_settings.modelChatKey;
     default: return nullptr;
     }
 }
@@ -2120,12 +3836,13 @@ void RebuildSettingsSrv() {
             {L"进入窗口操作", L"3D 准星选中卡片后进入操作；默认 Enter"},
             {L"重置卡片布局", L"把所有卡片放回初始卡槽墙；默认 R"},
             {L"切换第一/第三人称", L"切换主视角（同操控页开关）；默认 V"},
+            {L"唤出模型对话", L"打开场景内对话框，给模型下目标或说 stop；默认 F9"},
         };
-        // 12 项键位：两列 × 6 行紧凑卡片，避免超出设置面板
+        // 13 项键位：两列 × 7 行紧凑卡片，避免超出设置面板
         const int kColGap = 16, kColW = (rowW - kColGap) / 2;
-        const int kY0 = 264, kRowStep = 80, kRowH = 70;
+        const int kY0 = 264, kRowStep = 76, kRowH = 66;
         for (int i = 0; i < kKeyActionCount; ++i) {
-            const int col = i / 6, rowIdx = i % 6;
+            const int col = i / 7, rowIdx = i % 7;
             const int x = rowX + col * (kColW + kColGap);
             const int y = kY0 + rowIdx * kRowStep;
             const int id = kSetKeyBase + i;
@@ -2507,6 +4224,7 @@ void ApplySettingsAction(int id) {
         g_settings.enterCardKey = d.enterCardKey;
         g_settings.resetLayoutKey = d.resetLayoutKey;
         g_settings.toggleViewKey = d.toggleViewKey;
+        g_settings.modelChatKey = d.modelChatKey;
         SaveUserSettings(g_settings);
         Logf(L"[settings] restored default key bindings (exitKey=%ls, shotKey=%ls, confineKey=%ls, enterKey=%ls, resetKey=%ls, viewKey=%ls)",
              ps::FormatBinding(g_settings.exitKey).c_str(), ps::FormatBinding(g_settings.screenshotKey).c_str(),
@@ -2587,6 +4305,98 @@ bool InitConsole() {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // dev 实例隔离 + 决策槽目标：端口 / 配置 profile / 目标全走命令行，代码里不写死任何一处。
+    //   --bridge-port=8078              默认 8077；dev 实例换端口，避免和正在跑的那份撞
+    //   --profile=dev                  settings_dev.ini，和主实例的 settings.ini 分开
+    //   --agent-drag="标题|uT|vT"      决策槽接管：按标题选卡，把按下点拖到目标 uv
+    {
+        const wchar_t* cl = GetCommandLineW();
+        auto valueOf = [cl](const wchar_t* key) -> std::wstring {
+            const wchar_t* p = wcsstr(cl, key);
+            if (!p) return std::wstring();
+            std::wstring s = p + wcslen(key);
+            if (!s.empty() && s[0] == L'"') {
+                s.erase(0, 1);
+                const size_t e = s.find(L'"');
+                if (e != std::wstring::npos) s.resize(e);
+            } else {
+                const size_t e = s.find(L' ');
+                if (e != std::wstring::npos) s.resize(e);
+            }
+            return s;
+        };
+        const std::wstring port = valueOf(L"--bridge-port=");
+        if (!port.empty()) {
+            const int p = _wtoi(port.c_str());
+            if (p > 1024 && p < 65535) g_bridgePort = static_cast<uint16_t>(p);
+        }
+        const std::wstring prof = valueOf(L"--profile=");
+        if (!prof.empty()) _wputenv_s(L"PAPERSPACE_PROFILE", prof.c_str());
+        const std::wstring drag = valueOf(L"--agent-drag=");
+        if (!drag.empty()) {
+            const size_t b1 = drag.find(L'|');
+            const size_t b2 = (b1 == std::wstring::npos) ? std::wstring::npos : drag.find(L'|', b1 + 1);
+            if (b1 != std::wstring::npos && b2 != std::wstring::npos) {
+                g_agentPendingTitle = drag.substr(0, b1);
+                g_agentPendingU = static_cast<float>(_wtof(drag.substr(b1 + 1, b2 - b1 - 1).c_str()));
+                g_agentPendingV = static_cast<float>(_wtof(drag.substr(b2 + 1).c_str()));
+                g_agentEnabled = true;
+            }
+        }
+        // 诊断参数：dwell / 拖动时长 / 重复次数，用来把 0.741 的根因钉死
+        if (const std::wstring v = valueOf(L"--agent-dwell="); !v.empty()) {
+            g_agentDwellMs = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--agent-dur="); !v.empty()) {
+            g_agentDragDur = static_cast<float>(_wtof(v.c_str()));
+        }
+        if (const std::wstring v = valueOf(L"--agent-repeat="); !v.empty()) {
+            g_agentRepeatLeft = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--agent-drag-mode="); !v.empty()) {
+            g_agentDragDirect = (v != L"ray");   // ray = 老路径，做 A/B 对照
+        }
+        // 验收参数：启动即打开对话输入框（并可选预填文字），用于真机截图取证
+        if (const std::wstring v = valueOf(L"--chat-text="); !v.empty()) {
+            g_chatBootText = v;
+        }
+        // 验收：--chat-attach=<路径>，可重复，启动即把图片/视频挂进输入框
+        {
+            const std::wstring key = L"--chat-attach=";
+            const wchar_t* p = cl;
+            while ((p = wcsstr(p, key.c_str())) != nullptr) {
+                p += key.size();
+                std::wstring s = p;
+                if (!s.empty() && s[0] == L'"') {
+                    s.erase(0, 1);
+                    const size_t e = s.find(L'"');
+                    if (e != std::wstring::npos) s.resize(e);
+                } else {
+                    const size_t e = s.find(L' ');
+                    if (e != std::wstring::npos) s.resize(e);
+                }
+                if (!s.empty()) g_chatBootAttach.push_back(s);
+                p += s.size();
+            }
+            if (!g_chatBootAttach.empty()) g_chatBootOpen = true;
+        }
+        if (const std::wstring v = valueOf(L"--shot-at="); !v.empty()) {
+            g_bootShotAtMs = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--takeover-at="); !v.empty()) {
+            g_testTakeoverAtMs = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--chat-enter-at="); !v.empty()) {
+            g_testEnterAtMs = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--chat-paste-at="); !v.empty()) {
+            g_testPasteAtMs = _wtoi(v.c_str());
+        }
+        if (const std::wstring v = valueOf(L"--settings-tab="); !v.empty()) {
+            g_bootSettingsTab = _wtoi(v.c_str());
+        }
+        if (wcsstr(GetCommandLineW(), L"--chat")) { g_chatBootOpen = true; }
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_selfTest = wcsstr(GetCommandLineW(), L"--entity-selftest") != nullptr;
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
@@ -2624,9 +4434,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--console")) InitConsole();
 
     // 单实例：两个实例互抓对方 4K 全屏壳会形成递归镜像 + 双份 WGC 会话白烧 GPU
+    // 例外：--profile=xxx 的实例是隔离出来的 dev 实例（不同端口/不同 ini/不同日志目录），
+    // 它必须能和正在用的那份同时跑，所以互斥名带上 profile。
     HANDLE instMutex = nullptr;
     if (!g_standalone) {
-        instMutex = CreateMutexW(nullptr, TRUE, L"Local\\PaperSpace.SingleInstance");
+        std::wstring mutexName = L"Local\\PaperSpace.SingleInstance";
+        wchar_t profileEnv[64] = {};
+        if (GetEnvironmentVariableW(L"PAPERSPACE_PROFILE", profileEnv, 64) > 0 && profileEnv[0]) {
+            mutexName += L".";
+            mutexName += profileEnv;
+        }
+        instMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
         if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             // 不是静默退出：找到已在跑的实例，让它把 3D 壳叫回前台（可能它正躲在“桌面逻辑”里壳隐藏）
             HWND existing = FindWindowW(kClassName, nullptr);
@@ -2712,10 +4530,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
     if (!g_selfTest) g_input.Capture(g_shell);
 
-    if (!g_entityBridge.Start(8077)) {
-        Logf(L"[entity] bridge start failed on 127.0.0.1:8077 (continuing without HTTP control)");
+    if (!g_entityBridge.Start(g_bridgePort)) {
+        Logf(L"[entity] bridge start failed on 127.0.0.1:%u (continuing without HTTP control)", g_bridgePort);
     } else {
-        Logf(L"[entity] bridge listening on 127.0.0.1:8077; POST /entity/move|aim|owner, GET /entity/state");
+        Logf(L"[entity] bridge listening on 127.0.0.1:%u; POST /entity/move|aim|owner, GET /entity/state", g_bridgePort);
     }
     if (g_selfTest) {
         // 自动验收模式：固定初始相机、忽略真实键鼠；实体本地青色，指向 0 号卡并移到它前方
@@ -2883,6 +4701,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             // 壳隐藏也运行模型交互：用户输入源 invalid（取消用户拖动），模型仍走同一 Pick/闸门。
             FrameContext fch = currentFrameContext();
             g_interactor.BeginFrame(fch);
+            GuardTick(false);
+            EntityAgentSubmit(false);
+            EntityAgentStep();
             PointerSample uoff;
             uoff.source = InputSource::User;
             uoff.valid = false;
@@ -2928,6 +4749,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 全屏桌面 / 目标窗口只按设置里的显式选择走（screenshot_mode = 3 / 2）
         bool wantSceneShot = false;
         bool wantFullShot = false;
+        // 验收：--shot-at=<ms> 启动后自动截一次场景图（不用抢前台、不受窗口叠放影响）
+        if (g_bootShotAtMs > 0 && AgentNow() - g_startTick >= g_bootShotAtMs) {
+            g_bootShotAtMs = 0;
+            wantSceneShot = true;
+            Logf(L"[shot] boot auto scene shot");
+        }
         {
             const bool shotKey = ScreenshotKeyHeldAsync();
             const bool shotEdge = shotKey && !g_prevScreenshotKey;
@@ -2963,9 +4790,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
         }
 
+        ChatTick();
+        if (g_bootSettingsTab >= 0 && g_mode == InputMode::Scene && g_shellShown) {
+            const int tab = g_bootSettingsTab;
+            g_bootSettingsTab = -1;
+            EnterSettings(L"--settings-tab");
+            g_settingsTab = tab;
+            RebuildSettingsSrv();
+        }
         // 指针模式不跑 3D 操控轮询（鼠标/键盘都转发给卡片对应窗口）
         float mdx = 0.0f, mdy = 0.0f;
-        if (g_mode == InputMode::Scene && !g_selfTest) {
+        if (g_mode == InputMode::Scene && !g_selfTest && !g_chat.open) {
         // 3D 场景快捷操作（默认 Enter 进入选中窗口 / R 重置布局 / V 切换视角），均可在设置里改绑
         {
             static bool prevEnter = false, prevReset = false, prevView = false;
@@ -3115,6 +4950,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         userSample.dxPixels = mdx;
         userSample.dyPixels = mdy;
         // 顺序即仲裁：用户先写，模型后写且被 CardClaim 闸门拒绝；两套状态互不覆盖。
+        // 决策槽接在这一步之前：让位判定 → 产意图 → 推进当前动作，全部在同一渲染帧内完成（16ms 级）。
+        if (g_agentEnabled && g_mode == InputMode::Scene) GuardTick(userLmb);
+        EntityAgentSubmit(userLmb);
+        EntityAgentStep();
         g_interactor.Submit(userSample, g_scene);
         g_interactor.Submit(MakeModelSample(), g_scene);
         g_interactor.EndFrame(g_scene, dt);
@@ -3737,6 +5576,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 g_renderer.DrawHudQuad(g_settingsSrv, full, white);
             }
         } else {
+        {
+            // 头顶气泡 + 对话输入框（2D HUD 贴图，压在最上层）：模型在自己头顶说话，不看角落仪表盘
+            XMFLOAT3 hudFwd{};
+            XMStoreFloat3(&hudFwd, LookDir(cam.yaw, cam.pitch));
+            const FrameContext hudCtx = MakeFrameContext(pl, cam, hudFwd, viewTanHalfX, w, h);
+            DrawAgentSpeech(hudCtx);
+        }
         if (g_mode == InputMode::Scene && g_settings.showCrosshair)
             g_renderer.DrawCrosshair(12.0f, 2.0f);   // 指针模式用系统箭头光标，不画准星
         // 射线指针模式：光束终点 + 卡片内虚拟光标箭头，两者和真实输入落点共用同一个客户区坐标

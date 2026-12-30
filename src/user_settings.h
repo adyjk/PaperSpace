@@ -51,6 +51,7 @@ struct UserSettings {
     KeyBinding enterCardKey{0, 0x0D};          // 默认：Enter，对悬停卡片进入真实窗口操作
     KeyBinding resetLayoutKey{0, 'R'};          // 默认：R，重置卡片布局
     KeyBinding toggleViewKey{0, 'V'};           // 默认：V，切换第一/第三人称视角
+    KeyBinding modelChatKey{0, 0x78};           // 默认：F9，唤出/收起「跟模型对话」输入框（可在设置里改绑）
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）

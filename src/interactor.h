@@ -88,6 +88,21 @@ public:
     const InteractorState& State(InputSource s) const { return state_[static_cast<int>(s)]; }
     bool AnyDragging() const;
 
+    // 强制让位（GuardTick 用）：用户抢卡 / 目标卡消失 / TTL 到期 / 驱动端断开时，
+    // 必须真的把 Grab 拆掉，不能只清意图——CardClaim 管“卡归谁”，管不到“手还按着”，
+    // 只清意图会留下拖拽残影。
+    void ForceRelease(InputSource s, SceneGraph& scene) {
+        CancelGrab(static_cast<int>(s), scene, true);
+        state_[static_cast<int>(s)].down = false;
+        state_[static_cast<int>(s)].dragging = false;
+    }
+    const Grab& GrabOf(InputSource s) const { return grab_[static_cast<int>(s)]; }
+
+    // 单一写路径：任何“把卡片搬到某个中心”的写入都必须走这里（用户拖拽 / 模型直设共用同一套
+    // claim 校验 + 朝相机基向量重算 + pinned 标记）。谁再绕过它直接 TrySetCenter，就等于开了后门。
+    // 返回 false = 被闸门拒绝（claim 不归你 / 索引越界）。
+    bool SetCardCenter(int index, const DirectX::XMFLOAT3& center, InputSource src, SceneGraph& scene);
+
 private:
     void CancelGrab(int si, SceneGraph& scene, bool releaseClaim);
     FrameContext      fc_{};

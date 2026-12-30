@@ -242,13 +242,7 @@ void Interactor::Submit(const PointerSample& s, SceneGraph& scene) {
                     pan = Add3(pan, step);
                     gr.pan = pan;
                     const XMFLOAT3 nc = Add3(base, pan);
-                    if (scene.TrySetCenter(idx, nc, who)) {
-                        XMFLOAT3 r{}, u{}, n{};
-                        if (FaceAnchor(nc, anchor, r, u, n)) {
-                            scene.TrySetBasis(idx, r, u, n, who);
-                        }
-                        scene.TrySetPinned(idx, true, who);
-                    }
+                    SetCardCenter(idx, nc, s.source, scene);   // 唯一写路径，模型直设也走它
                 }
             }
         }
@@ -296,6 +290,19 @@ int Interactor::TakeClick(InputSource s) {
 
 bool Interactor::AnyDragging() const {
     return grab_[0].active || grab_[1].active;
+}
+
+// 唯一写路径：claim 校验 → 写中心 → 朝“手/眼”锚点重算基向量 → 标 pinned。
+// 用户射线拖动和模型直接设定目标中心都调它，避免两条写路径各加一套约束后分叉。
+bool Interactor::SetCardCenter(int index, const XMFLOAT3& center, InputSource src, SceneGraph& scene) {
+    const CardClaim who = (src == InputSource::User) ? CardClaim::User : CardClaim::Model;
+    if (index < 0 || index >= static_cast<int>(scene.Cards().size())) return false;
+    if (!scene.TrySetCenter(index, center, who)) return false;
+    const XMFLOAT3 anchor = (src == InputSource::User) ? fc_.userPos : fc_.modelPos;
+    XMFLOAT3 r{}, u{}, n{};
+    if (FaceAnchor(center, anchor, r, u, n)) scene.TrySetBasis(index, r, u, n, who);
+    scene.TrySetPinned(index, true, who);
+    return true;
 }
 
 }  // namespace ps

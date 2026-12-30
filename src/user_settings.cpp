@@ -24,7 +24,15 @@ std::wstring UserSettingsPath() {
     if (!dir.empty() && dir.back() != L'\\') dir.push_back(L'\\');
     dir += L"PaperSpace";
     CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\settings.ini";
+    // --profile=xxx 时读写 settings_xxx.ini，避免 dev 实例和正在用的那份互相覆盖配置。
+    std::wstring name = L"settings.ini";
+    wchar_t profile[64] = {};
+    if (GetEnvironmentVariableW(L"PAPERSPACE_PROFILE", profile, 64) > 0 && profile[0]) {
+        name = L"settings_";
+        name += profile;
+        name += L".ini";
+    }
+    return dir + L"\\" + name;
 }
 
 template <typename T>
@@ -94,6 +102,8 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.resetLayoutKey.vk == 0) s.resetLayoutKey = d.resetLayoutKey;
     s.toggleViewKey = ReadBinding(path, L"toggle_view_key", d.toggleViewKey);
     if (s.toggleViewKey.vk == 0) s.toggleViewKey = d.toggleViewKey;
+    s.modelChatKey = ReadBinding(path, L"model_chat_key", d.modelChatKey);
+    if (s.modelChatKey.vk == 0) s.modelChatKey = d.modelChatKey;
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     s.autoTileBrowsers = ReadInt<int>(path, L"desktop", L"tile_browsers", d.autoTileBrowsers ? 1 : 0) != 0;
@@ -148,6 +158,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"enter_card_key", s.enterCardKey);
     putBinding(L"reset_layout_key", s.resetLayoutKey);
     putBinding(L"toggle_view_key", s.toggleViewKey);
+    putBinding(L"model_chat_key", s.modelChatKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     putInt(L"desktop", L"tile_browsers", s.autoTileBrowsers ? 1 : 0);

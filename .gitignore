@@ -1,5 +1,6 @@
 # build output
 build/
+build_dev/
 out/
 *.exe
 !release/PaperSpace.exe
