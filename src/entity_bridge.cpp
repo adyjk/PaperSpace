@@ -423,6 +423,7 @@ std::string EntityBridge::SnapshotJson() const {
         char hw[32];
         std::snprintf(hw, sizeof(hw), "0x%llX", static_cast<unsigned long long>(c.hwnd));
         o << "{\"index\":" << c.index << ",\"hwnd\":\"" << hw << "\",\"title\":\"" << JsonEscW(c.title) << "\""
+          << ",\"popup\":" << (c.popup ? "true" : "false")
           << ",\"pos\":[" << c.x << "," << c.y << "," << c.z << "]}";
     }
     o << "]}";

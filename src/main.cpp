@@ -575,6 +575,7 @@ void PublishEntityState() {
         r.index = static_cast<int>(i);
         r.hwnd = reinterpret_cast<uintptr_t>(c.hwnd);
         r.title = c.title;
+        r.popup = c.isPopup;
         r.x = c.center.x; r.y = c.center.y; r.z = c.center.z;
         cards.push_back(std::move(r));
     }

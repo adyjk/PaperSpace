@@ -261,8 +261,32 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const long long screenH = static_cast<long long>(ctx.primary.bottom - ctx.primary.top);
     const long long screenArea = screenW > 0 && screenH > 0 ? screenW * screenH : 1;
 
-    // 普通主窗口路径：非工具窗 + 有标题 + 不是系统浮层/XAML 弹层宿主（保持原有行为）
+    // 对话框（有 owner 的顶层窗）不该在墙上占一格：Save As / 设置子窗 / 消息框每开一次
+    // 都会塞一张新卡并让整墙重排，用户看到的就是"弹窗重复"（弹窗一张卡 + 父窗一张卡）。
+    // 锚点用 GW_OWNER 链自己上溯，而不是 GA_ROOTOWNER：WinForms ShowDialog 的弹窗带
+    // WS_EX_APPWINDOW（实测 ex=0x50100），GA_ROOTOWNER 会直接返回它自己。
+    // 找不到合格主窗（可见 / 非工具窗 / 有标题 / 非排除类）就退回主窗口路径，别把窗悄悄丢掉。
+    HWND ownerAnchor = nullptr;
     if (!tool && !systemOverlay && !xamlHost && titleLen > 0) {
+        HWND up = GetWindow(hwnd, GW_OWNER);
+        for (int guard = 0; up && guard < 4; ++guard) {
+            const HWND top = GetAncestor(up, GA_ROOT);
+            if (!top || top == hwnd || top == ctx.shell) break;
+            wchar_t ocls[160] = {};
+            if (!GetClassNameW(top, ocls, _countof(ocls))) break;
+            const LONG_PTR oex = GetWindowLongPtrW(top, GWL_EXSTYLE);
+            if (IsWindowVisible(top) && !(oex & WS_EX_TOOLWINDOW) && GetWindowTextLengthW(top) > 0 &&
+                !IsExcludedClass(ocls) && !EqualsNoCase(ocls, L"Windows.UI.Core.CoreWindow") &&
+                !IsXamlPopupHostClass(ocls)) {
+                ownerAnchor = top;
+                break;
+            }
+            up = GetWindow(top, GW_OWNER);
+        }
+    }
+
+    // 普通主窗口路径：非工具窗 + 有标题 + 不是系统浮层/XAML 弹层宿主 + 不是对话框
+    if (!tool && !systemOverlay && !xamlHost && titleLen > 0 && !ownerAnchor) {
         ClassifyAndPushMain(ctx, hwnd, std::move(title));
         return TRUE;
     }
@@ -355,12 +379,17 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
             if (GetWindowTextLengthW(root) <= 0) return TRUE;
             parent = root;
         }
+    } else if (ownerAnchor) {
+        // GA_ROOTOWNER 不可用时（本例：带 WS_EX_APPWINDOW 的 WinForms 模态弹窗）改用
+        // GW_OWNER 链上溯到的那扇应用主窗做锚点，弹层挂它头上，不占墙格。
+        parent = ownerAnchor;
     } else if (isClassicMenu || xamlHost) {
         parent = nullptr;   // 无 owner 的传统菜单/XAML 弹层：挂到焦点卡，但按窗口坐标相对定位
     } else {
         return TRUE;        // 无 owner 的工具窗/托盘隐藏窗等不抓
     }    std::wstring t = title;
     if (t.empty()) t = (isClassicMenu || xamlHost) ? L"菜单" : L"悬浮窗";
+    if (parent) Logf(L"[window] popup hwnd=%p \"%ls\" parent=%p", hwnd, t.c_str(), parent);
     PushPopup(ctx, hwnd, frame, std::move(t), parent, false);
     return TRUE;
 }

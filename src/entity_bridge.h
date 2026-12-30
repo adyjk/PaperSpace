@@ -33,6 +33,7 @@ struct EntityCardRef {
     uintptr_t     hwnd = 0;
     std::wstring  title;
     float         x = 0.0f, y = 0.0f, z = 0.0f;
+    bool          popup = false;   // 浮层（对话框/菜单）不占墙格，只挂在父卡上
 };
 
 struct EntityCommand {
