@@ -1412,17 +1412,51 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
 }
 
 // --desk 的"接管/交还"开关：墙是桌面本身，默认绝不能把系统光标锁死（否则用户整台电脑都动不了）。
-// 只有 arm=1（Ctrl+Alt+Space）时才 Capture：此时才有准星、才能转头/点卡；点卡揭开真窗或按 ESC 立刻交还。
+// only arm=1（默认 Ctrl+Alt+Space，设置页可改绑）时才 Capture：此时才有准星、才能转头/点卡；点卡揭开真窗或按 ESC 立刻交还。
+// 接管键的系统注册：带修饰键的组合必须 RegisterHotKey 抢下来，否则 Windows 会自己吃掉
+// Alt+Space（弹出"任务切换/系统菜单"覆盖层，全屏黑、还卡住不走 —— 实测就是"来回切有 bug"的真因）。
+// 改绑时先 UnregisterHotKey 再按新键位注册；只能绑单键（不带修饰键）时没法注册，退回逐帧读键态。
+bool RegisterSceneToggleHotkey() {
+    UnregisterHotKey(g_shell, kHotkeyToggle);
+    const auto& k = g_settings.sceneToggleKey;
+    if (k.mods == 0) {
+        Logf(L"[desk] sceneToggle=%ls 无修饰键，改用逐帧读键态", ps::FormatBinding(k).c_str());
+        return false;
+    }
+    UINT mods = 0;
+    if (k.mods & ps::kBindingModCtrl) mods |= MOD_CONTROL;
+    if (k.mods & ps::kBindingModAlt) mods |= MOD_ALT;
+    if (k.mods & ps::kBindingModShift) mods |= MOD_SHIFT;
+    const bool ok = RegisterHotKey(g_shell, kHotkeyToggle, mods | MOD_NOREPEAT, k.vk) != 0;
+    Logf(L"[desk] sceneToggle=%ls RegisterHotKey ok=%d", ps::FormatBinding(k).c_str(), ok ? 1 : 0);
+    return ok;
+}
+
 void DeskArmToggle() {
     if (!g_deskMode) return;
     g_deskArmed = !g_deskArmed;
     if (g_deskArmed) {
+        // 回到墙里时，把上一次揭开的那扇真窗口重新盖成隐形贴片。
+        // 否则"点卡 → 真窗上台 → 再按切换键回墙"这一趟，真窗会继续压着墙，看起来像"切不回去"。
+        if (g_deskActive) {
+            DeskReveal(g_deskActive);
+            g_deskActive = nullptr;
+            Logf(L"[desk] re-conceal revealed window on arm");
+        }
         g_input.Capture(g_shell);
         g_prevLButton = true;   // 接管瞬间的残留按键不当成一次点击
     } else {
         g_input.Release();
     }
-    Logf(L"[desk] arm=%d (Ctrl+Alt+Space 切换；arm 时抓光标可转头/点卡)", g_deskArmed ? 1 : 0);
+    Logf(L"[desk] arm=%d (%ls 切换；arm 时抓光标可转头/点卡)", g_deskArmed ? 1 : 0,
+         ps::FormatBinding(g_settings.sceneToggleKey).c_str());
+    // 头顶气泡把"现在能按什么"直接摆在墙上：桌面模式下用户看不到任何窗口提示，不知道按哪颗键
+    const std::wstring key = ps::FormatBinding(g_settings.sceneToggleKey);
+    if (g_deskArmed) {
+        SayBubble(L"墙里：移动鼠标转头，点屏幕正中打开卡片；再按 " + key + L" 回桌面", 4200);
+    } else {
+        SayBubble(L"桌面：鼠标归你。按 " + key + L" 回墙里（设置→键位可改绑）", 4200);
+    }
 }
 
 void BringShellFront() {
@@ -3764,7 +3798,7 @@ enum : int {
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
     kSetKeyBase = 60,   // 60..71 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角 改绑
 };
-constexpr int kKeyActionCount = 13;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话
+constexpr int kKeyActionCount = 14;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
@@ -3792,7 +3826,7 @@ void ShowSettingsToast(const std::wstring& msg) {
 const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
         L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
-        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话"};
+        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话", L"接管场景（光标交给 PaperSpace）"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -3811,6 +3845,7 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 10: return &g_settings.resetLayoutKey;
     case 11: return &g_settings.toggleViewKey;
     case 12: return &g_settings.modelChatKey;
+    case 13: return &g_settings.sceneToggleKey;
     default: return nullptr;
     }
 }
@@ -4082,27 +4117,33 @@ void RebuildSettingsSrv() {
             {L"重置卡片布局", L"把所有卡片放回初始卡槽墙；默认 R"},
             {L"切换第一/第三人称", L"切换主视角（同操控页开关）；默认 V"},
             {L"唤出模型对话", L"打开场景内对话框，给模型下目标或说 stop；默认 F9"},
+            {L"接管场景（来回切）", L"按一下进墙（转头/点卡/移动），再按一下回桌面，如此来回；默认 Ctrl+Alt+Space"},
         };
-        // 13 项键位：两列 × 7 行紧凑卡片，避免超出设置面板
+        // 只露出真正会用到的键位：射线指针专用的（退出当前模式/锁光标/切视角/模型对话）不再占位。
+        // 顺序 = 界面上的阅读顺序；这里存的是 action 下标，绑定仍走 GetKeyBindingRef。
+        const int shown[] = {13, 0, 1, 2, 3, 4, 5, 9, 10, 7};
+        constexpr int kShownCount = static_cast<int>(sizeof(shown) / sizeof(shown[0]));
+        constexpr int kCols = 2, kRowsPerCol = (kShownCount + kCols - 1) / kCols;
         const int kColGap = 16, kColW = (rowW - kColGap) / 2;
-        const int kY0 = 264, kRowStep = 76, kRowH = 66;
-        for (int i = 0; i < kKeyActionCount; ++i) {
-            const int col = i / 7, rowIdx = i % 7;
+        const int kY0 = 252, kRowStep = 86, kRowH = 76;
+        for (int i = 0; i < kShownCount; ++i) {
+            const int act = shown[i];
+            const int col = i / kRowsPerCol, rowIdx = i % kRowsPerCol;
             const int x = rowX + col * (kColW + kColGap);
             const int y = kY0 + rowIdx * kRowStep;
-            const int id = kSetKeyBase + i;
-            const bool rec = g_keyCaptureActive && g_keyCaptureAction == i;
+            const int id = kSetKeyBase + act;
+            const bool rec = g_keyCaptureActive && g_keyCaptureAction == act;
             const bool hov = hovered(id);
             roundRect(x, y, kColW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
                       rec ? RGB(245, 158, 11) : RGB(36, 50, 72));
-            drawText(rows[i].t, x + 16, y + 6, 262, 24, 17, FW_SEMIBOLD, cText);
-            drawText(rows[i].d, x + 16, y + 34, 266, 22, 12, FW_NORMAL, cMuted);
+            drawText(rows[act].t, x + 16, y + 6, 262, 24, 17, FW_SEMIBOLD, cText);
+            drawText(rows[act].d, x + 16, y + 34, 266, 22, 12, FW_NORMAL, cMuted);
             const int bw = 74, bh = 34, by = y + (kRowH - bh) / 2;
             const int bx = x + kColW - 14 - bw;
             const int cw = 144, cx = bx - 6 - cw;
             roundRect(cx, by, cw, bh, 10, rec ? RGB(70, 42, 12) : RGB(13, 21, 34),
                       rec ? RGB(245, 158, 11) : RGB(52, 72, 102));
-            const std::wstring combo = rec ? L"按下新按键…" : ps::FormatBinding(*GetKeyBindingRef(i));
+            const std::wstring combo = rec ? L"按下新按键…" : ps::FormatBinding(*GetKeyBindingRef(act));
             drawText(combo, cx + 6, by, cw - 12, bh, rec ? 13 : 14, FW_SEMIBOLD,
                      rec ? RGB(253, 186, 116) : cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             roundRect(bx, by, bw, bh, 10,
@@ -4326,6 +4367,7 @@ void PollKeyCapture() {
         const int action = g_keyCaptureAction;
         *GetKeyBindingRef(action) = nb;
         SaveUserSettings(g_settings);
+        if (action == 13) RegisterSceneToggleHotkey();   // 接管键改绑后立刻按新组合重注册
         Logf(L"[settings] key rebound action=%d (%ls) -> %ls (mods=%u vk=%u)", action, KeyActionName(action),
              ps::FormatBinding(nb).c_str(), static_cast<unsigned>(nb.mods), static_cast<unsigned>(nb.vk));
         g_keyCaptureActive = false;
@@ -4712,6 +4754,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
          ps::FormatBinding(g_settings.screenshotKey).c_str(), ps::FormatBinding(g_settings.confineKey).c_str(),
          ps::FormatBinding(g_settings.enterCardKey).c_str(), ps::FormatBinding(g_settings.resetLayoutKey).c_str(),
          ps::FormatBinding(g_settings.toggleViewKey).c_str());
+    Logf(L"[settings] sceneToggleKey=%ls (接管场景/桌面墙)", ps::FormatBinding(g_settings.sceneToggleKey).c_str());
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -4821,10 +4864,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
          SceneGraph::CardWidthM() * 100.0f, SceneGraph::CardHeightM() * 100.0f,
          SceneGraph::SlotPitchY() * 100.0f, g_scene.Cards().size());
 
-    RegisterHotKey(g_shell, kHotkeyToggle, MOD_CONTROL | MOD_ALT, VK_SPACE);
+    // 接管键：重启后按用户键位注册（RegisterHotKey 会把这个组合从系统那里截走，不会再漏出 Alt+Space 的系统菜单）
+    RegisterSceneToggleHotkey();
     if (!g_wallpaperMode && wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
     if (!g_selfTest && !g_deskMode) g_input.Capture(g_shell);
-    else if (g_deskMode) Logf(L"[desk] cursor left FREE at startup (Ctrl+Alt+Space = 接管墙；ESC = 交还)");
+    else if (g_deskMode) Logf(L"[desk] cursor left FREE at startup (sceneToggle=%ls = 接管墙；ESC = 交还)",
+                              ps::FormatBinding(g_settings.sceneToggleKey).c_str());
+    if (g_deskMode) {
+        // 桌面模式下没有任何窗口/托盘提示能告诉用户"按哪颗键"，直接把这行话摆到墙上
+        SayBubble(L"桌面墙：按 " + ps::FormatBinding(g_settings.sceneToggleKey) +
+                  L" 接管（转头/点卡），设置→键位可改绑", 6000);
+    }
 
     if (!g_entityBridge.Start(g_bridgePort)) {
         Logf(L"[entity] bridge start failed on 127.0.0.1:%u (continuing without HTTP control)", g_bridgePort);
@@ -5111,7 +5161,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             RebuildSettingsSrv();
         }
         // --desk 未"接管"时不跑 3D 操控轮询：Poll 会把系统光标拉回屏幕中心（用户感知=鼠标被墙抢走）。
-        // 这时候墙只是一张活的桌面画，鼠标键盘全归用户；Ctrl+Alt+Space 接管后才有准星。
+        // 这时候墙只是一张活的桌面画，鼠标键盘全归用户；接管键一按才有准星。
+        // 接管/交还键（默认 Ctrl+Alt+Space，设置页「接管场景」可改绑）：带修饰键的组合走 RegisterHotKey
+        // （系统先吃掉，不会漏给 Alt+Space 弹任务切换）；只有绑成单键时才在这里逐帧读键态兜底。
+        if (g_settings.sceneToggleKey.mods == 0 && g_mode == InputMode::Scene && !g_selfTest && !g_chat.open && g_shellShown) {
+            static bool prevSceneToggle = false;
+            const bool toggleNow = KeyHeldExactAsync(g_settings.sceneToggleKey);
+            if (toggleNow && !prevSceneToggle) {
+                if (g_deskMode) DeskArmToggle();
+                else ToggleShell();
+            }
+            prevSceneToggle = toggleNow;
+        }
         const bool deskPassive = g_deskMode && !g_deskArmed;
         float mdx = 0.0f, mdy = 0.0f;
         if (g_mode == InputMode::Scene && !g_selfTest && !g_chat.open && !deskPassive) {

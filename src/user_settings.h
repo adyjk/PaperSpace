@@ -52,6 +52,9 @@ struct UserSettings {
     KeyBinding resetLayoutKey{0, 'R'};          // 默认：R，重置卡片布局
     KeyBinding toggleViewKey{0, 'V'};           // 默认：V，切换第一/第三人称视角
     KeyBinding modelChatKey{0, 0x78};           // 默认：F9，唤出/收起「跟模型对话」输入框（可在设置里改绑）
+    // 场景/桌面墙的"接管键"：按一下把系统光标交给 PaperSpace（3D/桌面墙里转头、点卡），
+    // 再按一次或按退出键交还。桌面模式(--desk)下墙就是桌面本身，没有这个键就没法操作场景。
+    KeyBinding sceneToggleKey{kBindingModCtrl | kBindingModAlt, 0x20};   // 默认：Ctrl+Alt+Space
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）

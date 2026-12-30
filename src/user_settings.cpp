@@ -104,6 +104,8 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.toggleViewKey.vk == 0) s.toggleViewKey = d.toggleViewKey;
     s.modelChatKey = ReadBinding(path, L"model_chat_key", d.modelChatKey);
     if (s.modelChatKey.vk == 0) s.modelChatKey = d.modelChatKey;
+    s.sceneToggleKey = ReadBinding(path, L"scene_toggle_key", d.sceneToggleKey);
+    if (s.sceneToggleKey.vk == 0) s.sceneToggleKey = d.sceneToggleKey;   // 接管键必须带主键
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     s.autoTileBrowsers = ReadInt<int>(path, L"desktop", L"tile_browsers", d.autoTileBrowsers ? 1 : 0) != 0;
@@ -159,6 +161,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"reset_layout_key", s.resetLayoutKey);
     putBinding(L"toggle_view_key", s.toggleViewKey);
     putBinding(L"model_chat_key", s.modelChatKey);
+    putBinding(L"scene_toggle_key", s.sceneToggleKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     putInt(L"desktop", L"tile_browsers", s.autoTileBrowsers ? 1 : 0);
