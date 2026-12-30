@@ -420,6 +420,8 @@ bool CapturePool::Init(ID3D11Device* device, ID3D11DeviceContext* context) {
                 std::lock_guard<std::mutex> lk(impl->grabMx);
                 impl->grabDone[h] = std::vector<BYTE>();
                 impl->grabDoneSize[h] = std::make_pair(0u, 0u);
+                impl->statGrabs++;                 // 尝试次数（含失败）
+                impl->statFails++;                 // 失败次数：avg 看的是成功率，不能混
                 continue;
             }
             const ULONGLONG t0 = GetTickCount64();
