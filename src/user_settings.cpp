@@ -107,6 +107,7 @@ bool LoadUserSettings(UserSettings& s) {
     s.sceneToggleKey = ReadBinding(path, L"scene_toggle_key", d.sceneToggleKey);
     if (s.sceneToggleKey.vk == 0) s.sceneToggleKey = d.sceneToggleKey;   // 接管键必须带主键
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
+    s.suppressOverlay = ReadInt<int>(path, L"desktop", L"suppress_overlay", d.suppressOverlay ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     s.autoTileBrowsers = ReadInt<int>(path, L"desktop", L"tile_browsers", d.autoTileBrowsers ? 1 : 0) != 0;
     s.onlyCurrentDesktop = ReadInt<int>(path, L"desktop", L"only_current_desktop", d.onlyCurrentDesktop ? 1 : 0) != 0;
@@ -163,6 +164,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"model_chat_key", s.modelChatKey);
     putBinding(L"scene_toggle_key", s.sceneToggleKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
+    putInt(L"desktop", L"suppress_overlay", s.suppressOverlay ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     putInt(L"desktop", L"tile_browsers", s.autoTileBrowsers ? 1 : 0);
     putInt(L"desktop", L"only_current_desktop", s.onlyCurrentDesktop ? 1 : 0);

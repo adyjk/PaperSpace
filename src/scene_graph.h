@@ -102,6 +102,7 @@ private:
     void PlaceAtSlot(Card& c, int slot);
     void ApplySize(Card& c);
     void PlaceArrival(Card& c);   // 新卡自由落位：来源卡右下 / 墙面前方 + 环形避让
+    Card* FindSourceCard(HWND hwnd);   // 沿 GW_OWNER 链找墙上已有的"来源卡"（找不到=顶层新窗口）
     void UpdatePopups();   // 每帧按父卡当前位姿重算浮层小卡（跟着父卡拖动/缩放）
     std::vector<Card> cards_;
     std::unordered_map<HWND, int> pendingNew_;   // 新主窗口连续出现计数：>=2 快照才入墙，避免瞬态弹层引重排

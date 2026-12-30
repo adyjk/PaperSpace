@@ -24,7 +24,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -106,7 +108,9 @@ bool           g_selfTest = false;      // --entity-selftest：固定初始相�
 bool           g_wallpaperMode = false; // --wallpaper：把壳挂到桌面背后的 WorkerW（可行性探针）
 bool           g_wallpaperProgman = false; // --wallpaper-progman：挂 Progman 而不是 0x052C 生成的 WorkerW
 bool           g_deskMode = false;         // --desk：墙纸层 + 真窗口隐形贴片（不挡桌面、不挡点击，仍在出帧）
-bool           g_deskArmed = false;        // --desk：是否"接管"了墙（true 才抓光标/能转头点卡；默认 false = 鼠标完全归用户）
+bool           g_deskArmed = false;        // --desk：是否“接管”了墙（true 才抓光标/能转头点卡；默认 false = 鼠标完全归用户）
+int            g_processExitCode = 0;      // 非 0 = 要求“退出并重建”（kDeskShellLostExit：壳被父窗销毁，等看门狗拉起新实例）
+constexpr int  kDeskShellLostExit = 3;
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
 bool           g_prevEscInApp = false;
@@ -1348,37 +1352,539 @@ bool AttachShellToWallpaper(HWND shell, const RECT& rc, int w, int h, bool usePr
 struct DeskConcealRec {
     LONG_PTR exStyle = 0;
     bool     wasLayered = false;
+    bool     minimized = false;   // 兜底手法：最小化（SW_MINIMIZE），还原时 SW_SHOWNOACTIVATE
+    bool     rgnEmpty = false;    // 兼容上一版状态文件：靠空裁剪区隐形的，还原时要清掉 region
+    bool     offscreen = false;   // 首选手法：SetWindowPos 挪到屏幕外（见 DeskConceal 注释）
+    bool     broughtBack = false; // 用户把它叫到前台时临时挪回原位，失焦再挪走
+    bool     armed = false;       // 允许因"成为前台"被搬回：只有先离开过前台才置 true
+    ULONGLONG concealedAtMs = 0;  // 挪走的时刻（进墙瞬间的前台窗口用它算兜底时限）
+    RECT     origRect{};          // 挪走之前的原始矩形（还原、落盘、卡片布局都用它）
 };
+// 挪出所有显示器的坐标。Windows 自己给最小化窗口用的就是 -32000，这里借同一个值。
+constexpr int kDeskOffscreenX = -32000;
+constexpr int kDeskOffscreenY = -32000;
 std::map<HWND, DeskConcealRec> g_concealed;
-HWND   g_deskActive = nullptr;     // 当前被"揭开"的那扇窗口（其余全部隐形）
+HWND   g_deskActive = nullptr;     // 当前被“揭开”的那扇窗口（其余全部隐形）
+
+// ================= --desk 兜底：隐形状态落盘 + 独立看门狗子进程 =================
+// 隐形贴片（LAYERED|TRANSPARENT alpha=0）的还原只发生在“正常退出”路径（DeskRevealAll）。
+// 强杀/崩溃时不跑；explorer 重启会把 Progman 连我们的壳一起销毁，进程变“僵尸”。两层兜底：
+//   1) 落盘：每次 conceal/reveal 变化都把“窗口列表 + 原始样式”写状态文件；正常退出删文件。
+//   2) 看门狗：desk 启动时拉一个同 exe 子进程（--desk-watchdog=<pid>）。主进程退出后读状态文件，
+//      逐个把窗口还原回原样式；若主进程是“壳被销毁”主动退出（exit code 3），再带限次重新拉起
+//      主进程（新实例重新挂 Progman、重新隐形 → 完成 explorer 重启后的“重建墙”）。
+std::wstring DeskStatePath() {
+    wchar_t local[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return std::wstring();
+    std::wstring p = std::wstring(local) + L"\\PaperSpace\\desk_concealed";
+    wchar_t prof[64] = {};
+    if (GetEnvironmentVariableW(L"PAPERSPACE_PROFILE", prof, 64) > 0 && prof[0]) { p += L"_"; p += prof; }
+    return p + L".txt";
+}
+
+std::wstring DeskRelaunchPath() {
+    wchar_t local[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return std::wstring();
+    std::wstring p = std::wstring(local) + L"\\PaperSpace\\desk_relaunch";
+    wchar_t prof[64] = {};
+    if (GetEnvironmentVariableW(L"PAPERSPACE_PROFILE", prof, 64) > 0 && prof[0]) { p += L"_"; p += prof; }
+    return p + L".txt";
+}
+
+void DeskPersistState() {
+    if (!g_deskMode) return;
+    const std::wstring path = DeskStatePath();
+    if (path.empty()) return;
+    // 注意：用宽字符流写（ccs=UTF-16LE）。历史 bug：原先写 L"wb, ccs=UTF-8" 但用的是 fwprintf，
+    // CRT 实际落的是 UTF-16LE 字节流，而读侧用窄字符 std::ifstream 解析 —— tag 永远对不上，
+    // "强杀后桌面不还原"就是这么来的（本机实测：状态文件 18 条记录，看门狗读完一条也没还原）。
+    // 现在读写两侧都用宽字符 FILE* + ccs=UTF-16LE。格式版本 v3：多出隐形手法与原始矩形
+    //（"挪到屏幕外"的窗口，还原时必须用原始矩形把它搬回来，否则它会永远停在 -32000）。
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"w, ccs=UTF-16LE") != 0 || !f) return;
+    fwprintf(f, L"v3 %zu\r\n", g_concealed.size());
+    for (const auto& kv : g_concealed) {
+        const int state = kv.second.offscreen ? 3 : (kv.second.minimized ? 2 : (kv.second.rgnEmpty ? 1 : 0));
+        fwprintf(f, L"%016llX %016llX %d %d %d %d %d %d\r\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(kv.first)),
+                 static_cast<unsigned long long>(kv.second.exStyle),
+                 kv.second.wasLayered ? 1 : 0,
+                 state,   // 3=挪到屏幕外 2=最小化 1=空裁剪区 0=仅改扩展样式
+                 kv.second.origRect.left, kv.second.origRect.top,
+                 kv.second.origRect.right, kv.second.origRect.bottom);
+    }
+    fclose(f);
+}
+
+// 读状态文件并把窗口还原回原样式，然后删文件。返回是否处理过至少一个窗口。
+// 主进程启动时（上一次实例的看门狗没来得及跑）和看门狗子进程都会用它。
+bool DeskRestoreFromState(const wchar_t* why) {
+    const std::wstring path = DeskStatePath();
+    if (path.empty()) return false;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"r, ccs=UTF-16LE") != 0 || !f) return false;   // 没有状态文件 = 无遗留
+    wchar_t tag[8] = {};
+    int n = 0;
+    if (fwscanf(f, L"%7ls %d", tag, &n) != 2 ||
+        (wcscmp(tag, L"v3") != 0 && wcscmp(tag, L"v2") != 0 && wcscmp(tag, L"v1") != 0) ||
+        n < 0 || n > 4096) {
+        fclose(f);
+        DeleteFileW(path.c_str());
+        return false;
+    }
+    const bool isV3 = (wcscmp(tag, L"v3") == 0);
+    const bool isV2 = isV3 || (wcscmp(tag, L"v2") == 0);
+    int restored = 0;
+    for (int i = 0; i < n; ++i) {
+        unsigned long long hh = 0, ex = 0;
+        int wasLayered = 0, hidden = 0;
+        int rl = 0, rt = 0, rr = 0, rb = 0;
+        if (fwscanf(f, L"%llx %llx %d", &hh, &ex, &wasLayered) != 3) break;
+        if (isV2 && fwscanf(f, L"%d", &hidden) != 1) break;
+        if (isV3 && fwscanf(f, L"%d %d %d %d", &rl, &rt, &rr, &rb) != 4) break;
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hh));
+        if (IsWindow(hwnd)) {
+            if (hidden == 1) SetWindowRgn(hwnd, nullptr, TRUE);       // 空裁剪区（上一版手法）
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(ex));
+            if (wasLayered) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            // 3 = 挪到屏幕外：按原始矩形搬回来。不带激活，看门狗是在主进程死后跑，
+            // 一激活就会把用户正在用的窗口压下去。
+            if (hidden == 3 && rr > rl && rb > rt) {
+                SetWindowPos(hwnd, nullptr, rl, rt, rr - rl, rb - rt,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                ps::SetHiddenRect(hwnd, nullptr);
+            }
+            // 2 = 最小化。用 SW_SHOWNOACTIVATE 从最小化恢复：不动焦点、不抢前台（同上）。
+            if (hidden == 2) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ++restored;
+            Logf(L"[desk-restore] restored hwnd=%p ex=0x%016llX wasLayered=%d state=%d rect=(%d,%d)-(%d,%d) (%ls)",
+                 hwnd, ex, wasLayered, hidden, rl, rt, rr, rb, why ? why : L"");
+        }
+    }
+    fclose(f);
+    DeleteFileW(path.c_str());
+    DeleteFileW(DeskRelaunchPath().c_str());
+    Logf(L"[desk-restore] state file consumed (%ls): restored %d/%d", why ? why : L"", restored, n);
+    return restored > 0;
+}
+
+// 看门狗子进程主体：只等主进程、只还原窗口（必要时拉起），不碰渲染/输入/COM。
+static int RunDeskWatchdog(DWORD mainPid) {
+    Logf(L"[desk-watchdog] child up, watching main pid=%lu", mainPid);
+    // 必须带 PROCESS_QUERY_LIMITED_INFORMATION：只有 SYNCHRONIZE 的句柄能 wait 但查不了退出码，
+    // GetExitCodeProcess 会失败并把 code 留在 0 —— explorer 重启后看门狗因此永远判不出
+    // "壳被父窗销毁(code=3)"，墙就再也重建不起来（本机实测踩过）。
+    HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, mainPid);
+    if (!hProc) {
+        Logf(L"[desk-watchdog] OpenProcess failed err=%lu", GetLastError());
+        return 2;
+    }
+    const DWORD wr = WaitForSingleObject(hProc, INFINITE);
+    if (wr != WAIT_OBJECT_0) {
+        Logf(L"[desk-watchdog] wait rc=%lu", wr);
+        CloseHandle(hProc);
+        return 3;
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(hProc, &code);
+    CloseHandle(hProc);
+    Logf(L"[desk-watchdog] main exited code=%lu", code);
+    Sleep(2000);   // 给主进程正常退出时的清理/删文件留时间
+    DeskRestoreFromState(L"watchdog after main exit");
+    if (code != kDeskShellLostExit) return 0;
+    // 主进程是“壳被父窗销毁”后主动退出的（典型：explorer 重启）→ 重建：重新拉起主进程。
+    // 限次（环境变量计数，每次拉起 +1）：连拉 3 次说明环境不对（explorer 起不来？），停下来留日志。
+    wchar_t cntEnv[32] = {};
+    GetEnvironmentVariableW(L"PAPERSPACE_DESK_RELAUNCH", cntEnv, 32);
+    const int cnt = _wtoi(cntEnv);
+    if (cnt >= 3) {
+        Logf(L"[desk-watchdog] relaunch count %d >= 3 -> give up rebuilding (leave windows restored)", cnt);
+        return 0;
+    }
+    // 重建命令行 = 本 exe（带引号）+ 主进程当年的参数串。
+    // 不能用自己（看门狗）的命令行去反推：那串是 "--desk-watchdog=<pid>"，既会把看门狗参数
+    // 复制给新实例，又会因为原命令行里的闭合引号被带进来拼出 `"exe"" --desk-watchdog=..."`
+    // 这种非法命令行（实测 CreateProcess err=87）。主进程拉起看门狗时把原始参数存进了环境变量。
+    std::wstring cmd;
+    {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        wchar_t args[1024] = {};
+        GetEnvironmentVariableW(L"PAPERSPACE_DESK_ARGS", args, _countof(args));
+        std::wstring argsW(args);
+        if (argsW.empty()) argsW = L"--desk";   // 兜底：至少还是桌面模式
+        cmd = L"\"" + std::wstring(exe) + L"\" " + argsW;   // 注意 exe 后必须有空格，否则拼成 `"exe"--desk`（err=87）
+    }
+    // 子环境：PAPERSPACE_DESK_RELAUNCH = cnt+1
+    std::wstring env;
+    {
+        LPWSTR raw = GetEnvironmentStringsW();
+        if (raw) {
+            LPWSTR p = raw;
+            while (*p) { env += p; env += L'\0'; p += wcslen(p) + 1; }
+            FreeEnvironmentStringsW(raw);
+        }
+        const std::wstring kv = L"PAPERSPACE_DESK_RELAUNCH=" + std::to_wstring(cnt + 1);
+        bool replaced = false;
+        for (size_t it = env.find_first_not_of(L'\0'); it != std::wstring::npos;) {
+            const size_t e0 = env.find(L'\0', it);
+            const std::wstring entry = env.substr(it, e0 - it);
+            if (entry.rfind(L"PAPERSPACE_DESK_RELAUNCH=", 0) == 0) {
+                env.replace(it, e0 - it, kv);
+                replaced = true;
+                break;
+            }
+            it = (e0 == std::wstring::npos) ? std::wstring::npos : e0 + 1;
+        }
+        if (!replaced) env += kv;
+        env += L'\0';
+    }
+    Logf(L"[desk-watchdog] relaunch (%d/3) in 5s: %ls", cnt + 1, cmd.c_str());
+    Sleep(5000);   // 等 explorer 把新的 Progman 造出来
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    // 直接继承看门狗自身环境（已含 PAPERSPACE_DESK_ARGS）。不用手工拼的 env 块：
+    // 拼块只要少一个 \0、或顺序不对，CreateProcessW 就直接返回 ERROR_INVALID_PARAMETER(87)。
+    const bool ok = CreateProcessW(nullptr, const_cast<LPWSTR>(cmd.c_str()), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW,
+                                   nullptr, nullptr, &si, &pi);
+    if (ok) {
+        Logf(L"[desk-watchdog] relaunched main pid=%lu", pi.dwProcessId);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return 0;
+    }
+    Logf(L"[desk-watchdog] relaunch failed err=%lu", GetLastError());
+    return 1;
+}
+
+void DeskLaunchWatchdog() {
+    if (!g_deskMode) return;
+    // 重建用：把本进程的完整命令行写下来（看门狗拉起新实例时用）
+    const std::wstring relaunchPath = DeskRelaunchPath();
+    if (!relaunchPath.empty()) {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, relaunchPath.c_str(), L"wb, ccs=UTF-8") == 0 && f) {
+            const wchar_t* cl = GetCommandLineW();
+            if (cl) fwprintf(f, L"%ls\n", cl);
+            fclose(f);
+        }
+    }
+    DeskPersistState();
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    // 把本次的参数串存进环境变量，看门狗重建新实例时照抄。
+    // 不能让看门狗从自己的命令行反推：那串是 "--desk-watchdog=<pid>"，会把看门狗参数复制给新实例，
+    // 还会把原命令行闭合引号带进来拼成非法命令行（实测 CreateProcess err=87）。
+    {
+        const std::wstring full(GetCommandLineW());
+        const std::wstring exeW(exe);
+        const size_t pos = full.find(exeW);
+        std::wstring args = (pos != std::wstring::npos) ? full.substr(pos + exeW.size()) : std::wstring();
+        while (!args.empty() && (args.front() == L'"' || args.front() == L' ')) args.erase(args.begin());
+        SetEnvironmentVariableW(L"PAPERSPACE_DESK_ARGS", args.c_str());
+    }
+    const std::wstring cmd = std::wstring(L"\"") + exe + L"\" --desk-watchdog=" + std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const bool ok = CreateProcessW(exe, const_cast<LPWSTR>(cmd.c_str()), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
+    if (ok) {
+        Logf(L"[desk-watchdog] launched, child pid=%lu main pid=%lu", pi.dwProcessId, GetCurrentProcessId());
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } else {
+        Logf(L"[desk-watchdog] launch failed err=%lu (state file still protects a manual restart)", GetLastError());
+    }
+}
+
+// ================= --desk 遮挡自检：自动压制挡墙的外部全屏覆盖层 =================
+// 实测根因（2026-12-30，进墙全黑 P0）：NVIDIA GeForce Overlay（CEF-OSC-WIDGET）一层全屏不透明黑面
+// 压在墙纸上面 —— 壳自身 backbuffer 有内容（55.7%），屏幕采样只有 3.7%。
+// 策略：desk 模式下周期采样“屏幕 vs 壳 backbuffer”：屏幕接近全黑 + backbuffer 有内容 → 有东西挡在上面。
+// 枚举候选（可见/顶级/盖住主屏 ≥75%/置顶且像浮层、排除桌面自身组件），逐个 ShowWindow(SW_HIDE) 试藏，
+// 藏完等一帧再采样验证：恢复了就记账（退出时还原），没恢复就放回来试下一个；全试完放弃并冷却。
+struct SuppressedOverlay {
+    HWND hwnd = nullptr;
+    bool wasTopmost = false;
+    wchar_t cls[64] = {};
+};
+std::vector<SuppressedOverlay> g_suppressedOverlays;
+std::set<HWND> g_overlayFailed;      // 试过没用的（或藏不住的），本会话不再试
+std::vector<HWND> g_overlayPending;  // 本回合的候选队列
+int g_overlayPendingIdx = -1;
+ULONGLONG g_overlayVerifyMs = 0;
+ULONGLONG g_overlayNextTryMs = 0;
+ULONGLONG g_overlayLastBlackLog = 0;
+
+static double ScreenNonBlackFraction() {
+    const HDC screen = GetDC(nullptr);
+    if (!screen) return -1.0;
+    const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    const int sw = 192, sh = 108;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = sw;
+    bi.bmiHeader.biHeight = -sh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    const HDC mem = CreateCompatibleDC(screen);
+    const HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    double frac = -1.0;
+    if (mem && dib && bits && StretchBlt(mem, 0, 0, sw, sh, screen, 0, 0, w, h, SRCCOPY)) {
+        const auto* p = static_cast<const uint32_t*>(bits);
+        size_t hit = 0;
+        for (int i = 0; i < sw * sh; ++i) {
+            const uint32_t c = p[i];
+            if (static_cast<int>(c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF) > 51) ++hit;
+        }
+        frac = static_cast<double>(hit) / static_cast<double>(sw * sh);
+    }
+    if (dib) DeleteObject(dib);
+    if (mem) DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return frac;
+}
+
+static double BackbufferNonBlackFraction() {
+    std::vector<uint8_t> bgra;
+    UINT sw = 0, sh = 0;
+    if (!g_renderer.CaptureBackBuffer(bgra, sw, sh)) return -1.0;
+    size_t hit = 0, n = 0;
+    for (size_t i = 0; i + 3 < bgra.size(); i += 8 * 4) {
+        const uint8_t* p = bgra.data() + i;
+        if (static_cast<int>(p[0]) + p[1] + p[2] > 51) ++hit;
+        ++n;
+    }
+    return n ? static_cast<double>(hit) / static_cast<double>(n) : -1.0;
+}
+
+struct OverlayCandidate {
+    HWND hwnd = nullptr;
+    wchar_t cls[64] = {};
+    bool topmost = false;
+};
+static BOOL CALLBACK OverlayCandidateProc(HWND hwnd, LPARAM lp) {
+    auto* out = reinterpret_cast<std::vector<OverlayCandidate>*>(lp);
+    if (!IsWindowVisible(hwnd) || hwnd == g_shell) return TRUE;
+    WCHAR cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    const wchar_t* deny[] = { L"Progman", L"WorkerW", L"SHELLDLL_DefView", L"Shell_TrayWnd",
+                              L"Shell_SecondaryTrayWnd", L"Windows.UI.Input", L"Windows.UI.Core.CoreWindow",
+                              kClassName };
+    for (const wchar_t* d : deny) if (lstrcmpW(cls, d) == 0) return TRUE;
+    // 已知全屏覆盖层白名单：只认类名，不靠"置顶/覆盖率"去猜。
+    // 本机实测 NVIDIA GeForce Overlay 的 CEF-OSC-WIDGET：ex=0x8000080（NOACTIVATE|TOOLWINDOW，**不是 TOPMOST**），
+    // rect 1920x1080 在主屏 3840x2160 里只占 25% —— 按"置顶 + 覆盖率≥75%"这两条会双重漏掉它。
+    static const wchar_t* kOverlayWhitelist[] = {
+        L"CEF-OSC-WIDGET",          // NVIDIA GeForce Overlay
+        L"OverlayWindowClass",      // RTSS / RivaTuner
+        L"D3DOverlayWindow",
+        L"NvContainerWindowClass",
+    };
+    for (const wchar_t* w : kOverlayWhitelist) {
+        if (lstrcmpW(cls, w) == 0) {
+            if (g_overlayFailed.count(hwnd)) return TRUE;
+            for (const auto& s : g_suppressedOverlays) if (s.hwnd == hwnd) return TRUE;
+            OverlayCandidate c;
+            c.hwnd = hwnd;
+            wcscpy_s(c.cls, cls);
+            c.topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            out->push_back(c);
+            return TRUE;
+        }
+    }
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return TRUE;
+    const LONG vw = GetSystemMetrics(SM_CXSCREEN), vh = GetSystemMetrics(SM_CYSCREEN);
+    const LONG ix0 = (std::max)(0L, r.left), iy0 = (std::max)(0L, r.top);
+    const LONG ix1 = (std::min)(vw, r.right), iy1 = (std::min)(vh, r.bottom);
+    const double cover = (ix1 > ix0 && iy1 > iy0) ? static_cast<double>((ix1 - ix0) * (iy1 - iy0)) / static_cast<double>(vw * vh) : 0.0;
+    if (cover < 0.75) return TRUE;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const bool topmost = (ex & WS_EX_TOPMOST) != 0;
+    const bool layered = (ex & WS_EX_LAYERED) != 0;
+    const bool overlayLike = (ex & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0;
+    if (!topmost || !(layered || overlayLike)) return TRUE;   // 只动“像浮层的置顶窗”，不动普通应用
+    if (g_overlayFailed.count(hwnd)) return TRUE;
+    for (const auto& s : g_suppressedOverlays) if (s.hwnd == hwnd) return TRUE;
+    OverlayCandidate c;
+    c.hwnd = hwnd;
+    wcscpy_s(c.cls, cls);
+    c.topmost = topmost;
+    out->push_back(c);
+    return TRUE;
+}
+
+static void OverlayShow(const SuppressedOverlay* s) {
+    if (s && s->hwnd && IsWindow(s->hwnd)) {
+        ShowWindow(s->hwnd, SW_SHOW);
+        if (s->wasTopmost) SetWindowPos(s->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void DeskRestoreSuppressedOverlays(const wchar_t* why) {
+    for (const auto& s : g_suppressedOverlays) {
+        Logf(L"[desk-guard] restoring overlay hwnd=%p class=%ls (%ls)", s.hwnd, s.cls, why ? why : L"");
+        OverlayShow(&s);
+    }
+    g_suppressedOverlays.clear();
+    g_overlayPending.clear();
+    g_overlayPendingIdx = -1;
+}
+
+void DeskOverlayGuardTick() {
+    if (!g_deskMode || !g_settings.suppressOverlay || !g_shell) return;
+    const ULONGLONG now = GetTickCount64();
+    if (AgentNow() - g_startTick < 6000) return;    // 启动后等墙先稳定几秒
+    static ULONGLONG last = 0;
+    if (now - last < 3000) return;
+    last = now;
+
+    if (g_overlayPendingIdx >= 0 && static_cast<size_t>(g_overlayPendingIdx) < g_overlayPending.size()) {
+        // 刚藏了一个候选：等 DWM 合成后再采样验证
+        if (now < g_overlayVerifyMs) return;
+        const HWND tried = g_overlayPending[g_overlayPendingIdx];
+        const double f = ScreenNonBlackFraction();
+        if (f >= 0.20) {
+            // 挡住了的就是它：记账，退出时还原
+            SuppressedOverlay s{};
+            s.hwnd = tried;
+            s.wasTopmost = (GetWindowLongPtrW(tried, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            WCHAR cls[64] = {};
+            GetClassNameW(tried, cls, 64);
+            wcscpy_s(s.cls, cls);
+            g_suppressedOverlays.push_back(s);
+            g_overlayPendingIdx = -1;
+            g_overlayNextTryMs = 0;
+            Logf(L"[desk-guard] wall occlusion fixed by hiding hwnd=%p class=%ls (screen now %.1f%%)", tried, s.cls, f * 100.0);
+            SayBubble(L"挡住了墙的覆盖层已自动隐藏（退出时自动还原）", 4000);
+            return;
+        }
+        // 还是黑：放回来，试下一个
+        Logf(L"[desk-guard] hwnd=%p did not clear the wall (screen %.1f%%) -> restore, try next",
+             tried, f < 0 ? -1.0 : f * 100.0);
+        g_overlayFailed.insert(tried);
+        ShowWindow(tried, SW_SHOW);
+        SetWindowPos(tried, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ++g_overlayPendingIdx;
+        if (static_cast<size_t>(g_overlayPendingIdx) < g_overlayPending.size()) {
+            ShowWindow(g_overlayPending[g_overlayPendingIdx], SW_HIDE);
+            g_overlayVerifyMs = now + 700;
+        } else {
+            g_overlayPendingIdx = -1;
+            g_overlayNextTryMs = now + 15000;   // 全试完没用：冷却 15s 再整轮
+            Logf(L"[desk-guard] all %d candidates failed; wall stays black until next check (15s cooldown)",
+                 static_cast<int>(g_overlayPending.size()));
+        }
+        return;
+    }
+
+    // 判据只看壳自己的 backbuffer，**不看屏幕抓取**。
+    // 本机实测（2026-12-30）：GDI StretchBlt 抓屏幕对 D3D flip 交换链内容不可靠 ——
+    // 壳明明在出图（backbuffer 38%），ScreenNonBlackFraction 却恒为 0.0%，
+    // 于是"墙被遮挡"永远成立，守卫就会去藏用户正在用的窗口。这条路径必须废弃。
+    const double bbF = BackbufferNonBlackFraction();
+    if (bbF < 0 || bbF >= 0.25) return;   // 墙在出图 → 什么都不用做
+    if (now - g_overlayLastBlackLog > 15000) {
+        g_overlayLastBlackLog = now;
+        Logf(L"[desk-guard] wall backbuffer only %.1f%% -> wall itself is not rendering (not an occlusion); "
+             L"leaving other windows untouched", bbF * 100.0);
+    }
+    // 墙自己不出图时，才清一次"已知全屏覆盖层"白名单：只认类名，不猜、不试、不碰普通应用窗口
+    static bool triedOnce = false;
+    if (triedOnce) return;
+    triedOnce = true;
+    std::vector<OverlayCandidate> cands;
+    EnumWindows(OverlayCandidateProc, reinterpret_cast<LPARAM>(&cands));
+    for (const auto& c : cands) {
+        SuppressedOverlay s{};
+        s.hwnd = c.hwnd;
+        s.wasTopmost = c.topmost;
+        wcscpy_s(s.cls, c.cls);
+        g_suppressedOverlays.push_back(s);
+        ShowWindow(c.hwnd, SW_HIDE);
+        Logf(L"[desk-guard] hid known overlay hwnd=%p class=%ls (restored on exit)", c.hwnd, c.cls);
+    }
+    if (cands.empty()) Logf(L"[desk-guard] no known fullscreen overlay present");
+}
 
 void DeskConceal(HWND hwnd) {
     if (!g_deskMode || !hwnd || !IsWindow(hwnd)) return;
     if (hwnd == g_shell || hwnd == g_deskActive) return;
     if (g_concealed.count(hwnd)) return;
-    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     DeskConcealRec rec;
-    rec.exStyle = ex;
-    rec.wasLayered = (ex & WS_EX_LAYERED) != 0;
+    rec.exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    rec.wasLayered = (rec.exStyle & WS_EX_LAYERED) != 0;
+    // 隐形手法（2026-12-30 第二次定稿）：「挪到屏幕外」优先，最小化兜底。
+    // 前两版被三次实测否掉（alpha=0 假成功 / 空 region 被 DWM 补色块 / SW_HIDE 被 watcher 丢弃），
+    // 之后一度定「最小化」——它三件事都成立，但代价是卡面只能给灰卡：DWM 会废弃最小化窗口的表面，
+    // WGC 与 PrintWindow 都拿不到内容。
+    // 「挪到屏幕外」不一样：窗口表面不被废弃，本机实测 PrintWindow 仍能抓完整画面
+    // （mspaint 非黑 99.9%、Cherry Studio 100%，与可见时逐项相同），且 IsWindowVisible=true、
+    // IsIconic=false、应用不会自己纠回位置 —— 屏幕上看不见、watcher 不丢、卡片能上真画面。
+    // 少数不接受 SetWindowPos 的窗口（独占全屏/特殊外壳）退回最小化。
+    RECT rc{};
+    const bool gotRect = GetWindowRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top;
+    bool moved = false;
+    if (gotRect) {
+        moved = SetWindowPos(hwnd, nullptr, kDeskOffscreenX, kDeskOffscreenY,
+                             rc.right - rc.left, rc.bottom - rc.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING) != FALSE;
+        if (moved) {
+            rec.offscreen = true;
+            rec.origRect = rc;
+            rec.concealedAtMs = GetTickCount64();
+            ps::SetHiddenRect(hwnd, &rc);   // 枚举时用它当"真实位置"，否则卡片会按 -32000 排到屏幕外
+        }
+    }
+    if (!moved) {
+        if (rec.rgnEmpty) SetWindowRgn(hwnd, nullptr, TRUE);   // 清掉上一版留下的空裁剪区
+        ShowWindow(hwnd, SW_MINIMIZE);
+        rec.minimized = IsIconic(hwnd) != FALSE;
+    }
     g_concealed[hwnd] = rec;
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
-    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    DeskPersistState();   // 隐形状态落盘：强杀/崩溃后由看门狗子进程照单还原
 }
 
 void DeskReveal(HWND hwnd) {
     auto it = g_concealed.find(hwnd);
     if (it == g_concealed.end()) return;
+    const DeskConcealRec rec = it->second;   // 先拷一份：下面要 erase，不能再用迭代器里的引用
     if (IsWindow(hwnd)) {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, it->second.exStyle);
-        if (it->second.wasLayered) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        if (rec.rgnEmpty) SetWindowRgn(hwnd, nullptr, TRUE);   // 清掉裁剪区，让窗口重新绘制
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, rec.exStyle);
+        if (rec.wasLayered) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        if (rec.offscreen) {
+            SetWindowPos(hwnd, nullptr, rec.origRect.left, rec.origRect.top,
+                         rec.origRect.right - rec.origRect.left,
+                         rec.origRect.bottom - rec.origRect.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ps::SetHiddenRect(hwnd, nullptr);
+        }
+        if (rec.minimized) ShowWindow(hwnd, SW_RESTORE);        // 用户点卡：还原并激活
     }
     g_concealed.erase(it);
+    DeskPersistState();
+}
+
+// 把"当前已被隐形"的标记回写到窗口列表。CapturePool 据此把这些窗口从 WGC 切到 PrintWindow：
+// 隐形窗口 DWM 不再合成，WGC 停帧 + surface 被清空会让卡片永远是空白（实测确认）。
+void MarkConcealed(std::vector<WindowInfo>& ws) {
+    for (auto& w : ws) w.concealed = (g_concealed.find(w.hwnd) != g_concealed.end());
 }
 
 void DeskRevealAll(const wchar_t* why) {
+    // 先还原被遮挡自检压制的外部覆盖层：它和隐形贴片是两条独立的账，可能只有这一条有货
+    DeskRestoreSuppressedOverlays(why);
     if (g_concealed.empty()) return;
     Logf(L"[desk] reveal-all (%ls) n=%zu", why, g_concealed.size());
-    for (auto& kv : g_concealed) DeskReveal(kv.first);
+    // 不能在遍历 g_concealed 时直接调 DeskReveal —— 它会 erase 当前元素，迭代器当场失效。
+    std::vector<HWND> all;
+    all.reserve(g_concealed.size());
+    for (const auto& kv : g_concealed) all.push_back(kv.first);
+    for (HWND h : all) DeskReveal(h);
     g_concealed.clear();
 }
 
@@ -1395,6 +1901,39 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
     const ULONGLONG now = GetTickCount64();
     if (now - last < 400) return;
     last = now;
+    // 挪到屏幕外的窗口，用户从任务栏 / Alt+Tab 把它叫到前台时，它在屏幕外就"点了没反应"。
+    // 但也不能"只要它是前台就搬回来" —— 进墙那一刻必有一个窗口是前台，那样它会一直浮在墙上，
+    // 墙就白做了（本机实测第一次跑就踩到：元宝整窗浮在墙中间）。
+    // 所以用 armed 区分：只有"先离开过前台、之后又成为前台"才算用户主动叫回。
+    {
+        const HWND fg = GetForegroundWindow();
+        const HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+        for (auto& kv : g_concealed) {
+            if (!kv.second.offscreen || !IsWindow(kv.first)) continue;
+            const bool isFg = (fgRoot == kv.first);
+            const RECT& r = kv.second.origRect;
+            if (!isFg) kv.second.armed = true;   // 离开过前台，之后被叫回就算用户主动
+            if (isFg && kv.second.armed && !kv.second.broughtBack) {
+                SetWindowPos(kv.first, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                kv.second.broughtBack = true;
+                Logf(L"[desk] offscreen hwnd=%p came to foreground -> brought back on screen", kv.first);
+            } else if (!isFg && kv.second.broughtBack) {
+                SetWindowPos(kv.first, nullptr, kDeskOffscreenX, kDeskOffscreenY,
+                             r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                kv.second.broughtBack = false;
+                Logf(L"[desk] offscreen hwnd=%p lost foreground -> sent offscreen again", kv.first);
+            } else if (isFg && !kv.second.armed && !kv.second.broughtBack &&
+                       kv.second.concealedAtMs && now - kv.second.concealedAtMs > 5000) {
+                // 进墙时就在前台的窗口：先让它安静待在屏幕外（墙要干净）；但用户可能是想继续用它，
+                // 5 秒内前台一直没变化、也没有别的窗口接手，就搬回来兜底，避免"点了没反应"。
+                SetWindowPos(kv.first, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                kv.second.broughtBack = true;
+                Logf(L"[desk] offscreen hwnd=%p stayed foreground 5s -> brought back (fallback)", kv.first);
+            }
+        }
+    }
     size_t newly = 0;
     for (const auto& w : wins) {
         // 注意：墙上有些窗口会被 watcher 标成 otherDesktop（capturable=false），它们同样是真窗口、同样会挡桌面，
@@ -1405,8 +1944,52 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
         DeskConceal(w.hwnd);
     }
     for (auto it = g_concealed.begin(); it != g_concealed.end();) {
-        if (!IsWindow(it->first)) it = g_concealed.erase(it);
-        else ++it;
+        if (!IsWindow(it->first)) {
+            ps::SetHiddenRect(it->first, nullptr);   // 窗口没了，别把它的原始矩形留在注册表里
+            it = g_concealed.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // 进墙后把前台交还给壳：否则"进墙时正在用"的那扇窗口会一直占着前台，下面的兜底又会把它
+    // 搬回屏幕，墙上就莫名跳出一个窗口。只在"本轮新盖了窗口"时尝试一次，避免每帧刷、抖任务栏。
+    // SetForegroundWindow 在本进程不拥有前台时会被系统直接拒（实测 ok=0），所以要依次退：
+    // ① 直接 SetForegroundWindow → ② AttachThreadInput 共享输入队列后再设 → ③ SwitchToThisWindow。
+    if (newly) {
+        const HWND fgRoot = GetForegroundWindow() ? GetAncestor(GetForegroundWindow(), GA_ROOT) : nullptr;
+        if (fgRoot && g_concealed.count(fgRoot) && fgRoot != g_deskActive && g_shell) {
+            BOOL ok = SetForegroundWindow(g_shell);
+            const wchar_t* how = L"plain";
+            if (!ok) {
+                const DWORD fgTid = GetWindowThreadProcessId(fgRoot, nullptr);
+                const DWORD myTid = GetCurrentThreadId();
+                if (fgTid && fgTid != myTid && AttachThreadInput(myTid, fgTid, TRUE)) {
+                    ok = SetForegroundWindow(g_shell);
+                    AttachThreadInput(myTid, fgTid, FALSE);
+                    how = L"attach-thread-input";
+                }
+            }
+            if (!ok || GetForegroundWindow() == fgRoot) {
+                SwitchToThisWindow(g_shell, TRUE);
+                ok = (GetForegroundWindow() != fgRoot);
+                how = L"switch-to-this-window";
+            }
+            if (!ok) {
+                // 壳是壁纸下的子窗，上面三种都被前台锁拒（实测全 ok=0）。沿用 ActivateWindow 里
+                // 已验证过的老办法：轻敲一次 Alt 让系统认为"本进程刚收到输入"，再抢前台；
+                // 抢到的会落在壳的顶层祖先（Progman/WorkerW，即桌面）身上，墙就不会被压着。
+                INPUT in[2]{};
+                in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU;
+                in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_MENU; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, in, sizeof(in[0]));
+                g_suppressAltUntil = GetTickCount64() + 250;
+                SetForegroundWindow(g_shell);
+                ok = (GetForegroundWindow() != fgRoot);
+                how = L"tap-alt";
+            }
+            Logf(L"[desk] foreground was concealed window %p -> hand off to shell ok=%d via=%ls",
+                 fgRoot, ok ? 1 : 0, how);
+        }
     }
     if (newly) Logf(L"[desk] conceal +%zu (total=%zu active=%p)", newly, g_concealed.size(), g_deskActive);
 }
@@ -1461,8 +2044,8 @@ void DeskArmToggle() {
 
 void BringShellFront() {
     ShowWindow(g_shell, SW_SHOW);
-    // 墙纸态：壳是 Progman 的子窗，置顶/抢前台会把它从墙纸层拉出来，直接破坏桌面形态。
-    if (g_wallpaperMode) return;
+    // 墙纸态（--wallpaper / --desk）：壳是 Progman 的子窗，置顶/抢前台会把它从墙纸层拉出来，直接破坏桌面形态。
+    if (g_wallpaperMode || g_deskMode) return;
     // 壳是“全屏置顶 3D 壳”：恢复前台时保持 WS_EX_TOPMOST，不能先置顶再取消，
     // 否则残留的置顶目标窗口会盖在 3D 十字准星场景上面（用户看到的“十字键时才有浮窗”）。
     SetWindowPos(g_shell, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1631,15 +2214,22 @@ void ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     if (g_deskMode) {
-        // 桌面模式：把要用的这扇窗口从"隐形贴片"揭出来（保留其他窗口继续隐形），
+        // 桌面模式：把要用的这扇窗口从“隐形贴片”揭出来（保留其他窗口继续隐形），
         // 壳是墙纸层、不隐藏（隐藏了墙会跟着消失一帧）。
-        g_deskActive = hwnd;
-        DeskReveal(hwnd);
-        // 卡片上的窗口可能在别的虚拟桌面（cloak 状态）：先把它搬到本桌面，否则揭开也看不见。
         if (!ps::IsWindowOnCurrentDesktop(hwnd)) {
+            // 卡片上的窗口可能在别的虚拟桌面（cloak 状态）：先搬到本桌面，否则揭开也看不见。
             const bool moved = ps::MoveWindowToThisDesktop(hwnd);
             Logf(L"[desk] activate: window was on another virtual desktop, moved=%d hwnd=%p", moved ? 1 : 0, hwnd);
+            if (!moved) {
+                // 搬不动就坚决不揭开：揭开的窗口在别的桌面是 DWM cloaked 的——“看不见但会抢前台”，
+                // 用户感知就是“点了没反应 + 墙回不去”。保持隐形，把原因直接说在墙上。
+                SayBubble(L"这扇窗口在另一个虚拟桌面，切不过来：先 Win+← / Win+→ 切过去，再回墙里点卡", 4500);
+                Logf(L"[desk] activate: cross-virtual-desktop move failed -> leave concealed, no reveal hwnd=%p", hwnd);
+                return;
+            }
         }
+        g_deskActive = hwnd;
+        DeskReveal(hwnd);
     }
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
@@ -4717,12 +5307,32 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_wallpaperMode = wcsstr(GetCommandLineW(), L"--wallpaper") != nullptr;
     g_wallpaperProgman = wcsstr(GetCommandLineW(), L"--wallpaper-progman") != nullptr;
     g_deskMode = wcsstr(GetCommandLineW(), L"--desk") != nullptr;
-    if (g_deskMode) {           // 桌面模式默认走"墙纸层 + Progman 挂载"这条稳的路
-        g_wallpaperMode = true;
-        g_wallpaperProgman = true;
-    }
+    // --desk 自己就是“墙纸层 + 挂 Progman”，不再借道 --wallpaper/--wallpaper-progman 两个标志位
+    // （它们仍保留给纯探针路径），避免“--desk 其实是 progman 变体”这种耦合。
     g_furnaceMode = wcsstr(GetCommandLineW(), L"--furnace") != nullptr;
     g_startTick = GetTickCount64();
+    // 看门狗子进程（--desk-watchdog=<主进程 pid>）：只等服务、只还原窗口，
+    // 绝不建窗、不进渲染、不碰输入 —— 所以必须在这里就分流，早于任何窗口/渲染初始化。
+    if (const wchar_t* wdArg = wcsstr(GetCommandLineW(), L"--desk-watchdog=")) {
+        wdArg += wcslen(L"--desk-watchdog=");
+        const DWORD watchPid = static_cast<DWORD>(_wtoi(wdArg));
+        if (watchPid) return RunDeskWatchdog(watchPid);
+    }
+    if (g_deskMode) {
+        // 上一次实例被强杀/崩溃（看门狗没来得及跑）留下的隐形贴片：启动时照单还原，先于建窗。
+        // 用命名互斥体保证"同一 profile 同时只有一个 desk 实例"，否则会把正在运行的实例的窗口掀开。
+        wchar_t profMut[64] = {};
+        GetEnvironmentVariableW(L"PAPERSPACE_PROFILE", profMut, 64);
+        static const std::wstring s_deskMutexName =
+            std::wstring(L"Local\\PaperSpace.DeskSingle_") + (profMut[0] ? profMut : L"default");
+        static HANDLE s_deskMutex = CreateMutexW(nullptr, FALSE, s_deskMutexName.c_str());
+        const bool another = (GetLastError() == ERROR_ALREADY_EXISTS);
+        if (another) {
+            Logf(L"[desk] another instance holds %ls -> skip startup restore", s_deskMutexName.c_str());
+        } else if (DeskRestoreFromState(L"startup")) {
+            Logf(L"[desk] startup restore done (previous instance left concealed windows)");
+        }
+    }
     if (const wchar_t* rt = wcsstr(GetCommandLineW(), L"--ray-test=")) {
         rt += wcslen(L"--ray-test=");
         std::wstring s;
@@ -4821,11 +5431,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // --wallpaper：可行性探针。把壳挂到桌面背后的 WorkerW 上（Wallpaper Engine 同一手法），
     // 壳从"全屏置顶"变成"桌面墙纸"：真实窗口、右键菜单、对话框、输入法全在壳前面、全部原生，
     // 再不需要 owner 链/菜单 skip/亮卡这一整套补丁。代价：视角不能飞（飞行态仍需镜像）。
-    if (g_wallpaperMode) {
-        if (!AttachShellToWallpaper(g_shell, rc, w, h, g_wallpaperProgman)) {
+    if (g_wallpaperMode || g_deskMode) {
+        if (!AttachShellToWallpaper(g_shell, rc, w, h, g_wallpaperProgman || g_deskMode)) {
             Logf(L"[wallpaper] attach failed (falling back to normal topmost shell)");
         }
     }
+
+    if (g_deskMode) DeskLaunchWatchdog();   // 拉独立看门狗子进程：主进程被强杀/壳被销毁后负责还原贴片与重建墙
 
     if (!g_renderer.Init(g_shell, static_cast<UINT>(w), static_cast<UINT>(h))) {
         MessageBoxW(g_shell, L"Renderer init failed, see paperspace.log", L"PaperSpace", MB_ICONERROR);
@@ -4855,6 +5467,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 先铺开浏览器窗口，再第一次枚举：卡片拿到的就是平铺后的矩形与真实 Z 序
     AutoTileBrowsersIfEnabled(L"startup");
     std::vector<WindowInfo> windows = watcher.Snapshot();
+    MarkConcealed(windows);
     g_scene.Sync(windows);
     pool.Sync(windows);
     for (const auto& c : g_scene.Cards()) {
@@ -4866,7 +5479,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     // 接管键：重启后按用户键位注册（RegisterHotKey 会把这个组合从系统那里截走，不会再漏出 Alt+Space 的系统菜单）
     RegisterSceneToggleHotkey();
-    if (!g_wallpaperMode && wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
+    if (!(g_wallpaperMode || g_deskMode) && wcsstr(GetCommandLineW(), L"--no-front") == nullptr) BringShellFront();
     if (!g_selfTest && !g_deskMode) g_input.Capture(g_shell);
     else if (g_deskMode) Logf(L"[desk] cursor left FREE at startup (sceneToggle=%ls = 接管墙；ESC = 交还)",
                               ps::FormatBinding(g_settings.sceneToggleKey).c_str());
@@ -5029,6 +5642,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     g_renderer.SelfCheckCardPipeline(L"newcard", static_cast<int>(ci), c.hwnd, g_forceRedCard);
                 }
             }
+            MarkConcealed(windows);
             pool.Sync(windows);
             DeskConcealTick(windows);   // --desk：把场景里的真窗口盖成隐形贴片（点卡才揭开）
             // 灰卡标题纹理缓存：卡片消失就释放对应纹理
@@ -6065,7 +6679,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_loopPhase.store(4);   // present
         // --wallpaper 探针：父窗（WorkerW）一旦被桌面重排销毁，壳会跟着被销毁 —— 必须喊出来，
         // 否则进程还在跑、屏幕上什么都没有（"僵尸实例"）。
-        if (g_wallpaperMode) {
+        if (g_wallpaperMode || g_deskMode) {
             static ULONGLONG wpChk = 0, wpLog = 0, wpZLog = 0;
             const ULONGLONG t = GetTickCount64();
             if (t - wpChk > 700) {
@@ -6079,7 +6693,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         Logf(L"[wallpaper] LOST shell=%p shellAlive=%d parent=%p parentAlive=%d（窗口已被父窗销毁带走）",
                              g_shell, shellAlive ? 1 : 0, wpParent, parentAlive ? 1 : 0);
                     }
-                } else if (g_wallpaperProgman) {
+                    if (g_deskMode) {
+                        // --desk：壳被父窗（Progman/WorkerW）销毁 = explorer 重启，此刻进程已是"僵尸"：
+                        // 还在跑、屏幕上什么都没有。置退出码后正常退出，交给独立看门狗子进程
+                        // 按状态文件把隐形贴片还原，再带限次拉起新实例（新实例重新挂 Progman → 重建墙）。
+                        Logf(L"[desk] shell destroyed by parent -> exit code %d (watchdog rebuilds wall)", kDeskShellLostExit);
+                        g_processExitCode = kDeskShellLostExit;
+                        PostQuitMessage(0);
+                    }
+                } else if (g_wallpaperProgman || g_deskMode) {
                     // 换壁纸 / 个性化设置会让 explorer 重造"壁纸绘制层"，它插在 DefView 下方把我们挤下去，
                     // 于是墙被壁纸盖住。每次检查都断言"我们紧贴 DefView 下方"，挤下去就重新插回去。
                     const HWND defView = FindWindowExW(wpParent, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -6098,6 +6720,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
         }
         g_renderer.EndFrame();
+        DeskOverlayGuardTick();   // --desk：present 之后自检"屏幕黑但 backbuffer 有货"→ 试藏挡墙的置顶浮层
         if (wantFullShot) {
             std::vector<BYTE> bgra;
             UINT sw = 0, sh = 0;
@@ -6136,5 +6759,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     pool.Shutdown();
     g_renderer.Shutdown();
     winrt::uninit_apartment();
-    return 0;
+    // 非 0 = 要求"退出并重建"（kDeskShellLostExit）：独立看门狗子进程会据此拉起新实例重建墙
+    return g_processExitCode;
 }

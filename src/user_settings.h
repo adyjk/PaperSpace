@@ -57,6 +57,9 @@ struct UserSettings {
     KeyBinding sceneToggleKey{kBindingModCtrl | kBindingModAlt, 0x20};   // 默认：Ctrl+Alt+Space
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
+    // 进墙后自检遮挡：屏幕接近全黑、但壳 backbuffer 有内容 → 判定被外部置顶浮层（NVIDIA Overlay 等）挡住，
+    // 逐个试藏候选，藏完恢复则记账并在退出时还原。实测根因见 docs/reports 2026-12-30 黑屏报告。
+    bool suppressOverlay = true;
     bool keepInTray = true;                 // 回到桌面后保留后台托盘（关闭则直接退出）
     // 浏览器窗口自动平铺（真实桌面，非场景内）：
     // Chromium 判定窗口被别的窗口完全遮住时会停止出帧（视频暂停、页面不刷新），

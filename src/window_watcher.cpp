@@ -194,13 +194,29 @@ bool Intersects(const RECT& a, const RECT& b) {
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
+// --desk 隐形窗口的"原始矩形"注册表（渲染线程写、枚举线程读）。见 window_watcher.h 的说明。
+// 表的实体放在这个匿名 namespace 里；对外的 SetHiddenRect / GetHiddenRect 定义在内层匿名
+// namespace 闭合之后（第 553 行附近），否则会带上 internal linkage，main.cpp 链接不到。
+namespace {
+std::mutex                     g_hiddenRectMtx;
+std::unordered_map<HWND, RECT> g_hiddenRects;
+}  // namespace
+
 void ClassifyAndPushMain(EnumCtx& ctx, HWND hwnd, const std::wstring& title) {
     // 最小化的窗口不参与采帧（没有 DWM 表面），但仍算一个窗口：卡片上给灰色占位，
     // 悬停/点击/Enter 会 SW_RESTORE 还原它。最小化时 GetWindowRect 是 -32000 的图标位置，
     // 所以位置取 GetWindowPlacement 的 rcNormalPosition（还原后的矩形），否则会被“不在主屏”误杀。
+    //
+    // --desk 的离屏隐形（SetWindowPos 到 -32000）有完全相同的问题，但走不了 GetWindowPlacement
+    // （非最小化窗口的 rcNormalPosition 是零），所以另立一张"原始矩形"注册表顶替。
     const bool iconic = IsIconic(hwnd) != FALSE;
     RECT frame{};
-    if (iconic) {
+    RECT saved{};
+    if (GetHiddenRect(hwnd, &saved)) {
+        frame = saved;
+        if (frame.right - frame.left <= 0 || frame.bottom - frame.top <= 0) return;
+        if (!Intersects(frame, ctx.primary)) return;
+    } else if (iconic) {
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
         if (!GetWindowPlacement(hwnd, &wp)) return;
@@ -523,6 +539,21 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
 }
 
 }  // namespace
+
+// 必须定义在匿名 namespace 之外：main.cpp 的 DeskConceal / DeskReveal 要用它。
+void SetHiddenRect(HWND hwnd, const RECT* rc) {
+    std::lock_guard<std::mutex> lk(g_hiddenRectMtx);
+    if (!rc) g_hiddenRects.erase(hwnd);
+    else g_hiddenRects[hwnd] = *rc;
+}
+
+bool GetHiddenRect(HWND hwnd, RECT* out) {
+    std::lock_guard<std::mutex> lk(g_hiddenRectMtx);
+    const auto it = g_hiddenRects.find(hwnd);
+    if (it == g_hiddenRects.end()) return false;
+    if (out) *out = it->second;
+    return true;
+}
 
 std::vector<WindowInfo> WindowWatcher::Snapshot() const {
     EnumCtx ctx;

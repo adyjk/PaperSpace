@@ -83,27 +83,44 @@ float SceneGraph::CardHeightM() { return kCardH; }
 //   ② 没有来源 → 墙面前方（比墙近 0.45 m）中心偏右下，别正好压住用户正在看的那张卡；
 // 目标点被占就按"半个卡宽"步长向外搜，最多三圈；三圈都占满就原地错开一点叠放，
 // 绝不把新卡甩到视野外，也绝不为了腾位置去挪老卡（整墙重排是评审明令禁止的）。
-void SceneGraph::PlaceArrival(Card& c) {
-    c.arriveFrom = {0.0f, kBaseY, kWallZ};
-    XMFLOAT3 target{0.85f * kCardW, kBaseY - 0.55f * kCardH, kWallZ - 0.45f};
-
-    // 来源卡：沿 GW_OWNER 链往上找墙上的主卡（不认弹层）
-    Card* src = nullptr;
-    HWND up = c.hwnd ? GetWindow(c.hwnd, GW_OWNER) : nullptr;
-    for (int hops = 0; up && hops < 4 && !src; ++hops) {
-        for (const auto& m : cards_) {
-            if (!m.isPopup && m.hwnd == up) { src = const_cast<Card*>(&m); break; }
+// 沿 GW_OWNER 链往上找墙上的主卡（不认弹层）。找得到说明新窗口是"从某张卡里长出来的"，
+// 落位跟着父卡走一定看得见；找不到就是用户自己双击开出来的顶层窗口。
+Card* SceneGraph::FindSourceCard(HWND hwnd) {
+    if (!hwnd) return nullptr;
+    HWND up = GetWindow(hwnd, GW_OWNER);
+    for (int hops = 0; up && hops < 4; ++hops) {
+        for (auto& m : cards_) {
+            if (!m.isPopup && m.hwnd == up) return &m;
         }
-        if (src) break;
         const HWND top = GetAncestor(up, GA_ROOT);
-        if (!top || top == c.hwnd) break;
-        for (const auto& m : cards_) {
-            if (!m.isPopup && m.hwnd == top) { src = const_cast<Card*>(&m); break; }
+        if (!top || top == hwnd) break;
+        for (auto& m : cards_) {
+            if (!m.isPopup && m.hwnd == top) return &m;
         }
         up = GetWindow(top, GW_OWNER);
     }
+    return nullptr;
+}
 
-    if (src) {
+void SceneGraph::PlaceArrival(Card& c) {
+    c.arriveFrom = {0.0f, kBaseY, kWallZ};
+    // 默认落点要跟墙同比例缩放：墙上卡位（PlaceAtSlot）都乘 layoutScale_，这里不乘的话，
+    // 墙一缩落点就相对墙越偏越右外——20 张时已贴在画面右下缘，21 张起整张出画。
+    const float s = layoutScale_;
+    XMFLOAT3 target{0.85f * kCardW * s, kBaseY - 0.55f * kCardH * s, kWallZ - 0.45f};
+
+    // 无论从哪来，最终落点都夹进相机可见矩形（按卡片自身尺寸留边），保证"落位即看得见"。
+    // kHalfViewW/H 是按 --desk 第三人称基准相机（z=-0.90、距墙 3.30 m）推的常量；
+    // 以后若加轨道旋转/滚轮缩放，这里应改成由渲染器每帧传入的可见矩形（评审 Q2 的结论）。
+    auto clampToView = [&](XMFLOAT3& p) {
+        const float mx = std::max(0.02f, kHalfViewW - c.halfW - 0.04f);
+        const float my = std::max(0.02f, kHalfViewH - c.halfH - 0.04f);
+        p.x = std::clamp(p.x, -mx, mx);
+        p.y = std::clamp(p.y, kBaseCenterY - my, kBaseCenterY + my);
+    };
+
+    // 来源卡：新窗口从哪张卡里弹出来的，就从那张卡右下长出来
+    if (Card* src = FindSourceCard(c.hwnd)) {
         c.arriveFrom = src->center;
         // 右下偏移：向右 1.15 个卡宽、向下 1.10 个卡高，再朝相机前移 10 cm，保证不糊在来源卡身上
         const float stepX = (src->halfW + c.halfW + 0.06f) * 1.15f;
@@ -113,6 +130,7 @@ void SceneGraph::PlaceArrival(Card& c) {
         target.y += src->right.y * stepX - src->up.y * stepY + src->normal.y * 0.10f;
         target.z += src->right.z * stepX - src->up.z * stepY + src->normal.z * 0.10f;
     }
+    clampToView(target);
 
     auto blocked = [&](const XMFLOAT3& p) {
         for (const auto& o : cards_) {
@@ -136,6 +154,7 @@ void SceneGraph::PlaceArrival(Card& c) {
                 XMFLOAT3 p = target;
                 p.x += kDirs[d][0] * stepX * static_cast<float>(ring);
                 p.y += kDirs[d][1] * stepY * static_cast<float>(ring);
+                clampToView(p);
                 if (!blocked(p)) { target = p; found = true; }
             }
         }
@@ -294,15 +313,33 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             c.scale = 1.0f;
             c.hover = 0.0f;
             // 不再"全体顺延一格插到最前"：那会让墙上每张老卡都跳一下（评审明令禁止的整墙重排）。
-            // 新卡先自由落位在来源卡右下 / 墙面前方，pin 住且不占槽位；按 R 重置或入墙时才回槽。
-            if (coldStart) {
+            // 也不再让"用户自己开出来的顶层新窗口"永久自由落位——那个落点是墙面前方的固定坐标，
+            // 且**不乘 layoutScale_**（墙上卡位都乘），墙一缩它相对墙就偏到右外侧，越大越出界；
+            // 2026-12-30 实测：记事本卡落在屏幕右下角、半张出界，用户等于"新窗口看不见"，
+            // 只有重启（冷启动按槽位重铺）才出现。
+            // 现在分两种：
+            //   ① 冷启动，或"从某张卡里弹出来的子窗"（能找到来源卡）→ 仍走自由落位，位置跟着父卡/墙面；
+            //   ② 无来源的顶层新窗口 → 填**最小空闲槽**并入墙，再 RelayoutSlots 等比缩小让位。
+            //      为什么不是 maxSlot+1：那会让槽号单调上涨（关掉 slot=5 的卡，下次新窗拿 22，
+            //      洞永远留在 5）→ rows = maxSlot/kCols + 1 不降 → layoutScale 只缩不回弹，形成棘轮。
+            //      填洞不改变任何现有卡的相对顺序，不是"整墙重排"。
+            Card* srcCard = coldStart ? nullptr : FindSourceCard(w.hwnd);
+            if (coldStart || !srcCard) {
                 int slot = 0;
-                for (const auto& e : cards_) if (!e.isPopup) ++slot;
+                for (;; ++slot) {
+                    bool used = false;
+                    for (const auto& e : cards_)
+                        if (!e.isPopup && e.slot == slot) { used = true; break; }
+                    if (!used) break;
+                }
                 c.pinned = false;
+                c.arrivalFree = false;
+                c.dragging = false;
                 PlaceAtSlot(c, slot);
                 Logf(L"[scene] new card hwnd=%p slot=%d %s \"%s\"", c.hwnd, c.slot,
                      c.capturable ? L"live" : L"grey", c.title.substr(0, 24).c_str());
                 cards_.push_back(std::move(c));
+                needLayout = true;
                 continue;
             }
             c.pinned = true;

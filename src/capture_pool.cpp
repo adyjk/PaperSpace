@@ -445,15 +445,44 @@ void CapturePool::Sync(const std::vector<WindowInfo>& windows) {
         auto exist = impl_->entries.find(w.hwnd);
         if (exist != impl_->entries.end()) {
             exist->second->title = w.title;
+            // 刚被隐形（本帧才发现）：WGC 会话已经在空转、surface 被 DWM 清掉了，
+            // 直接挂上"300 ms 后降级成 GDI 静态"的开关，让 Tick() 走 PrintWindow。
+            if (w.concealed && !exist->second->gdiStatic) {
+                // 只挂一次开关：每帧重置 deadline 的话 Tick() 永远等不到降级时机。
+                if (!exist->second->otherDesktopTry) {
+                    exist->second->otherDesktopTry = true;
+                    exist->second->gdiNextMs = GetTickCount64();   // 立即到期，下一帧 Tick() 就降级
+                    std::lock_guard<std::mutex> lk(exist->second->mtx);
+                    exist->second->framesAtStart = exist->second->frames;
+                    Logf(L"[capture] hwnd=%p now concealed -> switch to gdi-static", w.hwnd);
+                }
+                continue;
+            }
             // 只有"已降级成 GDI 静态"的条目遇到窗口回到本桌面时才需要重建回 WGC；
             // 还在试 WGC 的条目不用来回换（否则每次扫描都会重启会话）。
-            if (!exist->second->gdiStatic || w.otherDesktop) {
+            if (!exist->second->gdiStatic || w.otherDesktop || w.concealed) {
                 if (w.otherDesktop) exist->second->otherDesktopTry = true;
                 continue;
             }
             Logf(L"[capture] hwnd=%p back on current desktop, rebuild as WGC", w.hwnd);
             StopEntry(exist->second);
             impl_->entries.erase(exist);
+        }
+        if (w.concealed) {
+            // 被 --desk 隐形的窗口（空裁剪区）：DWM 不再合成它，WGC 会在头几帧后停住且不再更新 surface，
+            // 卡片纹理就停在空白上。而 PrintWindow(PW_RENDERFULLCONTENT) 对隐形窗口仍能抓完整画面
+            // （实测非黑 100%），所以这里按"必然拿不到活帧"处理：开 WGC 只等 300 ms 拿首帧做过渡，
+            // 立刻降级成 GDI 静态（Tick() 里每 2 s PrintWindow 一次，隐形窗口内容本来就是静止的）。
+            auto e = StartEntry(w.hwnd, w.title, impl_->device, impl_->winrtDevice, w.isPopup);
+            e->otherDesktopTry = true;
+            e->gdiNextMs = GetTickCount64() + 300;
+            {
+                std::lock_guard<std::mutex> lk(e->mtx);
+                e->framesAtStart = e->frames;
+            }
+            Logf(L"[capture] concealed hwnd=%p \"%ls\" -> gdi-static", w.hwnd, w.title.substr(0, 30).c_str());
+            impl_->entries[w.hwnd] = std::move(e);
+            continue;
         }
         if (w.otherDesktop) {
             // 别的虚拟桌面：先照常开 WGC 试 4 s（浏览器若关掉了遮挡检测，cloaked 也能出活帧）；

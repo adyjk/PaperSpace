@@ -32,6 +32,10 @@ struct WindowInfo {
     // 该窗口在「别的虚拟桌面」上：DWM 把它 cloaked 掉，WGC 拿不到活帧，
     // 只能用 PrintWindow 周期抓静态图（CapturePool 走 GDI 分支）。
     bool         otherDesktop = false;
+    // 已被 --desk 隐形的窗口（移到屏幕外，或降级成最小化）。这类窗口 DWM 可能不再合成、
+    // WGC 会停帧甚至清空 surface，所以 CapturePool 对它直接走 GDI 静态抓帧
+    // （PrintWindow 实测对离屏窗口仍能拿到完整画面：mspaint 99.9%、Chromium 100%）。
+    bool         concealed = false;
     HWND         parentHwnd{};       // 有 owner 的弹层 = root owner 主窗口；空 = 无 owner 系统浮层，挂到当前焦点卡
     // 同组标识：同一 owner 链（Win11 XAML 弹层宿主）派生出的多个顶层窗口属于"同一个菜单"，
     // 只保留面积最大的作为场景卡，其余是附属窗口（如"更多选项"条），否则场景里会出现两份菜单。
@@ -55,6 +59,12 @@ struct EnumTraceEntry {
     HWND           menuOwner{};   // GetGUIThreadInfo(tid).hwndMenuOwner（只有菜单决策才填）
     const wchar_t* decision = L"";// skip-menu / skip-overlay / main-card / popup / discard
 };
+
+// --desk 把窗口挪到屏幕外之后，GetWindowRect 只剩"屏幕外的那个矩形"，位置信息对卡片布局没有意义，
+// 枚举时会被 Intersects(主屏) 当"不在主屏"整窗丢掉（卡片全没）。这里保留它被挪走之前的原始矩形，
+// 枚举时优先顶替 frame。存在记录 = 该窗口当前被挪到屏幕外隐形中。
+void SetHiddenRect(HWND hwnd, const RECT* rc);   // rc = nullptr 表示清除记录
+bool GetHiddenRect(HWND hwnd, RECT* out);
 
 class WindowWatcher {
 public:
