@@ -255,6 +255,8 @@ bool              g_agentAbortFlag = false;    // 驱动端 stop/reset 触发（
 int               g_agentDwellMs = 0;          // 到位后等多久再量（判别“卡还没收敛”还是“几何就不对”）
 float             g_agentDragDur = 0.35f;      // 拖动那一段的 entity 位移时长（判别时序截断）
 int               g_agentRepeatLeft = 0;       // 同一目标连拖几次（测 gain 收敛与 claim 归还）
+std::vector<std::wstring> g_agentDragSeq;      // --agent-drag-seq="标题|u|v;标题|u|v"：连续拖不同卡（repeat 做不到跨卡）
+int               g_testStateLogMs = 0;        // --state-log=<ms>：定期打 [state] 断言行，边界测试全靠它事后判据
 bool              g_agentDragDirect = true;    // true=直设卡心（单写路径）；false=老射线推卡（对照开关）
 std::wstring      g_agentGoalTitle;
 float             g_agentGoalU = 0.0f, g_agentGoalV = 0.0f;
@@ -811,6 +813,14 @@ void EntityAgentSubmit(bool userActive) {
     AgentBuildObservation(obs, userActive);
     g_ruleAdapter.Submit(obs);
     if (std::optional<ps::Intent> it = g_ruleAdapter.Poll()) {
+        // uv 契约是 [-0.5,0.5]（卡面上的归一化位置）。越界不静默：夹住 + 记一笔，
+        // 否则 u=0.9 这种请求会把卡整个推出网格、压到隔壁那张上，误差还报 0.00% PASS。
+        if (it->uTarget < -0.5f || it->uTarget > 0.5f || it->vTarget < -0.5f || it->vTarget > 0.5f) {
+            Logf(L"[agent] WARN target uv(%.2f,%.2f) out of [-0.5,0.5] -> clamped", it->uTarget, it->vTarget);
+            it->uTarget = std::max(-0.5f, std::min(0.5f, it->uTarget));
+            it->vTarget = std::max(-0.5f, std::min(0.5f, it->vTarget));
+            Logf(L"[agent] WARN clamped uv -> (%.2f,%.2f)", it->uTarget, it->vTarget);
+        }
         Logf(L"[agent] intent src=%s target=%s title=\"%s\" press(%.2f,%.2f)->(%.2f,%.2f) ttl=%dms matches=%zu%s",
              ps::IntentSourceName(it->source), ps::TargetSourceName(it->targetSource),
              it->titleMatch.c_str(), it->pressU, it->pressV, it->uTarget, it->vTarget, it->ttlMs,
@@ -827,7 +837,22 @@ void AgentFinishPlan() {
          g_agentDragOk, g_agentDragBad,
          g_intentQueue.S().generated, g_intentQueue.S().executed, g_intentQueue.S().droppedTtl,
          g_intentQueue.S().droppedGate, g_intentQueue.S().droppedSuperseded, g_dragGain);
-    if (g_agentRepeatLeft > 0) {   // 同一目标连拖：验 gain 跨趟收敛 + CardClaim 是否真的归还
+    if (!g_agentDragSeq.empty()) {   // 跨卡连续：用的才是“换卡时基向量/claim 缓存有没有清”这条判据
+        const std::wstring spec = g_agentDragSeq.front();
+        g_agentDragSeq.erase(g_agentDragSeq.begin());
+        const size_t b1 = spec.find(L'|');
+        const size_t b2 = (b1 == std::wstring::npos) ? std::wstring::npos : spec.find(L'|', b1 + 1);
+        if (b1 != std::wstring::npos && b2 != std::wstring::npos) {
+            const std::wstring t = spec.substr(0, b1);
+            const float u = static_cast<float>(_wtof(spec.substr(b1 + 1, b2 - b1 - 1).c_str()));
+            const float v = static_cast<float>(_wtof(spec.substr(b2 + 1).c_str()));
+            g_ruleAdapter.SetGoal(t, u, v);
+            g_agentGoalTitle = t;
+            g_agentGoalU = u;
+            g_agentGoalV = v;
+            Logf(L"[agent] seq next title=\"%s\" uv(%.2f,%.2f) left=%zu", t.c_str(), u, v, g_agentDragSeq.size());
+        }
+    } else if (g_agentRepeatLeft > 0) {   // 同一目标连拖：验 gain 跨趟收敛 + CardClaim 是否真的归还
         --g_agentRepeatLeft;
         g_ruleAdapter.SetGoal(g_agentGoalTitle, g_agentGoalU, g_agentGoalV);
         Logf(L"[agent] repeat queued left=%d title=\"%s\"", g_agentRepeatLeft, g_agentGoalTitle.c_str());
@@ -4356,6 +4381,34 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (const std::wstring v = valueOf(L"--agent-drag-mode="); !v.empty()) {
             g_agentDragDirect = (v != L"ray");   // ray = 老路径，做 A/B 对照
         }
+        // 连续拖不同卡：--agent-drag-seq="QQ|0.3|-0.2;微信|0.6|0.1"
+        if (const std::wstring seq = valueOf(L"--agent-drag-seq="); !seq.empty()) {
+            size_t pos = 0;
+            while (pos <= seq.size()) {
+                const size_t semi = seq.find(L';', pos);
+                const std::wstring one = seq.substr(pos, semi == std::wstring::npos ? std::wstring::npos : semi - pos);
+                if (!one.empty()) g_agentDragSeq.push_back(one);
+                if (semi == std::wstring::npos) break;
+                pos = semi + 1;
+            }
+            if (!g_agentDragSeq.empty()) {
+                const std::wstring first = g_agentDragSeq.front();
+                g_agentDragSeq.erase(g_agentDragSeq.begin());
+                const size_t b1 = first.find(L'|');
+                const size_t b2 = (b1 == std::wstring::npos) ? std::wstring::npos : first.find(L'|', b1 + 1);
+                if (b1 != std::wstring::npos && b2 != std::wstring::npos) {
+                    g_agentPendingTitle = first.substr(0, b1);
+                    g_agentPendingU = static_cast<float>(_wtof(first.substr(b1 + 1, b2 - b1 - 1).c_str()));
+                    g_agentPendingV = static_cast<float>(_wtof(first.substr(b2 + 1).c_str()));
+                    g_agentEnabled = true;
+                }
+            }
+        }
+        // 边界测试断言行：[state] cards/free/user/model/grabM/grabU/moving/plan
+        if (const std::wstring v = valueOf(L"--state-log="); !v.empty()) {
+            g_testStateLogMs = _wtoi(v.c_str());
+            if (g_testStateLogMs < 50) g_testStateLogMs = 50;
+        }
         // 验收参数：启动即打开对话输入框（并可选预填文字），用于真机截图取证
         if (const std::wstring v = valueOf(L"--chat-text="); !v.empty()) {
             g_chatBootText = v;
@@ -4959,6 +5012,34 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_interactor.EndFrame(g_scene, dt);
         SyncEntityFromInteractor();
         PublishEntityState();
+        // 边界测试断言行：每趟都查 claim == Free / Grab.active == false / entity.moving == false
+        if (g_testStateLogMs > 0) {
+            static int64_t nextStateLog = 0;
+            static bool    stateListed = false;
+            const int64_t  nowMs = AgentNow();
+            if (nowMs >= nextStateLog) {
+                nextStateLog = nowMs + g_testStateLogMs;
+                int cFree = 0, cUser = 0, cModel = 0;
+                const auto& cards = g_scene.Cards();
+                for (const Card& cc : cards) {
+                    if (cc.claim == CardClaim::Free) ++cFree;
+                    else if (cc.claim == CardClaim::User) ++cUser;
+                    else ++cModel;
+                }
+                const ps::Grab& mg = g_interactor.GrabOf(ps::InputSource::Model);
+                const ps::Grab& ug = g_interactor.GrabOf(ps::InputSource::User);
+                Logf(L"[state] cards=%zu free=%d user=%d model=%d grabM=%d grabU=%d moving=%d plan=%d focus=%d held=%d",
+                     cards.size(), cFree, cUser, cModel, mg.active ? 1 : 0, ug.active ? 1 : 0,
+                     g_entity.moving ? 1 : 0, g_plan.active ? 1 : 0, g_entity.focusIndex,
+                     mg.active ? g_scene.IndexOf(mg.hwnd) : -1);
+                if (!stateListed && !cards.empty()) {
+                    stateListed = true;
+                    for (size_t i = 0; i < cards.size(); ++i)
+                        Logf(L"[state] card#%zu claim=%d \"%s\"", i, static_cast<int>(cards[i].claim),
+                             cards[i].title.substr(0, 28).c_str());
+                }
+            }
+        }
         const int modelClick = g_interactor.TakeClick(InputSource::Model);
         if (modelClick >= 0) {
             const Card* mc = g_scene.At(modelClick);
