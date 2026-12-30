@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <DirectXMath.h>
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,17 @@ struct Card {
     HWND               popupGroup{};   // 同组标识（owner 链根）；同组只保留面积最大的那个
     HWND               popupAnchor{};  // 实际跟随的父卡 hwnd
     bool               popupSystemOverlay = false; // true=系统浮层(剪贴板等，贴右下角)；false=菜单/owned(按父窗相对位置)
+
+    // 新窗口落位（评审口径：绝不触发整墙重排）：新卡先"自由落位"在来源卡右下方 / 墙面前方，
+    // 老卡一个都不动；按 R 重置或它自己进墙前不会占槽位。
+    bool               arrivalFree = false;
+    bool               arriveAnim = false;   // 200ms 入场：从来源卡中心飞到目标位（ease-out）
+    float              arriveT = 0.0f;
+    DirectX::XMFLOAT3  arriveFrom{};
+    DirectX::XMFLOAT3  arriveTo{};
+
+    // 右键菜单归属高亮：菜单弹出时把"菜单属于的那张卡"亮一圈（不复制假菜单进场景）
+    int64_t            menuGlowUntil = 0;
 };
 
 struct PickResult {
@@ -89,6 +101,7 @@ public:
 private:
     void PlaceAtSlot(Card& c, int slot);
     void ApplySize(Card& c);
+    void PlaceArrival(Card& c);   // 新卡自由落位：来源卡右下 / 墙面前方 + 环形避让
     void UpdatePopups();   // 每帧按父卡当前位姿重算浮层小卡（跟着父卡拖动/缩放）
     std::vector<Card> cards_;
     std::unordered_map<HWND, int> pendingNew_;   // 新主窗口连续出现计数：>=2 快照才入墙，避免瞬态弹层引重排

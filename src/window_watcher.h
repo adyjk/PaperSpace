@@ -43,8 +43,14 @@ public:
     explicit WindowWatcher(HWND shellHwnd) : shell_(shellHwnd) {}
     std::vector<WindowInfo> Snapshot() const;
 
+    // 最近一次快照里"弹过右键菜单"的那扇应用主窗（经典菜单问 GetGUIThreadInfo 拿 hwndMenuOwner，
+    // Win11 XAML 菜单沿 owner 链找应用主窗）。nullptr = 这一帧没有菜单。
+    // 菜单本身不再进场景（真菜单在壳上面本来就看得见），场景只把这张卡亮一下。
+    HWND MenuOwnerRoot() const { return menuOwnerRoot_; }
+
 private:
     HWND shell_;
+    mutable HWND menuOwnerRoot_ = nullptr;
 };
 
 }  // namespace ps

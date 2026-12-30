@@ -78,6 +78,77 @@ float SceneGraph::SlotPitchY()  { return kRowPitch; }
 float SceneGraph::CardWidthM()  { return kCardW; }
 float SceneGraph::CardHeightM() { return kCardH; }
 
+// 新窗口落位（按外部评审收敛的三层口径，落地成两条能用信号 + 一个兜底）：
+//   ① 有来源卡（owner 链能对到墙上一张卡，如从文件夹卡打开的新窗）→ 来源卡右下偏移一个卡宽；
+//   ② 没有来源 → 墙面前方（比墙近 0.45 m）中心偏右下，别正好压住用户正在看的那张卡；
+// 目标点被占就按"半个卡宽"步长向外搜，最多三圈；三圈都占满就原地错开一点叠放，
+// 绝不把新卡甩到视野外，也绝不为了腾位置去挪老卡（整墙重排是评审明令禁止的）。
+void SceneGraph::PlaceArrival(Card& c) {
+    c.arriveFrom = {0.0f, kBaseY, kWallZ};
+    XMFLOAT3 target{0.85f * kCardW, kBaseY - 0.55f * kCardH, kWallZ - 0.45f};
+
+    // 来源卡：沿 GW_OWNER 链往上找墙上的主卡（不认弹层）
+    Card* src = nullptr;
+    HWND up = c.hwnd ? GetWindow(c.hwnd, GW_OWNER) : nullptr;
+    for (int hops = 0; up && hops < 4 && !src; ++hops) {
+        for (const auto& m : cards_) {
+            if (!m.isPopup && m.hwnd == up) { src = const_cast<Card*>(&m); break; }
+        }
+        if (src) break;
+        const HWND top = GetAncestor(up, GA_ROOT);
+        if (!top || top == c.hwnd) break;
+        for (const auto& m : cards_) {
+            if (!m.isPopup && m.hwnd == top) { src = const_cast<Card*>(&m); break; }
+        }
+        up = GetWindow(top, GW_OWNER);
+    }
+
+    if (src) {
+        c.arriveFrom = src->center;
+        // 右下偏移：向右 1.15 个卡宽、向下 1.10 个卡高，再朝相机前移 10 cm，保证不糊在来源卡身上
+        const float stepX = (src->halfW + c.halfW + 0.06f) * 1.15f;
+        const float stepY = (src->halfH + c.halfH + 0.06f) * 1.10f;
+        target = src->center;
+        target.x += src->right.x * stepX - src->up.x * stepY + src->normal.x * 0.10f;
+        target.y += src->right.y * stepX - src->up.y * stepY + src->normal.y * 0.10f;
+        target.z += src->right.z * stepX - src->up.z * stepY + src->normal.z * 0.10f;
+    }
+
+    auto blocked = [&](const XMFLOAT3& p) {
+        for (const auto& o : cards_) {
+            if (o.isPopup || &o == &c) continue;
+            const float dx = fabsf(o.center.x - p.x);
+            const float dy = fabsf(o.center.y - p.y);
+            if (dx < o.halfW + c.halfW + 0.05f && dy < o.halfH + c.halfH + 0.05f) return true;
+        }
+        return false;
+    };
+
+    if (blocked(target)) {
+        // 搜索顺序：优先"右下/右/下"（新卡从来源卡右边长出来的直觉），再往左/上兜底
+        static const float kDirs[8][2] = {{1, -1}, {1, 0}, {0, -1}, {1, 1},
+                                          {-1, -1}, {-1, 0}, {0, 1}, {-1, 1}};
+        const float stepX = std::max(0.10f, c.halfW * 2.0f * 0.5f) + 0.05f;
+        const float stepY = std::max(0.08f, c.halfH * 2.0f * 0.5f) + 0.05f;
+        bool found = false;
+        for (int ring = 1; ring <= 3 && !found; ++ring) {
+            for (int d = 0; d < 8 && !found; ++d) {
+                XMFLOAT3 p = target;
+                p.x += kDirs[d][0] * stepX * static_cast<float>(ring);
+                p.y += kDirs[d][1] * stepY * static_cast<float>(ring);
+                if (!blocked(p)) { target = p; found = true; }
+            }
+        }
+        if (!found) {   // 三圈都满：轻错开叠放，仍然不挪老卡
+            target.x += stepX * 0.20f;
+            target.y -= stepY * 0.20f;
+        }
+    }
+
+    c.center = c.arriveFrom;   // 入场动画从来源卡（或墙面中心）飞过来
+    c.arriveTo = target;
+}
+
 SceneGraph::SceneGraph() = default;
 
 void SceneGraph::PlaceAtSlot(Card& c, int slot) {
@@ -95,19 +166,19 @@ void SceneGraph::PlaceAtSlot(Card& c, int slot) {
 // 平墙布局：按每行最高卡片算行高；整块墙以初始视点高度 kBaseCenterY 为垂直中心上下对称铺开，
 // 行数/列数在初始视野里放不下时按比例缩小（layoutScale_），保证所有卡片一进来就在画面里。
 void SceneGraph::RelayoutSlots() {
-    int mainCount = 0, maxSlot = 0;
+    int mainCount = 0, maxSlot0 = 0;
     for (const auto& c : cards_) {
-        if (c.isPopup) continue;
+        if (c.isPopup || c.arrivalFree) continue;   // 自由落位中的新卡不占槽位，也不许影响行数/缩放
         ++mainCount;
-        maxSlot = std::max(maxSlot, c.slot);
+        maxSlot0 = std::max(maxSlot0, c.slot);
     }
     if (mainCount == 0) return;
     const int cols = std::min(static_cast<int>(kCols), mainCount);
-    const int rows = maxSlot / kCols + 1;
+    const int rows = maxSlot0 / kCols + 1;
 
     std::vector<float> rowH(static_cast<size_t>(rows), kBaseCardH);
     for (const auto& c : cards_) {
-        if (c.isPopup) continue;
+        if (c.isPopup || c.arrivalFree) continue;
         const int r = c.slot / kCols;
         float w, h;
         CardDims(c.aspect, w, h);
@@ -199,15 +270,15 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
         newIdx.push_back(wi);
     }
     if (!newIdx.empty()) {
-        // 能抓帧的新窗口插最前；最小化灰卡（没有画面）排到队尾，不抢视线
+        // 能抓帧的新窗口先落位；最小化灰卡（没有画面）排在后面，不抢视线
         std::vector<size_t> ordered;
         for (size_t k : newIdx) if (windows[k].capturable) ordered.push_back(k);
-        const int nLive = static_cast<int>(ordered.size());
         for (size_t k : newIdx) if (!windows[k].capturable) ordered.push_back(k);
-        int mainCount = 0;
-        for (const auto& c : cards_) if (!c.isPopup) ++mainCount;
-        int nextSlot = mainCount + nLive;   // 顺延后旧主卡占 nLive..nLive+mainCount-1
-        for (auto& c : cards_) if (!c.isPopup) c.slot += nLive;
+        // 冷启动（墙上还一张卡都没有、一上来就枚举出十几扇窗）必须直接按槽位上墙；
+        // 只有"墙已经铺好、后来又开了一扇窗"才走自由落位，否则整面墙会塌成一堆。
+        int existingMain = 0;
+        for (const auto& c : cards_) if (!c.isPopup) ++existingMain;
+        const bool coldStart = existingMain == 0;
         for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
             const auto& w = windows[ordered[static_cast<size_t>(i)]];
             const int fw = w.frame.right - w.frame.left;
@@ -222,15 +293,34 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             c.frame = w.frame;
             c.scale = 1.0f;
             c.hover = 0.0f;
-            c.pinned = false;
+            // 不再"全体顺延一格插到最前"：那会让墙上每张老卡都跳一下（评审明令禁止的整墙重排）。
+            // 新卡先自由落位在来源卡右下 / 墙面前方，pin 住且不占槽位；按 R 重置或入墙时才回槽。
+            if (coldStart) {
+                int slot = 0;
+                for (const auto& e : cards_) if (!e.isPopup) ++slot;
+                c.pinned = false;
+                PlaceAtSlot(c, slot);
+                Logf(L"[scene] new card hwnd=%p slot=%d %s \"%s\"", c.hwnd, c.slot,
+                     c.capturable ? L"live" : L"grey", c.title.substr(0, 24).c_str());
+                cards_.push_back(std::move(c));
+                continue;
+            }
+            c.pinned = true;
+            c.arrivalFree = true;
+            c.slot = -1;
             c.dragging = false;
-            const int slot = (i < nLive) ? i : nextSlot++;
-            PlaceAtSlot(c, slot);
-            Logf(L"[scene] new card hwnd=%p slot=%d %s \"%s\" (total %zu)", c.hwnd, c.slot,
-                 c.capturable ? L"live" : L"grey", c.title.substr(0, 24).c_str(), cards_.size() + 1);
+            ApplySize(c);
+            PlaceArrival(c);
+            c.arriveT = 0.0f;
+            c.arriveAnim = true;
+            Logf(L"[scene] new card hwnd=%p free-arrival from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f) %s \"%s\"",
+                 c.hwnd, c.arriveFrom.x, c.arriveFrom.y, c.arriveFrom.z, c.arriveTo.x,
+                 c.arriveTo.y, c.arriveTo.z, c.capturable ? L"live" : L"grey",
+                 c.title.substr(0, 24).c_str());
             cards_.push_back(std::move(c));
         }
-        needLayout = true;
+        // 有老卡时一律不动墙：新卡不在墙格内，不需要 RelayoutSlots；冷启动才铺一次墙
+        if (coldStart) needLayout = true;
     }
 
     // ---------------- 弹层浮卡（右键菜单 / 下拉 / 剪贴板等）----------------
@@ -395,8 +485,18 @@ void SceneGraph::UpdatePopups() {
 }
 
 void SceneGraph::ResetLayout() {
+    int maxSlot = -1;
+    for (const auto& c : cards_) {
+        if (c.isPopup || c.arrivalFree) continue;
+        maxSlot = std::max(maxSlot, c.slot);
+    }
     for (auto& c : cards_) {
         if (c.isPopup) continue;   // 弹层浮卡位置由父卡/焦点卡实时推导，不参与重置
+        if (c.arrivalFree) {       // 自由落位的新卡：R 重置时才正式入墙（排到墙尾）
+            c.arrivalFree = false;
+            c.arriveAnim = false;
+            c.slot = ++maxSlot;
+        }
         PlaceAtSlot(c, c.slot);
         c.scale = 1.0f;
         c.dragging = false;
@@ -423,6 +523,19 @@ void SceneGraph::Update(float dt, int hoveredUser, int hoveredModel) {
             if (h < 0.005f) h = 0.0f;
         }
         c.hover = c.hoverBy[0] > c.hoverBy[1] ? c.hoverBy[0] : c.hoverBy[1];
+
+        // 200ms 入场：从来源卡中心飞到目标位（ease-out）。这一下就把"它从哪来"讲清楚了。
+        if (c.arriveAnim) {
+            c.arriveT += dt;
+            float k = c.arriveT / 0.20f;
+            if (k >= 1.0f) { k = 1.0f; c.arriveAnim = false; }
+            const float inv = 1.0f - k;
+            const float ease = 1.0f - inv * inv * inv;
+            c.center.x = c.arriveFrom.x + (c.arriveTo.x - c.arriveFrom.x) * ease;
+            c.center.y = c.arriveFrom.y + (c.arriveTo.y - c.arriveFrom.y) * ease;
+            c.center.z = c.arriveFrom.z + (c.arriveTo.z - c.arriveFrom.z) * ease;
+            if (!c.arriveAnim) c.center = c.arriveTo;
+        }
     }
     UpdatePopups();   // 父卡被拖动/缩放时，弹层小卡每帧跟随
 }

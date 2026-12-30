@@ -252,6 +252,7 @@ std::wstring      g_agentPendingTitle;           // --agent-drag="标题|u|v" �
 float             g_agentPendingU = 0.0f, g_agentPendingV = 0.0f;
 int               g_agentDragOk = 0, g_agentDragBad = 0;
 bool              g_agentAbortFlag = false;    // 驱动端 stop/reset 触发（第 4 种让位条件）
+HWND              g_lastMenuOwner = nullptr;   // 上一帧弹过菜单的应用主窗（只在"新弹一次"时亮卡+说话）
 int               g_agentDwellMs = 0;          // 到位后等多久再量（判别“卡还没收敛”还是“几何就不对”）
 float             g_agentDragDur = 0.35f;      // 拖动那一段的 entity 位移时长（判别时序截断）
 int               g_agentRepeatLeft = 0;       // 同一目标连拖几次（测 gain 收敛与 claim 归还）
@@ -4736,6 +4737,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
             g_scene.Sync(windows, activeAnchor);
+            // 右键菜单不画进场景（真菜单在壳上面本来就看得见，复制一份只会让人问"哪个能点"）。
+            // 改成用已有元素表达关系：把"菜单属于的那张卡"亮一圈 + 说一句。
+            const HWND menuOwner = watcher.MenuOwnerRoot();
+            if (menuOwner && menuOwner != g_lastMenuOwner) {
+                if (Card* mc = g_scene.Find(menuOwner)) {
+                    mc->menuGlowUntil = AgentNow() + 2200;
+                    SayBubble(L"菜单属于这张卡", 2200);
+                    Logf(L"[menu] glow card hwnd=%p \"%s\"", mc->hwnd, mc->title.substr(0, 24).c_str());
+                } else {
+                    Logf(L"[menu] owner not on wall hwnd=%p (no card to glow)", menuOwner);
+                }
+            }
+            g_lastMenuOwner = menuOwner;
             // 自检 A：新卡首帧走同一渲染管线读回（启动时已测过初始卡）
             for (size_t ci = 0; ci < g_scene.Cards().size(); ++ci) {
                 const Card& c = g_scene.Cards()[ci];
@@ -5548,6 +5562,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             // 弹层是静态贴图（点了不会真的动对话框）：常驻琥珀描边，先让人看出"这是预览不是活窗口"，
             // 否则用户会去点、会以为卡死。（二期开活帧 + 输入直通后再换成正常描边）
             if (c.isPopup) drawBorder(1.0f, popCol);
+            // 右键菜单刚弹出：把"菜单属于的那张卡"亮一圈亮黄（不画假菜单，用已有元素表达关系）
+            if (c.menuGlowUntil > AgentNow()) {
+                const float menuCol[4] = {1.00f, 0.88f, 0.30f, 1.0f};
+                drawBorder(1.0f, menuCol);
+            }
 
             ID3D11ShaderResourceView* srv = nullptr;
             UINT tw = 0, th = 0;

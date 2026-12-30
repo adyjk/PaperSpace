@@ -100,6 +100,37 @@ bool IsJunkPopupClass(const wchar_t* cls) {
     return false;
 }
 
+// 这扇菜单是谁弹出的？（用于"菜单属于这张卡"的高亮，不再复制一份假菜单进场景）
+// 经典菜单（#32768）：Windows 自己在菜单所属的 GUI 线程里记着 hwndMenuOwner，
+//   GetGUIThreadInfo 问它比沿 owner 链猜准（菜单的 GW_OWNER 经常是 NULL）。
+// Win11 XAML 菜单：hwndMenuOwner 通常为空，退回 owner 链最外层那扇合格应用主窗。
+HWND ResolveMenuOwnerRoot(HWND menuHwnd) {
+    HWND up = nullptr;
+    DWORD tid = menuHwnd ? GetWindowThreadProcessId(menuHwnd, nullptr) : 0;
+    if (tid) {
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (GetGUIThreadInfo(tid, &gti) && gti.hwndMenuOwner) up = gti.hwndMenuOwner;
+    }
+    if (!up && menuHwnd) up = GetWindow(menuHwnd, GW_OWNER);
+
+    HWND best = nullptr;
+    for (int hops = 0; up && hops < 4; ++hops) {
+        const HWND top = GetAncestor(up, GA_ROOT);
+        if (!top || top == menuHwnd) break;
+        wchar_t cls[160] = {};
+        if (!GetClassNameW(top, cls, _countof(cls))) break;
+        const LONG_PTR ex = GetWindowLongPtrW(top, GWL_EXSTYLE);
+        if (IsWindowVisible(top) && !(ex & WS_EX_TOOLWINDOW) && GetWindowTextLengthW(top) > 0 &&
+            !IsExcludedClass(cls) && !EqualsNoCase(cls, L"Windows.UI.Core.CoreWindow") &&
+            !IsXamlPopupHostClass(cls)) {
+            best = top;   // 不 break：继续向上，留最外层那扇（菜单可能挂在子面板上）
+        }
+        up = GetWindow(top, GW_OWNER);
+    }
+    return best;
+}
+
 bool GetProcessBaseName(DWORD pid, std::wstring& out) {
     out.clear();
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -141,6 +172,7 @@ struct EnumCtx {
     bool                     d3dFullscreenNow = false;
     HWND                     foreground = nullptr;
     bool                     otherDesktop = false;   // 当前枚举到的窗口是否在别的虚拟桌面
+    HWND*                    menuOwner = nullptr;    // 出参：这一帧弹菜单的是哪扇应用主窗
     std::vector<WindowInfo>* out = nullptr;
 };
 
@@ -243,6 +275,19 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
     const bool systemOverlay = (coreWindow || xamlHost) && systemOverlayProc;
     if (coreWindow && !systemOverlay) return TRUE;   // 开始菜单/搜索/其他 CoreWindow 仍不抓
     if (IsExcludedClass(cls)) return TRUE;
+    // 右键菜单 / XAML 菜单宿主：不进场景。
+    // 理由（实测 + 两份外部评审一致）：真菜单本来就画在壳上面（z 序实测菜单 32 / 壳 38），
+    // 场景里再复制一份，用户第一反应必然是"哪个能点"；菜单是 1~2 秒的短命窗口，
+    // 静态镜像的生命周期很难严格同步，容易留"真菜单没了、镜像还在"的幽灵。
+    // 这里只记下"菜单属于谁"，由场景把那张卡亮一下 + 说一句话（用已有元素表达关系）。
+    if (!systemOverlay && (EqualsNoCase(cls, L"#32768") || xamlHost)) {
+        const HWND ownerRoot = ResolveMenuOwnerRoot(hwnd);
+        if (ownerRoot && ctx.menuOwner) *ctx.menuOwner = ownerRoot;
+        static std::unordered_set<HWND> loggedMenu;
+        if (loggedMenu.insert(hwnd).second)   // 菜单每 125ms 就枚举到一次，只记一次，别刷日志
+            Logf(L"[window] menu skip hwnd=%p class=%ls owner=%p", hwnd, cls, ownerRoot);
+        return TRUE;
+    }
     // junk class 在进入普通主窗口路径之前就排除；XAML 宿主已移出 junk 白名单，下面走弹层路径。
     if (!systemOverlay && !xamlHost && IsJunkPopupClass(cls)) return TRUE;
 
@@ -437,6 +482,8 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
 
 std::vector<WindowInfo> WindowWatcher::Snapshot() const {
     EnumCtx ctx;
+    menuOwnerRoot_ = nullptr;          // 每帧重置：只有这一帧还在的菜单才亮卡
+    ctx.menuOwner = &menuOwnerRoot_;
     ctx.shell = shell_;
     ctx.pid = GetCurrentProcessId();
     POINT origin{0, 0};
