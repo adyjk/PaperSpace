@@ -228,19 +228,25 @@ void SceneGraph::RelayoutSlots() {
          static_cast<float>(kRowCount - 1) * kRowPitch * kLayoutScale, 2.0f * kHalfViewH);
 }
 
-void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
+size_t SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd, bool admitNewNow) {
+    size_t added = 0;
     // 移除已消失/不再列出的卡（含弹层：IsWindowVisible 变假后下一帧快照即销毁）
     // A 方案：删卡不重排、不再置 needLayout。槽位是固定的 5×5 网格，删掉一张就留一个洞，
     // 后面的新卡先填这些洞（见下面"填最小空闲槽"），所以不需要整体让位；
     // 缩放恒为 0.89 之后，"rows 不降 → layoutScale 只缩不回弹"的棘轮也从根上没了。
     bool needLayout = false;
-    cards_.erase(std::remove_if(cards_.begin(), cards_.end(),
-                                [&](const Card& c) {
-                                    for (const auto& w : windows)
-                                        if (w.hwnd == c.hwnd) return false;
-                                    return true;
-                                }),
-                 cards_.end());
+    // admitNewNow（= 用户按「重新加载场景窗口」）：这一拍只做加法，不删卡。
+    // 理由：那一刻用户摆好的卡一张都不该消失——哪怕某扇窗口刚好有一拍枚举不到（cloak/正在最小化），
+    // 删了再补回来会变成"新卡"，自由摆过位置的卡就回不去了。真消失的窗口由下一拍常规快照清掉。
+    if (!admitNewNow) {
+        cards_.erase(std::remove_if(cards_.begin(), cards_.end(),
+                                    [&](const Card& c) {
+                                        for (const auto& w : windows)
+                                            if (w.hwnd == c.hwnd) return false;
+                                        return true;
+                                    }),
+                     cards_.end());
+    }
 
     // ---------------- 普通主卡：更新已有卡 + 新卡连续出现 ≥2 快照才入槽 ----------------
     // 新窗口一律插到最前（slot 0 = 左上角、初始准星正对的格子），现有卡片顺延一格。
@@ -277,7 +283,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             continue;
         }
         const int seen = ++pendingNew_[w.hwnd];
-        if (seen < 2) {
+        if (seen < 2 && !admitNewNow) {
             Logf(L"[scene] defer new card hwnd=%p seen=%d/2 \"%s\"", w.hwnd, seen,
                  w.title.substr(0, 24).c_str());
             continue;
@@ -295,6 +301,11 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
         int existingMain = 0;
         for (const auto& c : cards_) if (!c.isPopup) ++existingMain;
         const bool coldStart = existingMain == 0;
+        // 本拍已占用的槽位：cards_ 现有的 + 本拍刚补进去的。
+        // 必须单独记一份，否则同一拍补多张卡时（「重新加载」一次补好几扇窗口）每张都按"cards_ 里没有这个槽"
+        // 各自选中同一个洞，几张卡会叠在一格上（2026-12-31 实测：一次补 3 个记本，两张落在 slot 24）。
+        std::vector<char> slotTaken(kSlotCount, 0);
+        for (const auto& c : cards_) if (!c.isPopup && c.slot >= 0 && c.slot < kSlotCount) slotTaken[c.slot] = 1;
         for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
             const auto& w = windows[ordered[static_cast<size_t>(i)]];
             const int fw = w.frame.right - w.frame.left;
@@ -324,10 +335,8 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
             if (coldStart || !srcCard) {
                 int slot = 0;
                 for (;; ++slot) {
-                    bool used = false;
-                    for (const auto& e : cards_)
-                        if (!e.isPopup && e.slot == slot) { used = true; break; }
-                    if (!used) break;
+                    if (slot >= kSlotCount) break;
+                    if (!slotTaken[slot]) break;
                 }
                 if (slot >= kSlotCount) {   // 25 格已满：超过一页的窗口暂时叠在最末格上，不另起第二页
                     Logf(L"[scene] wall full (%d slots), card hwnd=%p stacked on slot=%d \"%s\"",
@@ -341,6 +350,8 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
                 Logf(L"[scene] new card hwnd=%p slot=%d %s \"%s\"", c.hwnd, c.slot,
                      c.capturable ? L"live" : L"grey", c.title.substr(0, 24).c_str());
                 cards_.push_back(std::move(c));
+                if (slot < kSlotCount) slotTaken[slot] = 1;   // 本拍后续的新卡别抢这一格
+                ++added;
                 // A 方案：不再置 needLayout。卡片已经按固定槽位落好，缩放恒定、别人不用让位。
                 continue;
             }
@@ -357,6 +368,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
                  c.arriveTo.y, c.arriveTo.z, c.capturable ? L"live" : L"grey",
                  c.title.substr(0, 24).c_str());
             cards_.push_back(std::move(c));
+            ++added;
         }
         // 有老卡时一律不动墙：新卡不在墙格内，不需要 RelayoutSlots；冷启动才铺一次墙
         if (coldStart) needLayout = true;
@@ -408,6 +420,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
         Logf(L"[scene] new popup hwnd=%p parent=%p system=%d \"%s\"", c.hwnd, c.popupParent,
              w.systemOverlay ? 1 : 0, c.title.substr(0, 24).c_str());
         cards_.push_back(std::move(c));
+        ++added;
     }
 
     // 解析每个弹层挂到哪张主卡：有 owner → 父卡；无 owner 系统浮层 → 当前焦点/射线目标卡，兜底第一张可抓主卡
@@ -437,6 +450,7 @@ void SceneGraph::Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd) {
 
     if (needLayout) RelayoutSlots();
     UpdatePopups();
+    return added;
 }
 
 void SceneGraph::UpdatePopups() {

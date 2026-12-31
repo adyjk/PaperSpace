@@ -70,7 +70,10 @@ struct PickResult {
 class SceneGraph {
 public:
     SceneGraph();
-    void Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd = nullptr);  // 增删卡（新卡占最小空槽位）；弹层作为浮层小卡
+    // 增删卡（新卡占最小空槽位）；弹层作为浮层小卡。返回本次新建的卡数。
+    // admitNewNow=true：「重新加载场景窗口」用，不等"连续 2 个快照才入槽"的防抖，当拍就把
+    // 场景里还没有的窗口补成卡；已有卡（含用户自己摆好位置的）一律不动、不重排。
+    size_t Sync(const std::vector<WindowInfo>& windows, HWND activeHwnd = nullptr, bool admitNewNow = false);
     void ResetLayout();                                 // R 键：全部回到槽位、scale=1
     void RelayoutSlots();                               // 按每行最高卡片重排行中心（未拖动过的卡）
     void Update(float dt, int hoveredUser, int hoveredModel);   // 双来源悬停动画

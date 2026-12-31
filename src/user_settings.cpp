@@ -106,6 +106,10 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.modelChatKey.vk == 0) s.modelChatKey = d.modelChatKey;
     s.sceneToggleKey = ReadBinding(path, L"scene_toggle_key", d.sceneToggleKey);
     if (s.sceneToggleKey.vk == 0) s.sceneToggleKey = d.sceneToggleKey;   // 接管键必须带主键
+    s.enterSceneKey = ReadBinding(path, L"enter_scene_key", d.enterSceneKey);
+    if (s.enterSceneKey.vk == 0) s.enterSceneKey = d.enterSceneKey;      // 回场景键必须带主键
+    s.reloadSceneKey = ReadBinding(path, L"reload_scene_key", d.reloadSceneKey);
+    if (s.reloadSceneKey.vk == 0) s.reloadSceneKey = d.reloadSceneKey;   // 重载键必须带主键
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.suppressOverlay = ReadInt<int>(path, L"desktop", L"suppress_overlay", d.suppressOverlay ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
@@ -163,6 +167,8 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"toggle_view_key", s.toggleViewKey);
     putBinding(L"model_chat_key", s.modelChatKey);
     putBinding(L"scene_toggle_key", s.sceneToggleKey);
+    putBinding(L"enter_scene_key", s.enterSceneKey);
+    putBinding(L"reload_scene_key", s.reloadSceneKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"suppress_overlay", s.suppressOverlay ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);

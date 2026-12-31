@@ -55,7 +55,9 @@ using DirectX::XMVECTOR;
 namespace {
 
 constexpr wchar_t kClassName[]  = L"PaperSpaceShell";
-constexpr UINT    kHotkeyToggle = 1;   // Ctrl+Alt+Space
+constexpr UINT    kHotkeyToggle = 1;   // Ctrl+Alt+Space（接管/交还，双向）
+constexpr UINT    kHotkeyEnterScene = 2;   // 回到场景（单向：只进不退）
+constexpr UINT    kHotkeyReloadScene = 3;  // 重新加载场景窗口（只补未上墙的窗口）
 constexpr UINT    kMsgShowShell = WM_APP + 1;   // 第二次启动 exe 时通知已在跑的实例把 3D 壳叫回来
 
 constexpr float kDeg            = 3.14159265358979f / 180.0f;
@@ -102,6 +104,11 @@ bool           g_prevLButton = true;
 bool           g_prevRButton = false;
 bool           g_enterKey = false;
 bool           g_resetKey = false;
+bool           g_reloadSceneKey = false;   // 「重新加载场景窗口」按下边沿：下一拍快照强制补卡（不动已有卡）
+// 新键位如果绑的是组合键，RegisterHotKey 抢下来（系统先吃掉，不会漏给前台窗口）；
+// 绑成单键时注册不上，退回逐帧读键态。这两个标记记录注册结果。
+bool           g_hotEnterSceneOk = false;
+bool           g_hotReloadSceneOk = false;
 bool           g_toggleView = false;
 bool           g_firstPerson = false;   // false = 第三人称（默认）
 bool           g_selfTest = false;      // --entity-selftest：固定初始相机/忽略输入，用于自动截图验收实体
@@ -1999,19 +2006,28 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
 // 接管键的系统注册：带修饰键的组合必须 RegisterHotKey 抢下来，否则 Windows 会自己吃掉
 // Alt+Space（弹出"任务切换/系统菜单"覆盖层，全屏黑、还卡住不走 —— 实测就是"来回切有 bug"的真因）。
 // 改绑时先 UnregisterHotKey 再按新键位注册；只能绑单键（不带修饰键）时没法注册，退回逐帧读键态。
-bool RegisterSceneToggleHotkey() {
-    UnregisterHotKey(g_shell, kHotkeyToggle);
-    const auto& k = g_settings.sceneToggleKey;
-    if (k.mods == 0) {
-        Logf(L"[desk] sceneToggle=%ls 无修饰键，改用逐帧读键态", ps::FormatBinding(k).c_str());
+bool RegisterOneHotkey(UINT id, const ps::KeyBinding& k, const wchar_t* tag, const wchar_t* name) {
+    UnregisterHotKey(g_shell, id);
+    if (k.vk == 0 || k.mods == 0) {
+        Logf(L"[hotkey] %ls=%ls 无修饰键/无主键，改用逐帧读键态 (%ls)", tag,
+             ps::FormatBinding(k).c_str(), name);
         return false;
     }
     UINT mods = 0;
     if (k.mods & ps::kBindingModCtrl) mods |= MOD_CONTROL;
     if (k.mods & ps::kBindingModAlt) mods |= MOD_ALT;
     if (k.mods & ps::kBindingModShift) mods |= MOD_SHIFT;
-    const bool ok = RegisterHotKey(g_shell, kHotkeyToggle, mods | MOD_NOREPEAT, k.vk) != 0;
-    Logf(L"[desk] sceneToggle=%ls RegisterHotKey ok=%d", ps::FormatBinding(k).c_str(), ok ? 1 : 0);
+    const bool ok = RegisterHotKey(g_shell, id, mods | MOD_NOREPEAT, k.vk) != 0;
+    Logf(L"[hotkey] %ls=%ls RegisterHotKey ok=%d (%ls)", tag, ps::FormatBinding(k).c_str(), ok ? 1 : 0, name);
+    return ok;
+}
+
+bool RegisterSceneToggleHotkey() {
+    // 三颗键一起按当前键位重注册：接管/交还（双向）、回到场景（单向）、重新加载场景窗口。
+    // 改绑任意一颗后都走这里，免得只重注册了一颗、另一颗还挂在旧组合上。
+    const bool ok = RegisterOneHotkey(kHotkeyToggle, g_settings.sceneToggleKey, L"sceneToggle", L"接管/交还");
+    g_hotEnterSceneOk = RegisterOneHotkey(kHotkeyEnterScene, g_settings.enterSceneKey, L"enterScene", L"回到场景");
+    g_hotReloadSceneOk = RegisterOneHotkey(kHotkeyReloadScene, g_settings.reloadSceneKey, L"reloadScene", L"重新加载窗口");
     return ok;
 }
 
@@ -2291,6 +2307,59 @@ void ReturnTo3DFromActivatedWindow() {
          GetForegroundWindow() == g_shell ? 1 : 0);
     LogModeSwitch(L"desktop_active", L"3D", L"esc_return_to_3d");
 }
+
+// 「回到场景」单向键（设置页可改绑，默认 Ctrl+Alt+1）：
+// 跟 Ctrl+Alt+Space 那个双向开关相反——这个只进不退，已在场景里就是无动作，连按几次也不会被踢回桌面。
+// 覆盖三种"人还在外面"的状态：①3D 壳被隐藏（桌面逻辑）②桌面墙没接管 ③正在用某扇真实窗口（--desk 揭开态）。
+void EnterSceneFromDesktop(const wchar_t* why) {
+    if (g_selfTest || g_mode == InputMode::Settings) return;   // 设置页有自己的「返回 3D 场景」按钮
+    if (g_mode == InputMode::RayPointer) ExitRayPointer();
+    else if (g_mode == InputMode::CardPointer) ExitPointerMode();
+
+    if (g_deskMode) {
+        // 桌面墙：把揭开的真窗盖回隐形贴片，再把光标交给 PaperSpace（=接管），墙立刻能转头/点卡
+        const bool wasOutside = !g_deskArmed || g_deskActive != nullptr || g_appActive;
+        if (g_deskActive) {
+            DeskReveal(g_deskActive);
+            g_deskActive = nullptr;
+        }
+        g_appActive = false;
+        if (!g_deskArmed) {
+            g_deskArmed = true;
+            g_input.Capture(g_shell);
+            g_prevLButton = true;   // 接管瞬间的残留按键不当成一次点击
+        }
+        g_mode = InputMode::Scene;
+        const std::wstring back = ps::FormatBinding(g_settings.sceneToggleKey);
+        Logf(L"[scene] enterScene(%ls) desk: wasOutside=%d armed=%d", why ? why : L"", wasOutside ? 1 : 0,
+             g_deskArmed ? 1 : 0);
+        SayBubble(wasOutside ? (L"回到墙里：移动鼠标转头，点卡打开窗口（" + back + L" = 回桌面）")
+                             : L"已经在墙里了（" + back + L" = 回桌面）", wasOutside ? 3200 : 1600);
+        return;
+    }
+
+    if (!g_shellShown) {
+        ToggleShell();                 // 隐藏态 → 显示 3D 壳（内部含 BringShellFront + 抓光标）
+    } else if (g_appActive) {
+        ReturnTo3DFromActivatedWindow();   // 正在用真实窗口 → 回到 3D 壳
+    } else {
+        g_mode = InputMode::Scene;
+        BringShellFront();
+        g_input.Capture(g_shell);
+        g_prevLButton = true;
+    }
+    Logf(L"[scene] enterScene(%ls) -> shell shown=%d mode=Scene", why ? why : L"", g_shellShown ? 1 : 0);
+}
+
+// 「重新加载场景窗口」（设置页可改绑，默认 Ctrl+Alt+2）：
+// 重新枚举一遍桌面窗口，只把场景里还没有的窗口补成卡（落最小空闲槽位）；
+// 用户已经摆好位置的卡一张都不动、不重排、不重置布局。
+// 真正的补卡由主循环下一次窗口快照执行（那里才拿得到 watcher 与采集池）。
+void RequestSceneReload(const wchar_t* why) {
+    g_reloadSceneKey = true;
+    Logf(L"[scene] reload windows requested (%ls)", why ? why : L"");
+}
+
 
 // 进入“场景内指针模式”：壳不隐藏、3D 场景不动，只解除鼠标锁定并显示系统箭头光标。
 // 之后帧循环用光标在屏幕上的位置射线拾取卡片，把鼠标/键盘事件按坐标转发给卡片对应的真实窗口。
@@ -2801,6 +2870,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // --desk：Ctrl+Alt+Space 不是"隐藏壳"（墙就是桌面，隐藏了只剩裸桌面），而是"接管/交还"光标
             if (g_deskMode) DeskArmToggle();
             else ToggleShell();
+        } else if (wp == kHotkeyEnterScene) {
+            EnterSceneFromDesktop(L"hotkey");
+        } else if (wp == kHotkeyReloadScene) {
+            RequestSceneReload(L"hotkey");
         }
         return 0;
     case WM_INPUT: {
@@ -4386,9 +4459,9 @@ enum : int {
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42, kSetResetKeys = 43,
     kSetAutoTile = 44, kSetTileNow = 45, kSetOnlyCurrentDesk = 46,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
-    kSetKeyBase = 60,   // 60..71 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角 改绑
+    kSetKeyBase = 60,   // 60..75 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角/模型对话/接管场景/回场景/重载窗口 改绑
 };
-constexpr int kKeyActionCount = 14;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景
+constexpr int kKeyActionCount = 16;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景 + 14 回到场景（单向）+ 15 重新加载场景窗口
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
@@ -4416,7 +4489,8 @@ void ShowSettingsToast(const std::wstring& msg) {
 const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
         L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
-        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话", L"接管场景（光标交给 PaperSpace）"};
+        L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话", L"接管场景（光标交给 PaperSpace）",
+        L"回到场景（只进不退）", L"重新加载场景窗口"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -4436,6 +4510,8 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 11: return &g_settings.toggleViewKey;
     case 12: return &g_settings.modelChatKey;
     case 13: return &g_settings.sceneToggleKey;
+    case 14: return &g_settings.enterSceneKey;
+    case 15: return &g_settings.reloadSceneKey;
     default: return nullptr;
     }
 }
@@ -4707,11 +4783,13 @@ void RebuildSettingsSrv() {
             {L"重置卡片布局", L"把所有卡片放回初始卡槽墙；默认 R"},
             {L"切换第一/第三人称", L"切换主视角（同操控页开关）；默认 V"},
             {L"唤出模型对话", L"打开场景内对话框，给模型下目标或说 stop；默认 F9"},
-            {L"接管场景（来回切）", L"按一下进墙（转头/点卡/移动），再按一下回桌面，如此来回；默认 Ctrl+Alt+Space"},
+            {L"接管场景（来回切）", L"进墙 / 回桌面，来回切"},
+            {L"回到场景（只进不退）", L"从桌面一键进 3D 场景，只进不退"},
+            {L"重新加载场景窗口", L"只补没上墙的窗口，不动已摆好的"},
         };
         // 只露出真正会用到的键位：射线指针专用的（退出当前模式/锁光标/切视角/模型对话）不再占位。
         // 顺序 = 界面上的阅读顺序；这里存的是 action 下标，绑定仍走 GetKeyBindingRef。
-        const int shown[] = {13, 0, 1, 2, 3, 4, 5, 9, 10, 7};
+        const int shown[] = {14, 15, 13, 0, 1, 2, 3, 4, 5, 9, 10, 7};
         constexpr int kShownCount = static_cast<int>(sizeof(shown) / sizeof(shown[0]));
         constexpr int kCols = 2, kRowsPerCol = (kShownCount + kCols - 1) / kCols;
         const int kColGap = 16, kColW = (rowW - kColGap) / 2;
@@ -4957,7 +5035,7 @@ void PollKeyCapture() {
         const int action = g_keyCaptureAction;
         *GetKeyBindingRef(action) = nb;
         SaveUserSettings(g_settings);
-        if (action == 13) RegisterSceneToggleHotkey();   // 接管键改绑后立刻按新组合重注册
+        if (action == 13 || action == 14 || action == 15) RegisterSceneToggleHotkey();   // 场景三键改绑后立刻按新组合重注册
         Logf(L"[settings] key rebound action=%d (%ls) -> %ls (mods=%u vk=%u)", action, KeyActionName(action),
              ps::FormatBinding(nb).c_str(), static_cast<unsigned>(nb.mods), static_cast<unsigned>(nb.vk));
         g_keyCaptureActive = false;
@@ -5102,7 +5180,10 @@ void ApplySettingsAction(int id) {
         g_settings.resetLayoutKey = d.resetLayoutKey;
         g_settings.toggleViewKey = d.toggleViewKey;
         g_settings.modelChatKey = d.modelChatKey;
+        g_settings.enterSceneKey = d.enterSceneKey;
+        g_settings.reloadSceneKey = d.reloadSceneKey;
         SaveUserSettings(g_settings);
+        RegisterSceneToggleHotkey();   // 三颗场景键按默认组合重新注册
         Logf(L"[settings] restored default key bindings (exitKey=%ls, shotKey=%ls, confineKey=%ls, enterKey=%ls, resetKey=%ls, viewKey=%ls)",
              ps::FormatBinding(g_settings.exitKey).c_str(), ps::FormatBinding(g_settings.screenshotKey).c_str(),
              ps::FormatBinding(g_settings.confineKey).c_str(), ps::FormatBinding(g_settings.enterCardKey).c_str(),
@@ -5621,7 +5702,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     if (fg && fg != g_shell) activeAnchor = fg;
                 }
             }
-            g_scene.Sync(windows, activeAnchor);
+            // 「重新加载场景窗口」：本拍强补——把场景里还没有的窗口当拍补成卡（不等 2 快照防抖），
+            // 已有卡（含用户自己摆好位置的）位置一律不动、不重排、不重置布局。
+            const bool forceReload = g_reloadSceneKey;
+            g_reloadSceneKey = false;
+            const size_t addedCards = g_scene.Sync(windows, activeAnchor, forceReload);
+            if (forceReload) {
+                Logf(L"[scene] reload done: cards=%zu added=%zu (existing positions untouched)",
+                     g_scene.Cards().size(), addedCards);
+                SayBubble(L"重新加载完成：场景共 " + std::to_wstring(g_scene.Cards().size()) + L" 张卡，本次新补 " +
+                              std::to_wstring(addedCards) + L" 张（已摆好的位置没动）",
+                          3600);
+            }
             // 右键菜单不画进场景（真菜单在壳上面本来就看得见，复制一份只会让人问"哪个能点"）。
             // 改成用已有元素表达关系：把"菜单属于的那张卡"亮一圈 + 说一句。
             const HWND menuOwner = watcher.MenuOwnerRoot();
@@ -5672,6 +5764,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             XMStoreFloat3(&f0, LookDir(c0.yaw, c0.pitch));
             return MakeFrameContext(pl, c0, f0, viewTanHalfX, w, h);
         };
+
+        // 「回到场景」「重新加载场景窗口」两键的兜底读键：RegisterHotKey 装不上时（绑成单键/组合被别的程序占着）
+        // 在这里逐帧读键态，边沿触发。位置在"壳隐藏"分支之前 —— 桌面逻辑下壳是隐藏的，这两颗键照样得能按。
+        if (!g_selfTest && !g_chat.open && g_mode != InputMode::RayPointer && g_mode != InputMode::CardPointer) {
+            static bool prevEnterSceneKey = false, prevReloadSceneKey = false;
+            if (!g_hotEnterSceneOk) {
+                const bool now = KeyHeldExactAsync(g_settings.enterSceneKey);
+                if (now && !prevEnterSceneKey) EnterSceneFromDesktop(L"key-poll");
+                prevEnterSceneKey = now;
+            }
+            if (!g_hotReloadSceneOk) {
+                const bool now = KeyHeldExactAsync(g_settings.reloadSceneKey);
+                if (now && !prevReloadSceneKey) RequestSceneReload(L"key-poll");
+                prevReloadSceneKey = now;
+            }
+        }
 
         if (!g_shellShown) {
             // 壳隐藏也运行模型交互：用户输入源 invalid（取消用户拖动），模型仍走同一 Pick/闸门。

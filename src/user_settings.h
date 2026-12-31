@@ -55,6 +55,12 @@ struct UserSettings {
     // 场景/桌面墙的"接管键"：按一下把系统光标交给 PaperSpace（3D/桌面墙里转头、点卡），
     // 再按一次或按退出键交还。桌面模式(--desk)下墙就是桌面本身，没有这个键就没法操作场景。
     KeyBinding sceneToggleKey{kBindingModCtrl | kBindingModAlt, 0x20};   // 默认：Ctrl+Alt+Space
+    // 「回到场景」单向键：从桌面（壳隐藏 / 桌面墙未接管 / 正开着真实窗口）一键回到 3D 场景。
+    // 与上面那个双向开关的区别：这个只进不退，连按几次也不会把你踢回桌面。
+    KeyBinding enterSceneKey{kBindingModCtrl | kBindingModAlt, '1'};       // 默认：Ctrl+Alt+1
+    // 「重新加载场景窗口」：重新枚举一遍桌面窗口，只把场景里还没有的窗口补成卡；
+    // 用户已经摆好位置的卡一张都不动、不重排。
+    KeyBinding reloadSceneKey{kBindingModCtrl | kBindingModAlt, '2'};      // 默认：Ctrl+Alt+2
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     // 进墙后自检遮挡：屏幕接近全黑、但壳 backbuffer 有内容 → 判定被外部置顶浮层（NVIDIA Overlay 等）挡住，
