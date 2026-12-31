@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -40,6 +41,7 @@
 #include "entity_bridge.h"
 #include "entity_agent.h"
 #include "interactor.h"
+#include "model_adapter.h"
 #include "renderer.h"
 #include "scene_graph.h"
 #include "screenshot.h"
@@ -277,6 +279,16 @@ int               g_testStateLogMs = 0;        // --state-log=<ms>：定期打 [
 bool              g_agentDragDirect = true;    // true=直设卡心（单写路径）；false=老射线推卡（对照开关）
 std::wstring      g_agentGoalTitle;
 float             g_agentGoalU = 0.0f, g_agentGoalV = 0.0f;
+
+// ---------------- 模型 I/O 边界（S2：先把链路跑通，provider 后接） ----------------
+// 当前只有空适配器：Submit 丢弃、Poll 恒空。状态机照旧由 rule 驱动，
+// wake / infer/s / duty 三个计数在这里有数，换成 Ollama 实现类后调用代码一行不改。
+std::unique_ptr<ps::ModelAdapter> g_modelAdapter;
+ps::ModelStats    g_modelStatsPrev{};      // 上一统计窗口的快照（算 infer/s、duty 用）
+int64_t           g_modelRatesT0 = 0;      // 上一窗口的起点 tick
+uint64_t          g_modelWakes = 0;        // 业务层判定"该想一次"的次数
+int64_t           g_modelLastWakeMs = 0;   // 上次醒来的 tick（≥500ms 冷却）
+uint64_t          g_modelSeq = 0;          // 请求序号（对账用）
 
 inline bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -856,6 +868,107 @@ void EntityAgentSubmit(bool userActive) {
              g_ruleAdapter.LastMatchCount(), g_ruleAdapter.LastMatchAmbiguous() ? L" (ambiguous->nearest)" : L"");
         g_intentQueue.Push(*it, ++g_entity.seq);
     }
+}
+
+// ---------------- 模型层泵 ----------------
+// 只回答两件事：这一拍该不该"想"（wake），以及把已完成的回执取回来。
+// 空适配器下 Poll 恒空，所以这里不会改变任何现有行为；它存在的意义是把口径先冻住。
+
+std::string WideToUtf8(const std::wstring& s) {
+    if (s.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// prompt = WorldState 摘要 + Attention 集（按实体距离最近的 6 张卡）。
+// 故意用纯文本、字段名固定，方便事后对日志逐字复现。
+std::string BuildModelPrompt(const ps::EntityObservation& obs) {
+    std::string p;
+    char head[512];
+    snprintf(head, sizeof(head),
+             "WorldState: cards=%zu focusIndex=%d entityBusy=%d grabActive=%d userInputActive=%d "
+             "entityPos=(%.2f,%.2f,%.2f)\nAttention(nearest 6 by distToEntity):\n",
+             obs.cards.size(), obs.focusIndex, obs.entityBusy ? 1 : 0, obs.grabActive ? 1 : 0,
+             obs.userInputActive ? 1 : 0, obs.entityPos.x, obs.entityPos.y, obs.entityPos.z);
+    p += head;
+
+    std::vector<size_t> idx(obs.cards.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        return obs.cards[a].distToEntity < obs.cards[b].distToEntity;
+    });
+    const size_t kMax = 6;
+    for (size_t n = 0; n < idx.size() && n < kMax; ++n) {
+        const ps::CardView& c = obs.cards[idx[n]];
+        char line[512];
+        snprintf(line, sizeof(line), "- [%d] claim=%d scale=%.2f dist2=%.3f title=%s\n",
+                 c.index, c.claim, c.scale, c.distToEntity, WideToUtf8(c.title).c_str());
+        p += line;
+    }
+    p += "Output: one JSON object matching the provided schema, no markdown fence, no prose.\n";
+    return p;
+}
+
+// 模型泵：每帧一次（和 EntityAgentSubmit 同拍）。真的能思考才投，避免把模型当定时器用。
+void ModelPump(bool userActive) {
+    if (!g_modelAdapter) return;
+    const int64_t now = AgentNow();
+
+    ps::EntityObservation obs;
+    AgentBuildObservation(obs, userActive);
+
+    // wake 判定：手上有卡、用户没在操作、实体没在忙、没有动作在执行、距上次想 ≥500ms。
+    const bool idle = !userActive && !obs.grabActive && !obs.entityBusy && !g_plan.active;
+    if (!idle || obs.cards.empty()) return;
+    if (now - g_modelLastWakeMs < 500) return;
+    g_modelLastWakeMs = now;
+    ++g_modelWakes;
+
+    ps::ModelRequest req;
+    req.schemaJson = ps::kIntentSchemaJson;
+    req.prompt = BuildModelPrompt(obs);
+    req.deadlineMs = now + 1200;            // 业务层给截止，适配器据此设 HTTP 超时
+    req.seq = ++g_modelSeq;
+    g_modelAdapter->Submit(req);
+
+    std::optional<ps::ModelReply> rep;
+    g_modelAdapter->Poll(&rep);             // 非阻塞：这一拍没有就继续走
+    if (rep) {
+        Logf(L"[model] reply seq=%llu status=%ls latency=%lldms bytes=%zu",
+             static_cast<unsigned long long>(rep->seq), ps::ModelReplyStatusName(rep->status),
+             static_cast<long long>(rep->latencyMs), rep->rawJson.size());
+    }
+}
+
+// 3 秒一行的模型统计：S2 验收就认 wake / infer/s / duty 这三个数。
+// 口径：infer/s = 本窗口 Submit 次数 ÷ 秒；duty = 在途毫秒 ÷ 窗口毫秒（空适配器恒 0）。
+void ModelStatsTick() {
+    if (!g_modelAdapter) return;
+    const int64_t now = AgentNow();
+    if (g_modelRatesT0 == 0) {
+        g_modelRatesT0 = now;
+        g_modelStatsPrev = g_modelAdapter->S();
+        return;
+    }
+    const int64_t dt = now - g_modelRatesT0;
+    if (dt < 3000) return;
+    const ps::ModelStats cur = g_modelAdapter->S();
+    const ps::ModelRates rates = ps::ComputeModelRates(g_modelStatsPrev, cur, dt);
+    Logf(L"[model] adapter=%ls wake=%llu infer/s=%.2f duty=%.3f | queued=%llu replied=%llu ok=%llu "
+         L"timeout=%llu parseFail=%llu httpErr=%llu abandoned=%llu discarded=%llu abandonReq=%llu",
+         g_modelAdapter->Name(), static_cast<unsigned long long>(g_modelWakes), rates.inferPerSec,
+         rates.duty, static_cast<unsigned long long>(cur.submitted),
+         static_cast<unsigned long long>(cur.replies), static_cast<unsigned long long>(cur.ok),
+         static_cast<unsigned long long>(cur.timeout), static_cast<unsigned long long>(cur.parseFail),
+         static_cast<unsigned long long>(cur.httpError), static_cast<unsigned long long>(cur.abandoned),
+         static_cast<unsigned long long>(cur.discarded),
+         static_cast<unsigned long long>(cur.abandonedInFlight));
+    g_modelStatsPrev = cur;
+    g_modelRatesT0 = now;
 }
 
 // 一个目标收尾：标记规则完成（不自动重试）+ 清计划 + 打统计。
@@ -5500,6 +5613,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
          ps::FormatBinding(g_settings.enterCardKey).c_str(), ps::FormatBinding(g_settings.resetLayoutKey).c_str(),
          ps::FormatBinding(g_settings.toggleViewKey).c_str());
     Logf(L"[settings] sceneToggleKey=%ls (接管场景/桌面墙)", ps::FormatBinding(g_settings.sceneToggleKey).c_str());
+
+    // 模型适配器：先只上空的（Submit 丢弃 / Poll 恒空），把接口形状冻住。
+    // 换 Ollama / DeepSeek 时只换这一行的实现类，ModelPump 与统计口径不动。
+    if (!g_modelAdapter) {
+        g_modelAdapter = std::make_unique<ps::NullModelAdapter>();
+        g_modelRatesT0 = AgentNow();
+        g_modelStatsPrev = g_modelAdapter->S();
+        Logf(L"[model] adapter=%ls ready (schema=%zu bytes, 空实现: Submit 丢弃 / Poll 恒空)",
+             g_modelAdapter->Name(), strlen(ps::kIntentSchemaJson));
+    }
     g_forceRedCard = wcsstr(GetCommandLineW(), L"--selfcheck-red-card") != nullptr;
     g_standalone = wcsstr(GetCommandLineW(), L"--selfcheck-standalone") != nullptr;
     if (const wchar_t* sp = wcsstr(GetCommandLineW(), L"--selfcheck-stall-ms=")) {
@@ -6111,6 +6234,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 决策槽接在这一步之前：让位判定 → 产意图 → 推进当前动作，全部在同一渲染帧内完成（16ms 级）。
         if (g_agentEnabled && g_mode == InputMode::Scene) GuardTick(userLmb);
         EntityAgentSubmit(userLmb);
+        ModelPump(userLmb);
+        ModelStatsTick();
         EntityAgentStep();
         g_interactor.Submit(userSample, g_scene);
         g_interactor.Submit(MakeModelSample(), g_scene);
