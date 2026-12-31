@@ -10,10 +10,16 @@ constexpr uint8_t kBindingModAlt = 2;
 constexpr uint8_t kBindingModShift = 4;
 
 // 一个操作键位：mods 为 Ctrl/Alt/Shift 组合，vk 为主键（0 表示只按修饰键本身，如默认的 Ctrl 上升 / Alt 下降）。
+// kVkUnbound（0xFF）是"这个功能不绑任何键"的哨兵值：用不上的功能可以彻底解绑，不占任何按键。
+constexpr uint32_t kVkUnbound = 0xFF;
+
 struct KeyBinding {
     uint8_t mods = 0;
     uint32_t vk = 0;
 };
+
+inline bool IsUnbound(const KeyBinding& b) { return b.vk == kVkUnbound; }
+inline KeyBinding UnboundBinding() { return KeyBinding{0, kVkUnbound}; }
 
 // 用户可自定义项：设置页按“场景显示 / 操控手感 / 操作键位 / 窗口与桌面 / 布局与重置”分类。
 // 改动即时生效并自动保存到 %LOCALAPPDATA%\PaperSpace\settings.ini。

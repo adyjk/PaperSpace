@@ -56,9 +56,14 @@ static KeyBinding ReadBinding(const std::wstring& path, const wchar_t* key, cons
     if (!buf[0]) return fallback;
     unsigned mods = 0, vk = 0;
     if (swscanf_s(buf, L"%u:%u", &mods, &vk) != 2) return fallback;
-    if (mods > 7u || vk > 0xFEu) return fallback;
+    if (mods > 7u || vk > kVkUnbound) return fallback;
     if (mods == 0 && vk == 0) return fallback;
     KeyBinding b;
+    if (vk == kVkUnbound) {          // 0xFF = 明确解绑（不占任何键），修饰位一并清零
+        b.mods = 0;
+        b.vk = kVkUnbound;
+        return b;
+    }
     b.mods = static_cast<uint8_t>(mods);
     b.vk = vk;
     return b;
@@ -231,6 +236,7 @@ std::wstring KeyName(uint32_t vk) {
 }
 
 std::wstring FormatBinding(const KeyBinding& b) {
+    if (IsUnbound(b)) return L"未绑定";
     std::wstring s;
     auto add = [&](const wchar_t* part) {
         if (!s.empty()) s += L" + ";
@@ -247,6 +253,7 @@ std::wstring FormatBinding(const KeyBinding& b) {
 }
 
 bool BindingModsMatch(const KeyBinding& b, bool ctrlHeld, bool altHeld, bool shiftHeld) {
+    if (IsUnbound(b)) return false;   // 解绑的功能永远不触发，不会被任何修饰键唤醒
     const unsigned cur = (ctrlHeld ? kBindingModCtrl : 0u) |
                          (altHeld ? kBindingModAlt : 0u) |
                          (shiftHeld ? kBindingModShift : 0u);

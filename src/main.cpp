@@ -284,6 +284,7 @@ inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi 
 // 退出键/截图键使用“精确修饰键匹配”：默认单键不会被额外修饰键误触发，
 // 组合键也只有在修饰键完全一致时才算按下。
 bool ExactModsMatch(const ps::KeyBinding& b, bool ctrlHeld, bool altHeld, bool shiftHeld) {
+    if (ps::IsUnbound(b)) return false;   // 解绑：任何修饰键组合都不算按下
     const unsigned cur = (ctrlHeld ? ps::kBindingModCtrl : 0u) |
                          (altHeld ? ps::kBindingModAlt : 0u) |
                          (shiftHeld ? ps::kBindingModShift : 0u);
@@ -291,7 +292,7 @@ bool ExactModsMatch(const ps::KeyBinding& b, bool ctrlHeld, bool altHeld, bool s
 }
 
 bool KeyHeldExactAsync(const ps::KeyBinding& b) {
-    if (b.vk == 0) return false;
+    if (b.vk == 0 || ps::IsUnbound(b)) return false;
     if (!ExactModsMatch(b, KeyDown(VK_CONTROL), KeyDown(VK_MENU), KeyDown(VK_SHIFT))) return false;
     return KeyDown(static_cast<int>(b.vk));
 }
@@ -2008,6 +2009,10 @@ void DeskConcealTick(const std::vector<WindowInfo>& wins) {
 // 改绑时先 UnregisterHotKey 再按新键位注册；只能绑单键（不带修饰键）时没法注册，退回逐帧读键态。
 bool RegisterOneHotkey(UINT id, const ps::KeyBinding& k, const wchar_t* tag, const wchar_t* name) {
     UnregisterHotKey(g_shell, id);
+    if (ps::IsUnbound(k)) {
+        Logf(L"[hotkey] %ls=未绑定（不占键），已注销该热键 (%ls)", tag, name);
+        return false;
+    }
     if (k.vk == 0 || k.mods == 0) {
         Logf(L"[hotkey] %ls=%ls 无修饰键/无主键，改用逐帧读键态 (%ls)", tag,
              ps::FormatBinding(k).c_str(), name);
@@ -4460,6 +4465,7 @@ enum : int {
     kSetAutoTile = 44, kSetTileNow = 45, kSetOnlyCurrentDesk = 46,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
     kSetKeyBase = 60,   // 60..75 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角/模型对话/接管场景/回场景/重载窗口 改绑
+    kSetUnbindBase = 80,   // 80..95 = 同一批动作的「解绑」（点一下就不再占任何键）
 };
 constexpr int kKeyActionCount = 16;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景 + 14 回到场景（单向）+ 15 重新加载场景窗口
 
@@ -4467,7 +4473,7 @@ struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* des
 constexpr SetTabInfo kSetTabs[5] = {
     {L"场景显示", L"提示 / 准星 / 光束", L"控制场景内叠加的辅助显示，改动立即生效。"},
     {L"操控手感", L"灵敏度 / 映射 / 速度", L"调整转头与移动手感，以及射线指针的映射速度与平滑（0 = 最跟手）。"},
-    {L"操作键位", L"方向 / 场景键 / 截图 / 限窗", L"点击「改绑」后按下新按键或组合键（Ctrl / Alt / Shift）；纯 ESC 取消，带修饰键的 ESC 可绑定为组合键。"},
+    {L"操作键位", L"方向 / 场景键 / 截图 / 限窗", L"点「改绑」按新键或组合键（Ctrl / Alt / Shift）；点「解绑」让用不上的功能不占任何键（录制中按 Backspace 也能解绑）。"},
     {L"窗口与桌面", L"窗口层级 / 退出行为", L"退出到桌面前先经过这里；可一键修复被临时置顶的窗口。"},
     {L"布局与重置", L"卡片布局 / 默认设置 / 键位", L"重置卡片位置、恢复默认键位，或把全部自定义项恢复为默认值。"},
 };
@@ -4804,22 +4810,34 @@ void RebuildSettingsSrv() {
             const bool hov = hovered(id);
             roundRect(x, y, kColW, kRowH, 14, rec ? RGB(46, 36, 24) : (hov ? cRowHover : cRow),
                       rec ? RGB(245, 158, 11) : RGB(36, 50, 72));
-            drawText(rows[act].t, x + 16, y + 6, 262, 24, 17, FW_SEMIBOLD, cText);
-            drawText(rows[act].d, x + 16, y + 34, 266, 22, 12, FW_NORMAL, cMuted);
             const int bw = 74, bh = 34, by = y + (kRowH - bh) / 2;
             const int bx = x + kColW - 14 - bw;
             const int cw = 144, cx = bx - 6 - cw;
+            const int uw = 58, ux = cx - 6 - uw;   // 「解绑」小按钮：让用不上的功能不占键
+            const int dw = ux - (x + 16) - 10;     // 说明文字不许压到「解绑」
+            const ps::KeyBinding* bind = GetKeyBindingRef(act);
+            const bool unbound = bind && ps::IsUnbound(*bind);
+            drawText(rows[act].t, x + 16, y + 6, dw, 24, 17, FW_SEMIBOLD, cText,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            drawText(rows[act].d, x + 16, y + 32, dw, 38, 12, FW_NORMAL, cMuted,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
             roundRect(cx, by, cw, bh, 10, rec ? RGB(70, 42, 12) : RGB(13, 21, 34),
                       rec ? RGB(245, 158, 11) : RGB(52, 72, 102));
-            const std::wstring combo = rec ? L"按下新按键…" : ps::FormatBinding(*GetKeyBindingRef(act));
-            drawText(combo, cx + 6, by, cw - 12, bh, rec ? 13 : 14, FW_SEMIBOLD,
-                     rec ? RGB(253, 186, 116) : cAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            const std::wstring combo = rec ? L"按下新按键…" : (unbound ? L"未绑定" : ps::FormatBinding(*bind));
+            drawText(combo, cx + 6, by, cw - 12, bh, rec ? 13 : (unbound ? 12 : 14), FW_SEMIBOLD,
+                     rec ? RGB(253, 186, 116) : (unbound ? cMuted : cAccent),
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             roundRect(bx, by, bw, bh, 10,
                       rec ? RGB(146, 64, 14) : (hov ? RGB(37, 99, 135) : RGB(29, 72, 100)),
                       rec ? RGB(245, 158, 11) : (hov ? cAccent : RGB(48, 110, 145)));
             drawText(rec ? L"录制中" : L"改绑", bx, by, bw, bh, 14, FW_SEMIBOLD, cText,
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            roundRect(ux, by, uw, bh, 10, unbound ? RGB(22, 30, 42) : RGB(36, 22, 30),
+                      unbound ? RGB(52, 72, 102) : RGB(92, 44, 56));
+            drawText(unbound ? L"已解绑" : L"解绑", ux, by, uw, bh, 12, FW_SEMIBOLD,
+                     unbound ? cMuted : RGB(252, 165, 165), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             addHit(cx, by, cw + 6 + bw, bh, id);
+            addHit(ux, by, uw, bh, kSetUnbindBase + act);
         }
     } else if (g_settingsTab == 3) {
         {
@@ -4908,7 +4926,8 @@ void RebuildSettingsSrv() {
                  mw - 72, 28, 18, FW_NORMAL, cMuted);
         drawText(L"只按修饰键并松开，可绑定为 Ctrl / Alt / Shift 本身", mx + 36, my + 160,
                  mw - 72, 28, 18, FW_NORMAL, cMuted);
-        drawText(L"按 ESC 取消改绑", mx + 36, my + 194, mw - 72, 28, 18, FW_SEMIBOLD, RGB(251, 146, 60));
+        drawText(L"按 Backspace = 解绑（这个功能不占任何键）· 按 ESC 取消改绑", mx + 36, my + 194, mw - 72, 28,
+                 18, FW_SEMIBOLD, RGB(251, 146, 60));
     }
 
     // 右下角：操作提示 / Toast
@@ -4947,11 +4966,13 @@ bool IsBindableCaptureKey(int vk) {
 }
 
 bool FindBindingConflict(const ps::KeyBinding& nb, int action, int& otherAction) {
+    if (ps::IsUnbound(nb)) return false;   // 解绑不占任何键，不会和别处冲突
     for (int i = 0; i < kKeyActionCount; ++i) {
         if (i == action) continue;
         const ps::KeyBinding* bp = GetKeyBindingRef(i);
         if (!bp) continue;
         const ps::KeyBinding& b = *bp;
+        if (ps::IsUnbound(b)) continue;    // 对方已解绑，也谈不上冲突
         bool clash = false;
         if (nb.vk == 0 && b.vk == 0) {
             clash = (nb.mods == b.mods);
@@ -4967,6 +4988,23 @@ bool FindBindingConflict(const ps::KeyBinding& nb, int action, int& otherAction)
         if (clash) { otherAction = i; return true; }
     }
     return false;
+}
+
+// 「解绑」：把某个动作设成"什么都不绑"。目的就是用不上的功能（比如用不到的截图键、限窗键）别占按键。
+// 解绑后：不走 RegisterHotKey（并主动注销旧热键）、逐帧读键态一律返回 false、冲突检测也跳过。
+void ApplyKeyUnbind(int action, const wchar_t* via) {
+    if (action < 0 || action >= kKeyActionCount) return;
+    ps::KeyBinding* bp = GetKeyBindingRef(action);
+    if (!bp) return;
+    *bp = ps::UnboundBinding();
+    SaveUserSettings(g_settings);
+    if (action == 13 || action == 14 || action == 15) RegisterSceneToggleHotkey();   // 场景三键解绑后立刻注销热键
+    g_keyCaptureActive = false;
+    g_keyCaptureAction = -1;
+    g_keyCaptureHeldMods = 0;
+    Logf(L"[settings] key unbound action=%d (%ls) via=%ls", action, KeyActionName(action), via ? via : L"");
+    ShowSettingsToast(std::wstring(KeyActionName(action)) + L" 已解绑：不再占任何键");
+    RebuildSettingsSrv();
 }
 
 void StartKeyCapture(int action) {
@@ -5000,6 +5038,18 @@ void PollKeyCapture() {
     const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     const uint8_t modsNow = static_cast<uint8_t>(
         (ctrl ? ps::kBindingModCtrl : 0) | (alt ? ps::kBindingModAlt : 0) | (shift ? ps::kBindingModShift : 0));
+
+    // 录制时按 Backspace / Delete = 直接解绑（和点「解绑」同一个入口，不用先取消再点按钮）
+    for (int vk : {VK_BACK, VK_DELETE}) {
+        const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        const bool edge = down && !g_keyCapturePrev[vk];
+        g_keyCapturePrev[vk] = down;
+        if (edge) {
+            const int act = g_keyCaptureAction;
+            ApplyKeyUnbind(act, vk == VK_BACK ? L"backspace" : L"delete");
+            return;
+        }
+    }
 
     // 扫描主键按下边沿（修饰键/鼠标/系统键已过滤；ESC 仅在带修饰键时作为组合键主键）
     int newVk = 0;
@@ -5081,6 +5131,10 @@ void ApplySettingsAction(int id) {
     }
     if (id >= kSetKeyBase && id < kSetKeyBase + kKeyActionCount) {
         StartKeyCapture(id - kSetKeyBase);
+        return;
+    }
+    if (id >= kSetUnbindBase && id < kSetUnbindBase + kKeyActionCount) {
+        ApplyKeyUnbind(id - kSetUnbindBase, L"button");
         return;
     }
     switch (id) {
