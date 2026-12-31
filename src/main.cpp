@@ -4490,7 +4490,7 @@ const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
         L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
         L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话", L"接管场景（光标交给 PaperSpace）",
-        L"回到场景（只进不退）", L"重新加载场景窗口"};
+        L"回到场景（只进不退）", L"加载场景新窗口"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -4785,7 +4785,7 @@ void RebuildSettingsSrv() {
             {L"唤出模型对话", L"打开场景内对话框，给模型下目标或说 stop；默认 F9"},
             {L"接管场景（来回切）", L"进墙 / 回桌面，来回切"},
             {L"回到场景（只进不退）", L"从桌面一键进 3D 场景，只进不退"},
-            {L"重新加载场景窗口", L"只补没上墙的窗口，不动已摆好的"},
+            {L"加载场景新窗口", L"把没上墙的窗口补成卡；已摆好的不动"},
         };
         // 只露出真正会用到的键位：射线指针专用的（退出当前模式/锁光标/切视角/模型对话）不再占位。
         // 顺序 = 界面上的阅读顺序；这里存的是 action 下标，绑定仍走 GetKeyBindingRef。
@@ -5710,7 +5710,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (forceReload) {
                 Logf(L"[scene] reload done: cards=%zu added=%zu (existing positions untouched)",
                      g_scene.Cards().size(), addedCards);
-                SayBubble(L"重新加载完成：场景共 " + std::to_wstring(g_scene.Cards().size()) + L" 张卡，本次新补 " +
+                SayBubble(L"新窗口已加载：场景共 " + std::to_wstring(g_scene.Cards().size()) + L" 张卡，本次新补 " +
                               std::to_wstring(addedCards) + L" 张（已摆好的位置没动）",
                           3600);
             }
