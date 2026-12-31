@@ -60,6 +60,7 @@ constexpr wchar_t kClassName[]  = L"PaperSpaceShell";
 constexpr UINT    kHotkeyToggle = 1;   // Ctrl+Alt+Space（接管/交还，双向）
 constexpr UINT    kHotkeyEnterScene = 2;   // 回到场景（单向：只进不退）
 constexpr UINT    kHotkeyReloadScene = 3;  // 重新加载场景窗口（只补未上墙的窗口）
+constexpr UINT    kHotkeyHideWall = 4;     // 收起墙（回裸桌面）/放回来
 constexpr UINT    kMsgShowShell = WM_APP + 1;   // 第二次启动 exe 时通知已在跑的实例把 3D 壳叫回来
 
 constexpr float kDeg            = 3.14159265358979f / 180.0f;
@@ -111,6 +112,10 @@ bool           g_reloadSceneKey = false;   // 「重新加载场景窗口」按�
 // 绑成单键时注册不上，退回逐帧读键态。这两个标记记录注册结果。
 bool           g_hotEnterSceneOk = false;
 bool           g_hotReloadSceneOk = false;
+bool           g_hotHideWallOk = false;
+// 「收起墙」手动状态：在出生桌面上也想看裸桌面时按一下收起、再按放回。
+// 与自动守卫互相独立：自动只在"离开出生桌面"时收，这个键在哪儿按都生效。
+bool           g_manualHideWall = false;
 bool           g_toggleView = false;
 bool           g_firstPerson = false;   // false = 第三人称（默认）
 bool           g_selfTest = false;      // --entity-selftest：固定初始相机/忽略输入，用于自动截图验收实体
@@ -122,6 +127,17 @@ int            g_processExitCode = 0;      // 非 0 = 要求“退出并重建�
 constexpr int  kDeskShellLostExit = 3;
 int            g_wheelAccum = 0;
 bool           g_appActive = false;      // 已把某个真实窗口叫到前台，正在用原版鼠标操作它
+
+// 虚拟桌面归属：壳是 WS_EX_TOOLWINDOW 浮窗，天生"不属于任何虚拟桌面"，
+// 系统不会在切桌面时 cloak 它 → 墙在所有桌面都可见、像切不出去。
+// 所以启动时给壳钉一次"出生桌面"，之后固定不动（不再跟随）。
+GUID           g_birthDesktop{};
+bool           g_birthDesktopPinned = false;
+int            g_birthDesktopTries = 0;
+// 用户切到了别的虚拟桌面：壳（tool window）无法被系统 cloak，只能自己收起来。
+// 这时一切"显示壳"的路径都要拒掉，否则热键/托盘会把墙又拉到别人的桌面上。
+bool           g_offBirthDesktop = false;
+bool           g_shellWantShown = true;   // 离开出生桌面时壳原本是否可见，回来时按原样恢复
 bool           g_prevEscInApp = false;
 bool           g_prevEscDesktop = false; // 桌面逻辑状态下 ESC 边沿（再按一次才退出程序）
 ULONGLONG      g_suppressAltUntil = 0;   // BringShellFront 轻敲 Alt / 热键后 250ms 内屏蔽 Ctrl、Alt
@@ -2141,11 +2157,12 @@ bool RegisterOneHotkey(UINT id, const ps::KeyBinding& k, const wchar_t* tag, con
 }
 
 bool RegisterSceneToggleHotkey() {
-    // 三颗键一起按当前键位重注册：接管/交还（双向）、回到场景（单向）、重新加载场景窗口。
+    // 四颗键一起按当前键位重注册：接管/交还（双向）、回到场景（单向）、重新加载场景窗口、收起墙。
     // 改绑任意一颗后都走这里，免得只重注册了一颗、另一颗还挂在旧组合上。
     const bool ok = RegisterOneHotkey(kHotkeyToggle, g_settings.sceneToggleKey, L"sceneToggle", L"接管/交还");
     g_hotEnterSceneOk = RegisterOneHotkey(kHotkeyEnterScene, g_settings.enterSceneKey, L"enterScene", L"回到场景");
     g_hotReloadSceneOk = RegisterOneHotkey(kHotkeyReloadScene, g_settings.reloadSceneKey, L"reloadScene", L"重新加载窗口");
+    g_hotHideWallOk = RegisterOneHotkey(kHotkeyHideWall, g_settings.hideWallKey, L"hideWall", L"收起墙");
     return ok;
 }
 
@@ -2284,6 +2301,12 @@ void AutoTileBrowsersIfEnabled(const wchar_t* why) {
 }
 
 void ToggleShell() {
+    // 用户正在别的虚拟桌面上：壳已经被收起来了，任何"显示墙"的请求都要拒掉，
+    // 否则热键/托盘会把墙又拉到别人的桌面上（那正是"切不出去"的老症状）。
+    if (g_offBirthDesktop && !g_shellShown) {
+        Logf(L"[vdesk] ignore show request (toggle): user is on another virtual desktop");
+        return;
+    }
     // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
     // 壳一隐藏就变成用户看到的“浮窗”。
     if (g_mode == InputMode::RayPointer) ExitRayPointer();
@@ -2294,6 +2317,7 @@ void ToggleShell() {
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
     if (g_shellShown) {
+        g_manualHideWall = false;   // 用户主动把墙叫回来 → 不再算"手动收起"
         g_appActive = false;
         g_prevEscInApp = false;
         BringShellFront();
@@ -2339,6 +2363,28 @@ void EnterDesktopLogic(const wchar_t* why) {
         Logf(L"[exit] keep_in_tray=0 -> quit PaperSpace after restoring desktop windows");
         g_running = false;
     }
+}
+
+// 「收起墙（回裸桌面）」：把 3D 墙整个收掉露出真实桌面，再按一次放回来。
+// 多虚拟桌面的自动收墙走主循环守卫；这个键管"我就在出生桌面、现在想看裸桌面"。
+// --desk / --wallpaper 没有独立壳（墙就是桌面层），按键无意义，直接提示。
+void ToggleHideWall() {
+    if (g_deskMode || g_wallpaperMode) {
+        SayBubble(L"墙纸层模式没有可收起的壳：墙就是桌面本身", 2600);
+        Logf(L"[vdesk] hideWall ignored: deskMode=%d wallpaper=%d", g_deskMode ? 1 : 0, g_wallpaperMode ? 1 : 0);
+        return;
+    }
+    if (g_manualHideWall) {
+        g_manualHideWall = false;
+        Logf(L"[vdesk] hideWall key -> show again (offBirthDesktop=%d shellShown=%d)", g_offBirthDesktop ? 1 : 0,
+             g_shellShown ? 1 : 0);
+        if (!g_offBirthDesktop && !g_shellShown) ToggleShell();
+        return;
+    }
+    g_manualHideWall = true;
+    g_shellWantShown = false;   // 手动收起 → 之后从别的桌面切回来也不再自动弹墙，直到用户按一次放回来
+    Logf(L"[vdesk] hideWall key -> hide shell (was shown=%d)", g_shellShown ? 1 : 0);
+    if (g_shellShown) EnterDesktopLogic(L"hide_wall_key");
 }
 
 // 激活真实窗口：Release 光标（剪切解除、系统鼠标恢复显示）→ SetForegroundWindow(目标)
@@ -2431,6 +2477,12 @@ void ReturnTo3DFromActivatedWindow() {
 // 覆盖三种"人还在外面"的状态：①3D 壳被隐藏（桌面逻辑）②桌面墙没接管 ③正在用某扇真实窗口（--desk 揭开态）。
 void EnterSceneFromDesktop(const wchar_t* why) {
     if (g_selfTest || g_mode == InputMode::Settings) return;   // 设置页有自己的「返回 3D 场景」按钮
+    // 用户人在别的虚拟桌面上：这里同样不能把墙叫出来（壳已经收起、热键仍全局有效）。
+    if (g_offBirthDesktop && !g_shellShown && !g_deskMode) {
+        Logf(L"[vdesk] ignore show request (enterScene %ls): user is on another virtual desktop",
+             why ? why : L"");
+        return;
+    }
     if (g_mode == InputMode::RayPointer) ExitRayPointer();
     else if (g_mode == InputMode::CardPointer) ExitPointerMode();
 
@@ -2992,6 +3044,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EnterSceneFromDesktop(L"hotkey");
         } else if (wp == kHotkeyReloadScene) {
             RequestSceneReload(L"hotkey");
+        } else if (wp == kHotkeyHideWall) {
+            ToggleHideWall();
         }
         return 0;
     case WM_INPUT: {
@@ -4577,10 +4631,10 @@ enum : int {
     kSetResetLayout = 40, kSetFixWindows = 41, kSetResetDefaults = 42, kSetResetKeys = 43,
     kSetAutoTile = 44, kSetTileNow = 45, kSetOnlyCurrentDesk = 46,
     kSetBackScene = 50, kSetGoDesktop = 51, kSetQuitApp = 52,
-    kSetKeyBase = 60,   // 60..75 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角/模型对话/接管场景/回场景/重载窗口 改绑
-    kSetUnbindBase = 80,   // 80..95 = 同一批动作的「解绑」（点一下就不再占任何键）
+    kSetKeyBase = 60,   // 60..76 = 前/后/左/右/上/下/退出/截图/限窗/进入窗口/重置布局/切换视角/模型对话/接管场景/回场景/重载窗口/收起墙 改绑
+    kSetUnbindBase = 80,   // 80..96 = 同一批动作的「解绑」（点一下就不再占任何键）
 };
-constexpr int kKeyActionCount = 16;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景 + 14 回到场景（单向）+ 15 重新加载场景窗口
+constexpr int kKeyActionCount = 17;   // 0..5 六方向 + 6 退出当前模式 + 7 截图 + 8 光标限窗 + 9 进入窗口 + 10 重置布局 + 11 切换视角 + 12 唤出模型对话 + 13 接管场景 + 14 回到场景（单向）+ 15 重新加载场景窗口 + 16 收起墙（回裸桌面）
 
 struct SetTabInfo { const wchar_t* title; const wchar_t* sub; const wchar_t* desc; };
 constexpr SetTabInfo kSetTabs[5] = {
@@ -4609,7 +4663,7 @@ const wchar_t* KeyActionName(int action) {
     static const wchar_t* kNames[kKeyActionCount] = {
         L"前进", L"后退", L"左移", L"右移", L"上升", L"下降", L"退出当前模式", L"截图", L"锁定光标在窗口",
         L"进入窗口操作", L"重置卡片布局", L"切换第一/第三人称", L"唤出模型对话", L"接管场景（光标交给 PaperSpace）",
-        L"回到场景（只进不退）", L"加载场景新窗口"};
+        L"回到场景（只进不退）", L"加载场景新窗口", L"收起墙（回裸桌面）"};
     return (action >= 0 && action < kKeyActionCount) ? kNames[action] : L"按键";
 }
 
@@ -4631,6 +4685,7 @@ ps::KeyBinding* GetKeyBindingRef(int action) {
     case 13: return &g_settings.sceneToggleKey;
     case 14: return &g_settings.enterSceneKey;
     case 15: return &g_settings.reloadSceneKey;
+    case 16: return &g_settings.hideWallKey;
     default: return nullptr;
     }
 }
@@ -4905,14 +4960,15 @@ void RebuildSettingsSrv() {
             {L"接管场景（来回切）", L"进墙 / 回桌面，来回切"},
             {L"回到场景（只进不退）", L"从桌面一键进 3D 场景，只进不退"},
             {L"加载场景新窗口", L"把没上墙的窗口补成卡；已摆好的不动"},
+            {L"收起墙（回裸桌面）", L"把墙收掉直接露出真实桌面，再按一次放回来；默认 Ctrl+Alt+4"},
         };
         // 只露出真正会用到的键位：射线指针专用的（退出当前模式/锁光标/切视角/模型对话）不再占位。
         // 顺序 = 界面上的阅读顺序；这里存的是 action 下标，绑定仍走 GetKeyBindingRef。
-        const int shown[] = {14, 15, 13, 0, 1, 2, 3, 4, 5, 9, 10, 7};
+        const int shown[] = {14, 15, 13, 16, 0, 1, 2, 3, 4, 5, 9, 10, 7};
         constexpr int kShownCount = static_cast<int>(sizeof(shown) / sizeof(shown[0]));
         constexpr int kCols = 2, kRowsPerCol = (kShownCount + kCols - 1) / kCols;
         const int kColGap = 16, kColW = (rowW - kColGap) / 2;
-        const int kY0 = 252, kRowStep = 86, kRowH = 76;
+        const int kY0 = 250, kRowStep = 76, kRowH = 70;   // 13 项 = 7 行：避开副标题(<=250)、底部让出 800 起的按钮区
         for (int i = 0; i < kShownCount; ++i) {
             const int act = shown[i];
             const int col = i / kRowsPerCol, rowIdx = i % kRowsPerCol;
@@ -4932,7 +4988,7 @@ void RebuildSettingsSrv() {
             const bool unbound = bind && ps::IsUnbound(*bind);
             drawText(rows[act].t, x + 16, y + 6, dw, 24, 17, FW_SEMIBOLD, cText,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            drawText(rows[act].d, x + 16, y + 32, dw, 38, 12, FW_NORMAL, cMuted,
+            drawText(rows[act].d, x + 16, y + 30, dw, 36, 12, FW_NORMAL, cMuted,
                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
             roundRect(cx, by, cw, bh, 10, rec ? RGB(70, 42, 12) : RGB(13, 21, 34),
                       rec ? RGB(245, 158, 11) : RGB(52, 72, 102));
@@ -5111,7 +5167,7 @@ void ApplyKeyUnbind(int action, const wchar_t* via) {
     if (!bp) return;
     *bp = ps::UnboundBinding();
     SaveUserSettings(g_settings);
-    if (action == 13 || action == 14 || action == 15) RegisterSceneToggleHotkey();   // 场景三键解绑后立刻注销热键
+    if (action == 13 || action == 14 || action == 15 || action == 16) RegisterSceneToggleHotkey();   // 场景相关键解绑后立刻注销热键
     g_keyCaptureActive = false;
     g_keyCaptureAction = -1;
     g_keyCaptureHeldMods = 0;
@@ -5198,7 +5254,7 @@ void PollKeyCapture() {
         const int action = g_keyCaptureAction;
         *GetKeyBindingRef(action) = nb;
         SaveUserSettings(g_settings);
-        if (action == 13 || action == 14 || action == 15) RegisterSceneToggleHotkey();   // 场景三键改绑后立刻按新组合重注册
+        if (action == 13 || action == 14 || action == 15 || action == 16) RegisterSceneToggleHotkey();   // 场景相关键改绑后立刻按新组合重注册
         Logf(L"[settings] key rebound action=%d (%ls) -> %ls (mods=%u vk=%u)", action, KeyActionName(action),
              ps::FormatBinding(nb).c_str(), static_cast<unsigned>(nb.mods), static_cast<unsigned>(nb.vk));
         g_keyCaptureActive = false;
@@ -5824,7 +5880,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     auto nowTicks = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return static_cast<int64_t>(t.QuadPart); };
     int64_t lastFrame = nowTicks();
     int64_t lastSnapshot = lastFrame;
-    int64_t lastDesktopFollow = lastFrame;
+    int64_t lastBirthPin = lastFrame;
+    int64_t lastDesktopGuard = lastFrame;
     int64_t lastStats = lastFrame;
     int64_t lastCamLog = lastFrame;
 
@@ -5857,10 +5914,59 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (dt > 0.05f) dt = 0.05f;
         if (dt < 0.0f) dt = 0.0f;
 
-        // 用户切了虚拟桌面 → 把壳搬到新桌面，场景不会"留在旧桌面里看不见"
-        if (now - lastDesktopFollow >= freq.QuadPart * 3 / 2) {
-            lastDesktopFollow = now;
-            if (g_shell) ps::FollowCurrentDesktop(g_shell);
+        // 虚拟桌面：壳既不跟随用户，也不是"处处都在"。
+        // ① 旧做法（每 1.5 s 把壳搬到"当前桌面"）已删——那会让墙跟着用户走，人永远在场景里，
+        //    表现就是"切不出去 / 在场景里反复切"。
+        // ② 光删掉还不够：壳是 WS_EX_TOOLWINDOW 浮窗，天生不属于任何虚拟桌面
+        //    （GetWindowDesktopId 返回 0x8002802B TYPE_E_ELEMENTNOTFOUND），系统不会在切桌面时 cloak 它，
+        //    结果墙在每一张桌面上都看得见。所以启动时给壳钉一次"出生桌面"，之后固定不动。
+        // --wallpaper / --desk 把壳挂在 WorkerW（墙纸层），不参与虚拟桌面语义，跳过。
+        if (!g_birthDesktopPinned && g_shell && !g_wallpaperMode && !g_deskMode &&
+            g_birthDesktopTries < 30 && now - lastBirthPin >= freq.QuadPart) {
+            lastBirthPin = now;
+            g_birthDesktopTries++;
+            GUID cur{};
+            if (ps::GetCurrentDesktopId(&cur)) {
+                g_birthDesktop = cur;
+                g_birthDesktopPinned = ps::PinWindowToDesktop(g_shell, cur);
+                Logf(L"[vdesk] shell birth desktop resolved (try=%d) pinned=%d",
+                     g_birthDesktopTries, g_birthDesktopPinned ? 1 : 0);
+            } else if (g_birthDesktopTries == 1 || g_birthDesktopTries == 30) {
+                Logf(L"[vdesk] cannot resolve birth desktop yet (try=%d) — shell stays desktop-less, "
+                     L"it will be visible on every virtual desktop", g_birthDesktopTries);
+            }
+        }
+
+        // ③ 桌面守卫：每一张"别的虚拟桌面"上都不该看见墙。
+        //    公开 API 无法让 tool window 获得桌面归属（MoveWindowToDesktop 返回 S_OK 但 deskId 仍是
+        //    0x8002802B），系统也不会 cloak 它，所以只能自己判：当前桌面 ≠ 出生桌面 → 收起壳。
+        //    判据是 GetCurrentDesktopId（枚举本桌面上任一可归属窗口反推）；空桌面判不出来时不动，
+        //    宁可多显示一帧也不要在用户桌面上闪一下。
+        //    设置页「窗口与桌面」可关掉自动收（autoHideWallOffBirthDesktop），手动键仍可用。
+        if (g_birthDesktopPinned && g_shell && !g_wallpaperMode && !g_deskMode &&
+            now - lastDesktopGuard >= freq.QuadPart * 3 / 5) {
+            lastDesktopGuard = now;
+            GUID cur{};
+            if (ps::GetCurrentDesktopId(&cur)) {
+                const bool off = memcmp(&cur, &g_birthDesktop, sizeof(GUID)) != 0;
+                if (off != g_offBirthDesktop) {
+                    g_offBirthDesktop = off;
+                    if (off) {
+                        if (!g_settings.autoHideWallOffBirthDesktop) {
+                            Logf(L"[vdesk] user left birth desktop (auto hide disabled -> keep shell)");
+                        } else {
+                            g_shellWantShown = g_shellShown;
+                            Logf(L"[vdesk] user left birth desktop -> hide shell (was shown=%d)",
+                                 g_shellWantShown ? 1 : 0);
+                            if (g_shellShown) EnterDesktopLogic(L"left_birth_desktop");
+                        }
+                    } else {
+                        Logf(L"[vdesk] user back on birth desktop -> restore shell (want=%d)",
+                             g_shellWantShown ? 1 : 0);
+                        if (g_shellWantShown && !g_shellShown && !g_manualHideWall) ToggleShell();
+                    }
+                }
+            }
         }
 
         if (now - lastSnapshot >= freq.QuadPart / 8) {
@@ -5945,7 +6051,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 「回到场景」「重新加载场景窗口」两键的兜底读键：RegisterHotKey 装不上时（绑成单键/组合被别的程序占着）
         // 在这里逐帧读键态，边沿触发。位置在"壳隐藏"分支之前 —— 桌面逻辑下壳是隐藏的，这两颗键照样得能按。
         if (!g_selfTest && !g_chat.open && g_mode != InputMode::RayPointer && g_mode != InputMode::CardPointer) {
-            static bool prevEnterSceneKey = false, prevReloadSceneKey = false;
+            static bool prevEnterSceneKey = false, prevReloadSceneKey = false, prevHideWallKey = false;
             if (!g_hotEnterSceneOk) {
                 const bool now = KeyHeldExactAsync(g_settings.enterSceneKey);
                 if (now && !prevEnterSceneKey) EnterSceneFromDesktop(L"key-poll");
@@ -5955,6 +6061,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 const bool now = KeyHeldExactAsync(g_settings.reloadSceneKey);
                 if (now && !prevReloadSceneKey) RequestSceneReload(L"key-poll");
                 prevReloadSceneKey = now;
+            }
+            if (!g_hotHideWallOk) {
+                const bool now = KeyHeldExactAsync(g_settings.hideWallKey);
+                if (now && !prevHideWallKey) ToggleHideWall();
+                prevHideWallKey = now;
             }
         }
 

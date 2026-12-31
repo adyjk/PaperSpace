@@ -67,6 +67,9 @@ struct UserSettings {
     // 「重新加载场景窗口」：重新枚举一遍桌面窗口，只把场景里还没有的窗口补成卡；
     // 用户已经摆好位置的卡一张都不动、不重排。
     KeyBinding reloadSceneKey{kBindingModCtrl | kBindingModAlt, '2'};      // 默认：Ctrl+Alt+2
+    // 「收起墙（回裸桌面）」：把 3D 墙整个收掉直接露出真实桌面，再按一次放回来。
+    // 多虚拟桌面时切到别的桌面会自动收（见 autoHideWallOffBirthDesktop），这个键管"我就在桌面 1 但想现在看裸桌面"。
+    KeyBinding hideWallKey{kBindingModCtrl | kBindingModAlt, '4'};         // 默认：Ctrl+Alt+4
     // 窗口与桌面
     bool fixStrayTopmostOnDesktop = true;   // 回桌面时清理异常置顶窗口
     // 进墙后自检遮挡：屏幕接近全黑、但壳 backbuffer 有内容 → 判定被外部置顶浮层（NVIDIA Overlay 等）挡住，
@@ -79,6 +82,9 @@ struct UserSettings {
     bool autoTileBrowsers = true;
     // 只抓/只平铺当前虚拟桌面的窗口（其它桌面的窗口用户看不见，抓进来只有冻帧卡）
     bool onlyCurrentDesktop = true;
+    // 多虚拟桌面：切到"别的"桌面时自动把墙收起来（壳是 WS_EX_TOOLWINDOW，系统不会替我们 cloaking，
+    // 不收就会在每张桌面都看得见墙）。关掉后只在按「收起墙」键时收。
+    bool autoHideWallOffBirthDesktop = true;
 
     void ResetDefaults();
 };

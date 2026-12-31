@@ -115,11 +115,15 @@ bool LoadUserSettings(UserSettings& s) {
     if (s.enterSceneKey.vk == 0) s.enterSceneKey = d.enterSceneKey;      // 回场景键必须带主键
     s.reloadSceneKey = ReadBinding(path, L"reload_scene_key", d.reloadSceneKey);
     if (s.reloadSceneKey.vk == 0) s.reloadSceneKey = d.reloadSceneKey;   // 重载键必须带主键
+    s.hideWallKey = ReadBinding(path, L"hide_wall_key", d.hideWallKey);
+    if (s.hideWallKey.vk == 0) s.hideWallKey = d.hideWallKey;            // 收起墙键必须带主键
     s.fixStrayTopmostOnDesktop = ReadInt<int>(path, L"desktop", L"fix_stray_topmost", d.fixStrayTopmostOnDesktop ? 1 : 0) != 0;
     s.suppressOverlay = ReadInt<int>(path, L"desktop", L"suppress_overlay", d.suppressOverlay ? 1 : 0) != 0;
     s.keepInTray = ReadInt<int>(path, L"desktop", L"keep_in_tray", d.keepInTray ? 1 : 0) != 0;
     s.autoTileBrowsers = ReadInt<int>(path, L"desktop", L"tile_browsers", d.autoTileBrowsers ? 1 : 0) != 0;
     s.onlyCurrentDesktop = ReadInt<int>(path, L"desktop", L"only_current_desktop", d.onlyCurrentDesktop ? 1 : 0) != 0;
+    s.autoHideWallOffBirthDesktop =
+        ReadInt<int>(path, L"desktop", L"auto_hide_wall", d.autoHideWallOffBirthDesktop ? 1 : 0) != 0;
     if (s.mouseSensDeg < 0.02f) s.mouseSensDeg = 0.02f;
     if (s.mouseSensDeg > 0.20f) s.mouseSensDeg = 0.20f;
     if (s.moveSpeed < 0.4f) s.moveSpeed = 0.4f;
@@ -174,11 +178,13 @@ bool SaveUserSettings(const UserSettings& s) {
     putBinding(L"scene_toggle_key", s.sceneToggleKey);
     putBinding(L"enter_scene_key", s.enterSceneKey);
     putBinding(L"reload_scene_key", s.reloadSceneKey);
+    putBinding(L"hide_wall_key", s.hideWallKey);
     putInt(L"desktop", L"fix_stray_topmost", s.fixStrayTopmostOnDesktop ? 1 : 0);
     putInt(L"desktop", L"suppress_overlay", s.suppressOverlay ? 1 : 0);
     putInt(L"desktop", L"keep_in_tray", s.keepInTray ? 1 : 0);
     putInt(L"desktop", L"tile_browsers", s.autoTileBrowsers ? 1 : 0);
     putInt(L"desktop", L"only_current_desktop", s.onlyCurrentDesktop ? 1 : 0);
+    putInt(L"desktop", L"auto_hide_wall", s.autoHideWallOffBirthDesktop ? 1 : 0);
     return true;
 }
 

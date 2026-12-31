@@ -225,17 +225,22 @@ bool MoveWindowToThisDesktop(HWND hwnd) {
     return SUCCEEDED(hr);
 }
 
-bool FollowCurrentDesktop(HWND shellHwnd) {
-    if (!shellHwnd) return false;
-    if (IsWindowOnCurrentDesktop(shellHwnd)) return false;
-    GUID cur{};
-    if (!GetCurrentDesktopId(&cur)) return false;
+// 把一个窗口显式钉到指定虚拟桌面（不做"是否已在当前桌面"的前置判断）。
+// 关键用途：PaperSpace 壳是 WS_EX_TOOLWINDOW 浮窗，**它不属于任何虚拟桌面**
+// （GetWindowDesktopId 返回 0x8002802B TYPE_E_ELEMENTNOTFOUND），系统因此不会在切桌面时 cloak 它
+// ——表现出来就是"墙在任何一张桌面上都看得见、按 Win+Ctrl+←/→ 像没切"。
+// 归属一次之后，系统才按正常的虚拟桌面语义隐藏/显示它。
+bool PinWindowToDesktop(HWND hwnd, const GUID& desktopId) {
     IVirtualDesktopManagerPS* mgr = VirtualDesktopManager();
-    if (!mgr) return false;
-    const HRESULT hr = mgr->MoveWindowToDesktop(shellHwnd, cur);
-    Logf(L"[vdesk] shell follows user to current desktop hr=0x%08X", static_cast<unsigned>(hr));
+    if (!mgr || !hwnd) return false;
+    const HRESULT hr = mgr->MoveWindowToDesktop(hwnd, desktopId);
+    Logf(L"[vdesk] pin hwnd=%p to desktop %08X hr=0x%08X", hwnd, desktopId.Data1, static_cast<unsigned>(hr));
     return SUCCEEDED(hr);
 }
+
+// 注：曾经的 FollowCurrentDesktop（每 1.5 s 把壳搬到自己所在的"当前虚拟桌面"）已删除。
+// 那等于宣称"壳不属于任何一张桌面"：用户按 Win+Ctrl+←/→ 切桌面时墙跟着走，人永远在场景里，
+// 表现为"切不出去 / 在场景里反复切"。窗口本来就跟归属桌面一起隐藏，壳不需要也不应该自己搬家。
 
 TileReport TileBrowserWindows(HWND shellHwnd, bool collectAcrossDesktops) {
     TileReport rep;

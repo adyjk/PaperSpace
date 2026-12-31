@@ -21,9 +21,13 @@ bool IsWindowOnCurrentDesktop(HWND hwnd);
 // 已在本桌面时直接返回 true，不做任何移动。
 bool MoveWindowToThisDesktop(HWND hwnd);
 
-// 让 PaperSpace 壳跟随用户当前所在的虚拟桌面（切桌面后场景不会"消失"在旧桌面）。
-// 已经在本桌面时返回 false（无需动作）。
-bool FollowCurrentDesktop(HWND shellHwnd);
+// 把窗口显式钉到指定虚拟桌面（不判断"是否已在当前桌面"）。
+// 用于给 WS_EX_TOOLWINDOW 的壳补一个桌面归属：这类浮窗不属于任何虚拟桌面，
+// 系统不会在切桌面时 cloak 它，于是"墙在任何桌面都可见"。
+bool PinWindowToDesktop(HWND hwnd, const GUID& desktopId);
+
+// （已删除）FollowCurrentDesktop：壳不再跟随用户切虚拟桌面。
+// 窗口属于哪张桌面就跟哪张桌面一起隐藏；壳跟着搬会让用户永远看见墙、切不出去。
 
 // 取「当前虚拟桌面」的 GUID（用桌面上的任意一个窗口反推）。失败返回 false。
 bool GetCurrentDesktopId(GUID* out);
@@ -52,6 +56,10 @@ struct TileReport {
 //
 // 只动浏览器进程的窗口；其它应用一律不碰。跨进程调用全部走 async 变体
 // （SWP_ASYNCWINDOWPOS + ShowWindowAsync），避免像 12-29 AppHangXProcB1 那样把主线程挂死。
-TileReport TileBrowserWindows(HWND shellHwnd, bool collectAcrossDesktops = true);
+//
+// collectAcrossDesktops 现默认 false：把别的虚拟桌面上的窗口搬过来这件事在公开 API 上走不通
+// （MoveWindowToDesktop 对本进程外 hwnd 一律 0x80070005 E_ACCESSDENIED，日志里刷了几百行）。
+// 跨桌面窗口保持 otherDesktop 标记 + CapturePool 的 GDI 静态定格卡，不再尝试搬移。
+TileReport TileBrowserWindows(HWND shellHwnd, bool collectAcrossDesktops = false);
 
 }  // namespace ps
