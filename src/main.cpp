@@ -2300,12 +2300,60 @@ void AutoTileBrowsersIfEnabled(const wchar_t* why) {
     Logf(L"[tile] auto(%ls) -> %ls", why ? why : L"", r.message.c_str());
 }
 
+// 敲一次系统级 Win+Ctrl+←/→（虚拟桌面左右切换）。keybd_event 必须成对发 KEYUP，
+// 否则修饰键会卡在按下状态（之后整台机器的输入都会带 Win/Ctrl）。
+static void TapWinCtrlArrow(bool left) {
+    const BYTE vk = (BYTE)(left ? VK_LEFT : VK_RIGHT);
+    // 修饰键必须比方向键早一点点按下：一古脑发完，系统收到方向键时还认为没按住 Win+Ctrl，
+    // 于是被当成普通左/右箭头（实测：不加延时 5 次全失败）。
+    keybd_event((BYTE)VK_LWIN, 0, 0, 0);
+    Sleep(30);
+    keybd_event((BYTE)VK_CONTROL, 0, 0, 0);
+    Sleep(30);
+    keybd_event(vk, 0, 0, 0);
+    Sleep(40);
+    keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+    Sleep(30);
+    keybd_event((BYTE)VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+    Sleep(20);
+    keybd_event((BYTE)VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+}
+
+// 把用户送回墙所在的虚拟桌面（壳是 WS_EX_TOOLWINDOW、不属于任何桌面，只在这儿可见）。
+// 只走公开行为：模拟系统快捷键 Win+Ctrl+←/→，逐张试到回到出生桌面为止（最多 5 步）。
+// 不用未公开的 IVirtualDesktopManagerInternal::SwitchDesktop —— 那玩意儿每次 Windows 更新都可能变。
+bool ReturnToBirthDesktop(const wchar_t* why) {
+    if (!g_birthDesktopPinned) {
+        Logf(L"[vdesk] return_birth(%ls): birth desktop unknown, cannot switch", why ? why : L"");
+        return false;
+    }
+    GUID cur{};
+    if (!ps::GetCurrentDesktopId(&cur)) {
+        Logf(L"[vdesk] return_birth(%ls): cannot read current desktop id", why ? why : L"");
+        return false;
+    }
+    if (memcmp(&cur, &g_birthDesktop, sizeof(GUID)) == 0) return true;
+    for (int i = 0; i < 5; ++i) {
+        TapWinCtrlArrow(i < 3);   // 先往左试三步，再往右兜
+        Sleep(180);
+        if (ps::GetCurrentDesktopId(&cur) && memcmp(&cur, &g_birthDesktop, sizeof(GUID)) == 0) {
+            g_offBirthDesktop = false;
+            Logf(L"[vdesk] return_birth(%ls) -> back on birth desktop after %d step(s)", why ? why : L"", i + 1);
+            return true;
+        }
+    }
+    Logf(L"[vdesk] return_birth(%ls): still not on birth desktop after 5 steps", why ? why : L"");
+    return false;
+}
+
 void ToggleShell() {
-    // 用户正在别的虚拟桌面上：壳已经被收起来了，任何"显示墙"的请求都要拒掉，
-    // 否则热键/托盘会把墙又拉到别人的桌面上（那正是"切不出去"的老症状）。
+    // 用户正在别的虚拟桌面上：壳已经被收起来了。这里不再像旧版那样静默拒绝（按了等于没反应），
+    // 而是先把用户送回墙所在的桌面，再照常把墙亮起来。
     if (g_offBirthDesktop && !g_shellShown) {
-        Logf(L"[vdesk] ignore show request (toggle): user is on another virtual desktop");
-        return;
+        if (!ReturnToBirthDesktop(L"toggle_show")) {
+            SayBubble(L"墙在桌面 1：按 Win+Ctrl+← 切回去就有了", 2600);
+            return;
+        }
     }
     // 任何隐藏/切桌面路径都必须先完整退出射线模式：否则目标窗口会留在置顶层/空白光标不恢复，
     // 壳一隐藏就变成用户看到的“浮窗”。
@@ -2378,7 +2426,7 @@ void ToggleHideWall() {
         g_manualHideWall = false;
         Logf(L"[vdesk] hideWall key -> show again (offBirthDesktop=%d shellShown=%d)", g_offBirthDesktop ? 1 : 0,
              g_shellShown ? 1 : 0);
-        if (!g_offBirthDesktop && !g_shellShown) ToggleShell();
+        if (!g_shellShown) ToggleShell();   // 在别的桌面上时会先切回出生桌面再亮墙
         return;
     }
     g_manualHideWall = true;
@@ -2479,9 +2527,14 @@ void EnterSceneFromDesktop(const wchar_t* why) {
     if (g_selfTest || g_mode == InputMode::Settings) return;   // 设置页有自己的「返回 3D 场景」按钮
     // 用户人在别的虚拟桌面上：这里同样不能把墙叫出来（壳已经收起、热键仍全局有效）。
     if (g_offBirthDesktop && !g_shellShown && !g_deskMode) {
-        Logf(L"[vdesk] ignore show request (enterScene %ls): user is on another virtual desktop",
+        Logf(L"[vdesk] enterScene(%ls) on another desktop -> switching back to birth desktop",
              why ? why : L"");
-        return;
+        if (!ReturnToBirthDesktop(why)) {
+            SayBubble(L"墙在桌面 1：按 Win+Ctrl+← 切回去就有了", 2600);
+            return;
+        }
+        // 桌面切换是异步的：给系统一点时间把视图切完再亮壳，避免闪在旧桌面上。
+        Sleep(120);
     }
     if (g_mode == InputMode::RayPointer) ExitRayPointer();
     else if (g_mode == InputMode::CardPointer) ExitPointerMode();
