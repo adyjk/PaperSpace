@@ -2332,17 +2332,34 @@ bool ReturnToBirthDesktop(const wchar_t* why) {
         Logf(L"[vdesk] return_birth(%ls): cannot read current desktop id", why ? why : L"");
         return false;
     }
-    if (memcmp(&cur, &g_birthDesktop, sizeof(GUID)) == 0) return true;
-    for (int i = 0; i < 5; ++i) {
-        TapWinCtrlArrow(i < 3);   // 先往左试三步，再往右兜
-        Sleep(180);
-        if (ps::GetCurrentDesktopId(&cur) && memcmp(&cur, &g_birthDesktop, sizeof(GUID)) == 0) {
-            g_offBirthDesktop = false;
-            Logf(L"[vdesk] return_birth(%ls) -> back on birth desktop after %d step(s)", why ? why : L"", i + 1);
-            return true;
+    if (memcmp(&cur, &g_birthDesktop, sizeof(GUID)) == 0) {
+        g_offBirthDesktop = false;   // 本来就在出生桌面：顺手把"离开"标志清干净
+        return true;
+    }
+    // 有界双向扫描：先往上次成功过的方向找（最多 6 步），再反方向兜（最多 6 步）。
+    // 出生桌面在右侧（用户从别处切到墙的右边）时，老的"先左 3 后右 2"会走空。
+    static int lastGoodDir = -1;   // -1 向左，+1 向右
+    int steps = 0;
+    GUID last{};
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool left = (pass == 0) ? (lastGoodDir < 0) : (lastGoodDir > 0);
+        for (int i = 0; i < 6; ++i) {
+            TapWinCtrlArrow(left);
+            Sleep(180);
+            ++steps;
+            GUID got{};
+            if (!ps::GetCurrentDesktopId(&got)) continue;   // 读不出来不算走错，继续试
+            last = got;
+            if (memcmp(&got, &g_birthDesktop, sizeof(GUID)) == 0) {
+                g_offBirthDesktop = false;
+                lastGoodDir = left ? -1 : 1;
+                Logf(L"[vdesk] return_birth(%ls) -> back on birth desktop after %d step(s)", why ? why : L"", steps);
+                return true;
+            }
         }
     }
-    Logf(L"[vdesk] return_birth(%ls): still not on birth desktop after 5 steps", why ? why : L"");
+    Logf(L"[vdesk] return_birth(%ls): still not on birth desktop after %d steps (birth=%08X cur=%08X)",
+         why ? why : L"", steps, g_birthDesktop.Data1, last.Data1);
     return false;
 }
 
@@ -2422,11 +2439,16 @@ void ToggleHideWall() {
         Logf(L"[vdesk] hideWall ignored: deskMode=%d wallpaper=%d", g_deskMode ? 1 : 0, g_wallpaperMode ? 1 : 0);
         return;
     }
-    if (g_manualHideWall) {
+    // 判据用"墙此刻到底看不看得见"（g_shellShown），不能只看 g_manualHideWall 猜：
+    // 用户在别的虚拟桌面/点了真窗口时，壳早被守卫收起来了，此时按这个键应当等价于"把墙叫回来"
+    // （ToggleShell 会先切回出生桌面）。老写法只把 g_manualHideWall 置真、屏幕毫无变化，
+    // 用户感知就是"按了没反应"。
+    if (!g_shellShown) {
         g_manualHideWall = false;
-        Logf(L"[vdesk] hideWall key -> show again (offBirthDesktop=%d shellShown=%d)", g_offBirthDesktop ? 1 : 0,
-             g_shellShown ? 1 : 0);
-        if (!g_shellShown) ToggleShell();   // 在别的桌面上时会先切回出生桌面再亮墙
+        g_shellWantShown = true;
+        Logf(L"[vdesk] hideWall key -> wall not visible, bring it back (offBirthDesktop=%d shown=%d)",
+             g_offBirthDesktop ? 1 : 0, g_shellShown ? 1 : 0);
+        ToggleShell();
         return;
     }
     g_manualHideWall = true;
@@ -2502,6 +2524,15 @@ void ActivateWindow(HWND hwnd) {
 // 在真实窗口里按了 ESC：从“真实窗口操作”返回 3D 壳（选4 路径）。
 // 回到 3D 后，再按 ESC 才按原规则进入桌面逻辑/退出程序。
 void ReturnTo3DFromActivatedWindow() {
+    // 被激活的窗口可能在别的虚拟桌面（用户点的是跨桌面卡片）：在那张桌面上直接亮壳，
+    // 墙就会"闪一下又被守卫收走"（表现：按 ESC 回场景没效果/在场景反复切）。
+    // 先切回出生桌面再亮壳；切不回来就把原因说清楚，人留在原窗口。
+    if (g_offBirthDesktop && !g_deskMode && !g_wallpaperMode) {
+        if (!ReturnToBirthDesktop(L"esc_from_active")) {
+            SayBubble(L"墙在桌面 1：按 Win+Ctrl+← 切回去，再按 ESC 回场景", 3000);
+            return;
+        }
+    }
     g_appActive = false;
     g_mode = InputMode::Scene;
     g_ptrDragHwnd = nullptr;
@@ -6008,7 +6039,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         if (!g_settings.autoHideWallOffBirthDesktop) {
                             Logf(L"[vdesk] user left birth desktop (auto hide disabled -> keep shell)");
                         } else {
-                            g_shellWantShown = g_shellShown;
+                            // 壳也可能是"点了卡、激活真窗口"时藏起来的（g_appActive）：那种情况下用户
+                            // 只是去操作了一下窗口，切回出生桌面时墙应当自己回来。手动收起（hideWall 键）不算。
+                            g_shellWantShown = g_shellShown || (g_appActive && !g_manualHideWall);
                             Logf(L"[vdesk] user left birth desktop -> hide shell (was shown=%d)",
                                  g_shellWantShown ? 1 : 0);
                             if (g_shellShown) EnterDesktopLogic(L"left_birth_desktop");

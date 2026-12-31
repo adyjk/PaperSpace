@@ -201,6 +201,14 @@ bool GetCurrentDesktopId(GUID* out) {
             if (FAILED(c.mgr->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent)) || !onCurrent) return TRUE;
             GUID g{};
             if (FAILED(c.mgr->GetWindowDesktopId(hwnd, &g))) return TRUE;
+            // 有一类窗口会同时给出「IsWindowOnCurrentVirtualDesktop=TRUE」和「桌面 GUID=全零」：
+            // WinUI 的弹窗宿主（记事本的 Microsoft.UI.Content.PopupWindowSiteBridge）就是这种
+            // “不属于任何虚拟桌面”的窗口。它们通常排在 EnumWindows 的 Z 序顶端，一旦被拿来当判据，
+            // 当前桌面就会被误读成 00000000 —— 守卫于是认为“用户离开了出生桌面”，
+            // 连在出生桌面上都把墙收掉（表现：墙亮一下就没、按回场景键像没用、在场景里反复切）。
+            // 判据必须只认“真正归属某张桌面”的窗口，全零 GUID 一律跳过。
+            const GUID kNoDesktop{};
+            if (IsEqualGUID(g, kNoDesktop)) return TRUE;
             c.guid = g;
             c.found = true;
             return FALSE;
