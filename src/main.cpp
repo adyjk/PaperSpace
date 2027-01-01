@@ -215,6 +215,27 @@ bool               g_prevScreenshotKey = false; // 场景模式截图键边沿�
 HHOOK              g_rayKbHook = nullptr;
 HHOOK              g_rayMouseHook = nullptr;   // 低级鼠标钩子：虚拟光标在空白区时吞掉点击，避免误点到上一个目标窗口
 std::atomic<bool>  g_rayOnCard{false};         // 当前虚拟光标是否落在某个可抓帧卡片上（真实点击应送达）
+// ---------------- 触控串流（touch_mode=1）RayPointer 注入适配 ----------------
+// Moonlight/Sunshine 用 SendInput 注入相对鼠标位移，不保证进 WM_INPUT（RawInput）。
+// 这里在已有的 WH_MOUSE_LL 钩子里取 LLMHF_INJECTED 的 MSLLHOOKSTRUCT.pt 增量，单独累加，
+// 每帧与 RawInput 的物理位移合并。物理鼠标/本程序 SetCursorPos 产生的移动不是注入事件，
+// 只更新基线 pt、不产生增量，因此不会形成“钉光标 → 又当成触摸位移”的反馈环。
+std::atomic<long>  g_touchDx{0};
+std::atomic<long>  g_touchDy{0};
+std::atomic<uint32_t> g_touchInjectedEvents{0};  // 注入鼠标事件总数（诊断）
+std::atomic<uint32_t> g_touchHookCalls{0};       // 低级鼠标钩子 HC_ACTION 调用总数（诊断）
+std::atomic<uint32_t> g_touchInjectedLmbDowns{0};
+std::atomic<uint32_t> g_touchInjectedLmbUps{0};
+long               g_touchBaseX = 0, g_touchBaseY = 0;   // 上次“已知光标位置”（钩子与帧循环同一线程）
+bool               g_touchBaseValid = false;
+bool               g_touchSwallowLmbUp = false;   // 空白注入左键触发了退出：配对吞掉这次 up
+ULONGLONG          g_touchMoveLogTick = 0;        // [touch] 注入移动日志限频
+long               g_touchMoveLogAccDx = 0, g_touchMoveLogAccDy = 0;
+int                g_touchMoveLogCount = 0;
+ULONGLONG          g_touchSourceLogTick = 0;      // 每帧位移来源日志限频
+int                g_touchSourceLogSkipped = 0;
+uint32_t           g_prevTouchInjLmbDowns = 0;
+uint32_t           g_prevTouchInjLmbUps = 0;
 bool               g_rayBlanked = false;       // 已用 SetSystemCursor 把系统光标全局换空白
 bool               g_rayHasHit = false;        // 上一帧射线是否落在目标卡片上
 HWND               g_rayLastFg = nullptr;      // 本帧之前记录的射线模式前台窗口（每次进入/退出重置，避免残留导致壳不再置顶）
@@ -2875,18 +2896,279 @@ LRESULT CALLBACK RayKeyboardProc(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(g_rayKbHook, code, wp, lp);
 }
 
+// 射线模式会话开始/结束时清空触摸位移状态（RawInput 的 g_rawDx/g_rawDy 另行清零）。
+void TouchResetRayState() {
+    g_touchDx.store(0);
+    g_touchDy.store(0);
+    g_touchInjectedEvents.store(0);
+    g_touchHookCalls.store(0);
+    g_touchInjectedLmbDowns.store(0);
+    g_touchInjectedLmbUps.store(0);
+    g_touchBaseX = g_touchBaseY = 0;
+    g_touchBaseValid = false;
+    g_touchSwallowLmbUp = false;
+    g_touchMoveLogTick = 0;
+    g_touchMoveLogAccDx = g_touchMoveLogAccDy = 0;
+    g_touchMoveLogCount = 0;
+    g_touchSourceLogTick = 0;
+    g_touchSourceLogSkipped = 0;
+    g_prevTouchInjLmbDowns = 0;
+    g_prevTouchInjLmbUps = 0;
+}
+
+// 程序自己把系统光标钉到目标位置后调用：以实际落点作为下一次注入位移的基线。
+// 这一步是去重的关键：下一帧 SetCursorPos 造成的位置跳变不会被算进注入增量。
+void TouchNotePinnedCursor() {
+    POINT p{};
+    if (GetCursorPos(&p)) {
+        g_touchBaseX = p.x;
+        g_touchBaseY = p.y;
+        g_touchBaseValid = true;
+    }
+}
+
+// 处理一条低级鼠标钩子样本（仅 touch_mode=1 时调用）。返回 true 表示应吞掉该事件。
+// · 非注入事件（真实鼠标、本程序 SetCursorPos、系统）只更新基线，不累加任何位移；真实鼠标仍走 RawInput。
+// · 注入 WM_MOUSEMOVE：增量 = 当前 pt - 上次已知 pt。基线在每次钉光标后以及每个注入事件后更新，
+//   所以钉光标的跳变不会被重复计入，也不会形成反馈环。
+// · 注入左键落在空白（g_rayOnCard==false）：置 g_rayEsc 退出射线；down/up 都吞掉，避免误点上一次钉住的目标窗口。
+// · 其余注入按键/滚轮/移动原样放行，落在钉住的坐标上。
+bool TouchHandleHookEvent(WPARAM wp, const MSLLHOOKSTRUCT* ms) {
+    if (!ms) return false;
+    const DWORD kInjectedMask = LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED;
+    const bool injected = (ms->flags & kInjectedMask) != 0;
+    if (!injected) {
+        g_touchBaseX = ms->pt.x;
+        g_touchBaseY = ms->pt.y;
+        g_touchBaseValid = true;
+        return false;
+    }
+    const long dx = g_touchBaseValid ? static_cast<long>(ms->pt.x) - g_touchBaseX : 0;
+    const long dy = g_touchBaseValid ? static_cast<long>(ms->pt.y) - g_touchBaseY : 0;
+    g_touchInjectedEvents.fetch_add(1);
+    if (wp == WM_MOUSEMOVE) {
+        if (g_touchBaseValid && (dx != 0 || dy != 0)) {
+            g_touchDx.fetch_add(dx);
+            g_touchDy.fetch_add(dy);
+        }
+        g_touchMoveLogAccDx += dx;
+        g_touchMoveLogAccDy += dy;
+        ++g_touchMoveLogCount;
+        const ULONGLONG now = GetTickCount64();
+        if (g_touchMoveLogTick == 0 || now - g_touchMoveLogTick >= 200) {   // 限频：最多约 5 条/秒
+            Logf(L"[touch] injected move flags=0x%lX pt=(%ld,%ld) mouseData=0x%lX d=(%ld,%ld) accum=(%ld,%ld) n=%d baseValid=%d",
+                 ms->flags, ms->pt.x, ms->pt.y, ms->mouseData, dx, dy, g_touchMoveLogAccDx, g_touchMoveLogAccDy,
+                 g_touchMoveLogCount, g_touchBaseValid ? 1 : 0);
+            g_touchMoveLogTick = now;
+            g_touchMoveLogAccDx = 0;
+            g_touchMoveLogAccDy = 0;
+            g_touchMoveLogCount = 0;
+        }
+    } else if (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP || wp == WM_RBUTTONDOWN || wp == WM_RBUTTONUP ||
+               wp == WM_MBUTTONDOWN || wp == WM_MBUTTONUP || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL ||
+               wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP) {
+        if (wp == WM_LBUTTONDOWN) g_touchInjectedLmbDowns.fetch_add(1);
+        if (wp == WM_LBUTTONUP) g_touchInjectedLmbUps.fetch_add(1);
+        Logf(L"[touch] injected button wp=0x%04X flags=0x%lX pt=(%ld,%ld) mouseData=0x%lX onCard=%d",
+             static_cast<unsigned>(wp), ms->flags, ms->pt.x, ms->pt.y, ms->mouseData, g_rayOnCard.load() ? 1 : 0);
+    }
+    g_touchBaseX = ms->pt.x;
+    g_touchBaseY = ms->pt.y;
+    g_touchBaseValid = true;
+
+    if (wp == WM_LBUTTONDOWN) {
+        g_touchSwallowLmbUp = false;
+        if (!g_rayOnCard.load()) {
+            // 手机上点空白墙面 = 退出射线（等价 ESC）。down 和配对的 up 都吞掉：
+            // 此时系统光标仍钉在上一个卡片位置，放行会误点旧目标窗口。
+            g_rayEsc.store(true);
+            g_touchSwallowLmbUp = true;
+            Logf(L"[touch] injected LMB on blank -> exit ray (pt=(%ld,%ld), onCard=0, down+up swallowed)",
+                 ms->pt.x, ms->pt.y);
+            return true;
+        }
+    } else if (wp == WM_LBUTTONUP && g_touchSwallowLmbUp) {
+        g_touchSwallowLmbUp = false;
+        return true;
+    }
+    return false;
+}
+
 LRESULT CALLBACK RayMouseProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && !g_rayOnCard.load()) {
-        switch (wp) {
-        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
-        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
-        case WM_MOUSEWHEEL:  case WM_MOUSEHWHEEL:
-            return 1;   // 虚拟光标没落在卡片上：不把按键/滚轮漏给真实桌面上的旧目标窗口
-        default: break;
+    if (code == HC_ACTION) {
+        if (g_settings.touchMode == 1) {
+            g_touchHookCalls.fetch_add(1);
+            if (lp) {
+                const MSLLHOOKSTRUCT* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+                if (TouchHandleHookEvent(wp, ms)) return 1;
+            }
+        }
+        if (!g_rayOnCard.load()) {
+            switch (wp) {
+            case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL:  case WM_MOUSEHWHEEL:
+                return 1;   // 虚拟光标没落在卡片上：不把按键/滚轮漏给真实桌面上的旧目标窗口
+            default: break;
+            }
         }
     }
     return CallNextHookEx(g_rayMouseHook, code, wp, lp);
+}
+
+// --touch-selftest：不创建壳、不读写用户设置，只安装真实使用的 RayMouseProc（WH_MOUSE_LL），
+// 用 SendInput 注入相对移动，验证：
+//   1) 注入事件带 LLMHF_INJECTED 到达低级鼠标钩子，且增量 = pt 差累加进 g_touchDx/g_touchDy；
+//   2) 模拟逐帧 SetCursorPos“钉光标”（TouchNotePinnedCursor）后，位置跳变不计入触摸增量。
+// 通过返回 0，失败返回 1。结果写入 exe 同目录 paperspace.log（[touch] selftest 前缀），不留下进程/热键。
+int RunTouchSelfTest() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    POINT saved{};
+    GetCursorPos(&saved);
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    const LONG cx = sw / 2, cy = sh / 2;
+    SetLastError(0);
+    const BOOL centerOk = SetCursorPos(cx, cy);
+    const DWORD centerErr = GetLastError();
+    Logf(L"[touch] selftest begin screen=%dx%d center=(%ld,%ld) centerOk=%d err=%lu (inject phase needs an unlocked interactive desktop)",
+         sw, sh, cx, cy, centerOk ? 1 : 0, centerErr);
+    Sleep(30);
+
+    const int savedTouchMode = g_settings.touchMode;
+    g_settings.touchMode = 1;
+    g_rayOnCard.store(true);
+    g_rayEsc.store(false);
+    TouchResetRayState();
+    g_rawDx.store(0);
+    g_rawDy.store(0);
+    TouchNotePinnedCursor();
+
+    g_rayMouseHook = SetWindowsHookExW(WH_MOUSE_LL, RayMouseProc, GetModuleHandleW(nullptr), 0);
+    if (!g_rayMouseHook) {
+        Logf(L"[touch] selftest FAIL hook install err=%lu", GetLastError());
+        g_settings.touchMode = savedTouchMode;
+        g_rayOnCard.store(false);
+        TouchResetRayState();
+        SetCursorPos(saved.x, saved.y);
+        return 1;
+    }
+
+    auto pumpFor = [](unsigned ms) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (GetTickCount64() - t0 < ms) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(1);
+        }
+    };
+    LONGLONG expectDx = 0, expectDy = 0;
+    auto injectMove = [&](LONG dx, LONG dy) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dx = dx;
+        in.mi.dy = dy;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        if (SendInput(1, &in, sizeof(in)) == 1) {
+            expectDx += dx;
+            expectDy += dy;
+            return true;
+        }
+        return false;
+    };
+
+    bool sendOk = true;
+    sendOk = injectMove(6, 3) && sendOk;
+    sendOk = injectMove(7, 4) && sendOk;
+    sendOk = injectMove(4, 2) && sendOk;
+    pumpFor(220);
+    POINT afterA{};
+    GetCursorPos(&afterA);
+
+    // 模拟一帧里 SetCursorPos 把空白光标钉到另一处：这个跳变不应进入触摸增量。
+    SetCursorPos(cx + 40, cy - 25);
+    TouchNotePinnedCursor();
+    pumpFor(60);
+
+    sendOk = injectMove(-9, 11) && sendOk;
+    sendOk = injectMove(2, -4) && sendOk;
+    pumpFor(250);
+    POINT afterB{};
+    GetCursorPos(&afterB);
+
+    const long gotDx = g_touchDx.exchange(0);
+    const long gotDy = g_touchDy.exchange(0);
+    const uint32_t events = g_touchInjectedEvents.load();
+    const uint32_t hookCalls = g_touchHookCalls.load();
+    UnhookWindowsHookEx(g_rayMouseHook);
+    g_rayMouseHook = nullptr;
+    const bool injectPass = sendOk && events > 0 && gotDx == expectDx && gotDy == expectDy;
+    Logf(L"[touch] selftest inject %ls sendOk=%d hookCalls=%u injectedEvents=%u expected=(%lld,%lld) got=(%ld,%ld) cursorA=(%ld,%ld) cursorB=(%ld,%ld) pinJumpNotCounted=%d",
+         injectPass ? L"PASS" : L"FAIL", sendOk ? 1 : 0, hookCalls, events, expectDx, expectDy, gotDx, gotDy,
+         afterA.x, afterA.y, afterB.x, afterB.y,
+         (gotDx == expectDx && gotDy == expectDy) ? 1 : 0);
+
+    // ---- 确定性钩子逻辑自测：直接以合成 MSLLHOOKSTRUCT 调 RayMouseProc，不依赖 OS 注入 ----
+    // 覆盖：注入 pt 增量累加、钉光标基线跳变不计入、非注入只跟基线、空白注入左键退出并吞 down/up、
+    // 真实鼠标空白左键仍只吞掉不退出。
+    TouchResetRayState();
+    g_rayOnCard.store(true);
+    g_rayEsc.store(false);
+    auto makeMs = [](LONG x, LONG y, DWORD flags) {
+        MSLLHOOKSTRUCT m{};
+        m.pt.x = x;
+        m.pt.y = y;
+        m.flags = flags;
+        return m;
+    };
+    auto callMouse = [&](WPARAM wp, LONG x, LONG y, DWORD flags) {
+        MSLLHOOKSTRUCT m = makeMs(x, y, flags);
+        return RayMouseProc(HC_ACTION, wp, reinterpret_cast<LPARAM>(&m));
+    };
+    const LONG bx = 400, by = 400;
+    callMouse(WM_MOUSEMOVE, bx, by, 0);                     // 非注入位移：建立基线，不累加
+    callMouse(WM_MOUSEMOVE, bx + 6, by + 3, LLMHF_INJECTED);
+    callMouse(WM_MOUSEMOVE, bx + 13, by + 7, LLMHF_INJECTED);
+    // 模拟程序自己 SetCursorPos 钉光标后的基线跳变（TouchNotePinnedCursor 做同样的事）
+    g_touchBaseX = bx + 100;
+    g_touchBaseY = by + 100;
+    g_touchBaseValid = true;
+    callMouse(WM_MOUSEMOVE, bx + 105, by + 98, LLMHF_INJECTED);
+    callMouse(WM_MOUSEMOVE, bx + 300, by + 300, 0);         // 非注入大跳变：只更新基线
+    callMouse(WM_MOUSEMOVE, bx + 303, by + 304, LLMHF_INJECTED);
+    const long logicDx = g_touchDx.exchange(0);
+    const long logicDy = g_touchDy.exchange(0);
+    const bool moveLogicPass = (logicDx == 21 && logicDy == 9);
+
+    g_rayOnCard.store(false);
+    g_rayEsc.store(false);
+    const LRESULT injectedBlankDown = callMouse(WM_LBUTTONDOWN, bx, by, LLMHF_INJECTED);
+    const bool injectedExit = g_rayEsc.load();
+    const LRESULT injectedBlankUp = callMouse(WM_LBUTTONUP, bx, by, LLMHF_INJECTED);
+    const bool injectedBlankPass = injectedBlankDown == 1 && injectedBlankUp == 1 && injectedExit;
+    g_rayEsc.store(false);
+    const LRESULT physicalBlankDown = callMouse(WM_LBUTTONDOWN, bx, by, 0);
+    const bool physicalExit = g_rayEsc.load();
+    const bool physicalBlankPass = physicalBlankDown == 1 && !physicalExit;
+    const bool logicPass = moveLogicPass && injectedBlankPass && physicalBlankPass;
+    Logf(L"[touch] selftest logic %ls moves=(%ld,%ld) expect=(21,9) injectedBlankDown=%lld injectedBlankUp=%lld injectedExit=%d physicalBlankDown=%lld physicalExit=%d",
+         logicPass ? L"PASS" : L"FAIL", logicDx, logicDy, static_cast<long long>(injectedBlankDown),
+         static_cast<long long>(injectedBlankUp), injectedExit ? 1 : 0, static_cast<long long>(physicalBlankDown),
+         physicalExit ? 1 : 0);
+
+    const bool pass = injectPass && logicPass;
+    g_settings.touchMode = savedTouchMode;
+    g_rayOnCard.store(false);
+    g_rayEsc.store(false);
+    TouchResetRayState();
+    SetCursorPos(saved.x, saved.y);
+    Logf(L"[touch] selftest %ls inject=%ls logic=%ls", pass ? L"PASS" : L"FAIL",
+         injectPass ? L"PASS" : L"FAIL", logicPass ? L"PASS" : L"FAIL");
+    return pass ? 0 : 1;
 }
 
 struct ScreenQuad {
@@ -3018,6 +3300,7 @@ void EnterRayPointer(Card* c, const Camera& cam, float tanHalfX, int w, int h) {
     g_rayLastFg = nullptr;   // 新一次射线会话：必须重新评估前台变化并压回壳
     g_rawDx.store(0);
     g_rawDy.store(0);
+    TouchResetRayState();
     g_rayEsc.store(false);
     g_rayExitDownVk.store(0);
     g_rayShot.store(false);
@@ -3095,6 +3378,7 @@ void ExitRayPointer() {
     g_rayLastFg = nullptr;   // 退出后清空，下一次进入同一目标也能重新触发置顶
     g_rayDrawValid = false;
     g_rayCursorValid = false;
+    TouchResetRayState();
     g_rayEsc.store(false);
     g_rayExitDownVk.store(0);
     g_rayShot.store(false);
@@ -5570,6 +5854,8 @@ bool InitConsole() {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // 独立的触摸注入自测：不进壳初始化/单实例/渲染，只验证 WH_MOUSE_LL 注入增量，跑完立即返回。
+    if (wcsstr(GetCommandLineW(), L"--touch-selftest")) return RunTouchSelfTest();
     // dev 实例隔离 + 决策槽目标：端口 / 配置 profile / 目标全走命令行，代码里不写死任何一处。
     //   --bridge-port=8078              默认 8077；dev 实例换端口，避免和正在跑的那份撞
     //   --profile=dev                  settings_dev.ini，和主实例的 settings.ini 分开
@@ -5744,9 +6030,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_settings.firstPerson = false;
         Logf(L"[desk] force third-person overview (first-person unavailable in --desk)");
     }
-    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls confineKey=%ls enterKey=%ls resetKey=%ls viewKey=%ls",
+    Logf(L"[settings] loaded hints=%d crosshair=%d beam=%d hoverBorder=%d firstPerson=%d sens=%.2f touchMode=%d speed=%.1f fixTopmost=%d keepTray=%d shotMode=%d exitKey=%ls shotKey=%ls confineKey=%ls enterKey=%ls resetKey=%ls viewKey=%ls",
          g_settings.showHint ? 1 : 0, g_settings.showCrosshair ? 1 : 0, g_settings.showRayBeam ? 1 : 0,
-         g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg,
+         g_settings.showHoverBorder ? 1 : 0, g_settings.firstPerson ? 1 : 0, g_settings.mouseSensDeg, g_settings.touchMode,
          g_settings.moveSpeed, g_settings.fixStrayTopmostOnDesktop ? 1 : 0, g_settings.keepInTray ? 1 : 0,
          g_settings.screenshotMode, ps::FormatBinding(g_settings.exitKey).c_str(),
          ps::FormatBinding(g_settings.screenshotKey).c_str(), ps::FormatBinding(g_settings.confineKey).c_str(),
@@ -6502,8 +6788,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             //   屏幕点 → 相机射线 → 场景 Pick → 命中卡片 UV → 该窗口客户区坐标 → 空白系统光标钉过去
             // 可见箭头直接画在虚拟屏幕点上；因为命中的世界点就在同一条射线上，
             // 箭头所在像素 = 卡片画面里真正被点中的像素，不会再出现“光标在这、选中在另一边”。
+            const bool touchRay = (g_settings.touchMode == 1);
             const long rawDx = g_rawDx.exchange(0);
             const long rawDy = g_rawDy.exchange(0);
+            const long touchDx = g_touchDx.exchange(0);
+            const long touchDy = g_touchDy.exchange(0);
+            const long dx = rawDx + touchDx;
+            const long dy = rawDy + touchDy;
             const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(w);
             const XMMATRIX vp = CamViewProj(cam, viewTanHalfX, tanHalfY);
 
@@ -6545,13 +6836,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
 
             const float mapSpeed = Clampf(g_settings.rayPointerSpeed, 0.2f, 3.0f);
-            g_rayTargetX += static_cast<float>(rawDx) * mapSpeed;
-            g_rayTargetY += static_cast<float>(rawDy) * mapSpeed;
+            g_rayTargetX += static_cast<float>(dx) * mapSpeed;
+            g_rayTargetY += static_cast<float>(dy) * mapSpeed;
             if (g_rayTargetX < 0.0f) g_rayTargetX = 0.0f;
             if (g_rayTargetX > static_cast<float>(w - 1)) g_rayTargetX = static_cast<float>(w - 1);
             if (g_rayTargetY < 0.0f) g_rayTargetY = 0.0f;
             if (g_rayTargetY > static_cast<float>(h - 1)) g_rayTargetY = static_cast<float>(h - 1);
             if (confineOn) ClampPointToScreenQuad(g_rayTargetX, g_rayTargetY, confineQuad);
+            if (touchRay && (dx != 0 || dy != 0)) {
+                const ULONGLONG now = GetTickCount64();
+                if (g_touchSourceLogTick == 0 || now - g_touchSourceLogTick >= 250) {   // 限频：最多约 4 条/秒
+                    const wchar_t* src = (rawDx != 0 || rawDy != 0)
+                                             ? ((touchDx != 0 || touchDy != 0) ? L"rawin+injected" : L"rawin")
+                                             : L"injected-hook";
+                    Logf(L"[touch] ray move src=%ls raw=(%ld,%ld) injected=(%ld,%ld) dx=(%ld,%ld) skipped=%d target=(%.1f,%.1f)",
+                         src, rawDx, rawDy, touchDx, touchDy, dx, dy, g_touchSourceLogSkipped,
+                         g_rayTargetX, g_rayTargetY);
+                    g_touchSourceLogTick = now;
+                    g_touchSourceLogSkipped = 0;
+                } else {
+                    ++g_touchSourceLogSkipped;
+                }
+            }
             const float smoothMs = Clampf(g_settings.rayPointerSmoothMs, 0.0f, 200.0f);
             if (smoothMs < 0.5f) {
                 g_rayPosX = g_rayTargetX;
@@ -6645,11 +6951,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                         if (hitCard->isPopup) {
                             // 不保留父窗口的 ClipCursor，否则菜单伸出父窗口的部分会被夹回
                             ClipCursor(nullptr);
-                        } else {
+                        } else if (!touchRay) {
+                            // 触控注入的相对位移到屏幕/窗口边缘会被真实光标裁剪卡住；
+                            // touch_mode=1 时不做窗口级 ClipCursor（退出/切目标/弹层的 ClipCursor(nullptr) 保留）。
                             RECT wr{};
                             if (GetWindowRect(hitCard->hwnd, &wr)) ClipCursor(&wr);
                         }
                         SetCursorPos(sp.x, sp.y);   // 空白系统光标钉进当前卡片对应真实窗口
+                        if (touchRay) TouchNotePinnedCursor();   // 以钉住后的真实落点为基线，防注入增量反馈环
                         if (!g_rayHasHit) {
                             Logf(L"[ray] hit target=%p \"%s\" client=(%d,%d) uv=(%.3f,%.3f) virtual=(%d,%d) screen=(%ld,%ld)",
                                  hitCard->hwnd, hitCard->title.substr(0, 16).c_str(), clx, cly, u, v,
@@ -6672,12 +6981,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             // 真实按键：虚拟光标落在卡片上时，空白光标正钉在该窗口的原生位置上，点击/滚轮原生送达；
             // 没落在任何卡片上时由 RayMouseProc 吞掉，避免漏给桌面上的旧窗口。
             const bool lb = KeyDown(VK_LBUTTON);
+            const uint32_t injDownsNow = g_touchInjectedLmbDowns.load();
+            const bool injectedDownSinceFrame = injDownsNow != g_prevTouchInjLmbDowns;
+            g_prevTouchInjLmbDowns = injDownsNow;
             if (lb && !g_prevLButton) {
-                if (onCard) Logf(L"[ray] physical LMB down (native -> %p popup=%d)",
-                                 hitCard ? hitCard->hwnd : g_rayTarget, (hitCard && hitCard->isPopup) ? 1 : 0);
-                else Logf(L"[ray] physical LMB down (suppressed: virtual cursor not on card)");
+                if (injectedDownSinceFrame) {
+                    Logf(L"[touch] injected LMB down (native -> %p popup=%d onCard=%d)",
+                         hitCard ? hitCard->hwnd : g_rayTarget, (hitCard && hitCard->isPopup) ? 1 : 0, onCard ? 1 : 0);
+                } else if (onCard) {
+                    Logf(L"[ray] physical LMB down (native -> %p popup=%d)",
+                         hitCard ? hitCard->hwnd : g_rayTarget, (hitCard && hitCard->isPopup) ? 1 : 0);
+                } else {
+                    Logf(L"[ray] physical LMB down (suppressed: virtual cursor not on card)");
+                }
             }
-            if (!lb && g_prevLButton) Logf(L"[ray] physical LMB up");
+            if (!lb && g_prevLButton) {
+                const uint32_t injUpsNow = g_touchInjectedLmbUps.load();
+                const bool injectedUpSinceFrame = injUpsNow != g_prevTouchInjLmbUps;
+                g_prevTouchInjLmbUps = injUpsNow;
+                if (injectedUpSinceFrame) Logf(L"[touch] injected LMB up");
+                else Logf(L"[ray] physical LMB up");
+            }
             // 前台变化追踪：点击/焦点交接会让目标窗口成为前台；每次变化后立刻把壳重新压回最顶层（不抢激活）
             const HWND fgNow = GetForegroundWindow();
             if (fgNow != g_rayLastFg) {

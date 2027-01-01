@@ -42,6 +42,11 @@ struct UserSettings {
     float moveSpeed = 1.0f;        // m/s
     float rayPointerSpeed = 1.0f;  // 射线指针映射倍率：鼠标物理位移 → 虚拟光标位移（1.0 = 1:1）
     float rayPointerSmoothMs = 0.0f; // 射线指针映射平滑时间常数（毫秒）；0 = 关闭（最跟手）
+    // 触控串流（Moonlight/Sunshine）适配：1 = 开启 RayPointer 相对注入增量。
+    // 0 = 关闭（默认，现有行为完全不变）；设为 1 后，射线模式下额外采纳 WH_MOUSE_LL 里
+    // LLMHF_INJECTED 的相对鼠标位移，不再 ClipCursor 真实光标，空白处注入左键=退出射线。
+    // 设置键：[control] touch_mode=1。目前没有设置页入口，只能手改 settings.ini 后重启。
+    int touchMode = 0;
     // 操作键位（六个方向 + 退出当前模式 + 截图，均支持修饰键组合）
     KeyBinding moveForward{0, 'W'};
     KeyBinding moveBack{0, 'S'};

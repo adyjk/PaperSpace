@@ -89,6 +89,7 @@ bool LoadUserSettings(UserSettings& s) {
     s.moveSpeed = ReadFloat(path, L"control", L"move_speed", d.moveSpeed);
     s.rayPointerSpeed = ReadFloat(path, L"control", L"ray_pointer_speed", d.rayPointerSpeed);
     s.rayPointerSmoothMs = ReadFloat(path, L"control", L"ray_pointer_smooth_ms", d.rayPointerSmoothMs);
+    s.touchMode = ReadInt<int>(path, L"control", L"touch_mode", d.touchMode) != 0 ? 1 : 0;
     s.moveForward = ReadBinding(path, L"move_forward", d.moveForward);
     s.moveBack = ReadBinding(path, L"move_back", d.moveBack);
     s.moveLeft = ReadBinding(path, L"move_left", d.moveLeft);
@@ -162,6 +163,7 @@ bool SaveUserSettings(const UserSettings& s) {
     putFloat(L"control", L"move_speed", s.moveSpeed);
     putFloat(L"control", L"ray_pointer_speed", s.rayPointerSpeed);
     putFloat(L"control", L"ray_pointer_smooth_ms", s.rayPointerSmoothMs);
+    putInt(L"control", L"touch_mode", s.touchMode ? 1 : 0);
     putBinding(L"move_forward", s.moveForward);
     putBinding(L"move_back", s.moveBack);
     putBinding(L"move_left", s.moveLeft);
