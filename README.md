@@ -80,6 +80,17 @@ PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，
 - 调试：`PaperSpace.exe --entity-selftest` 固定初始相机、忽略真实键鼠，模型源指向 0 号卡、用户源固定悬停 7 号卡，用于无人干扰地验证双源独立 hover 并截图。
 - 8081 调度器的对话工具：`entity_state / entity_move / entity_aim / entity_press / entity_release / entity_stop`；云端模式下由云端大脑（function calling）接管，纯本地模式由本地意图模型解析并调用。
 
+## 触控串流（手机手势层，`/touch/*`）
+
+给「PC 用 Sunshine + 原版 Moonlight 串流到 Android，手机端用透明悬浮层 App 读手势」场景新增的本机回环 HTTP 接口。手机端不依赖 Moonlight 的触控→鼠标翻译，而是通过 `adb reverse tcp:8077 tcp:8077` 访问 `http://127.0.0.1:8077`：
+
+- `GET /touch/state`：轮询 `mode`（scene/ray/settings）、`yaw/pitch/pos`、壳客户区 `w/h`、`ray_on_card`。
+- `POST /touch/look|move|pointer|button|back`：HTTP 线程只解析+入队并立即返回 `{"ok":true,"queued":true}`；渲染线程每帧排空执行，操作的是**用户自己的** Player/相机/射线虚拟光标，不碰 `/entity/*` 的模型实体状态机。
+- scene 点击在渲染线程内做 Pick + `EnterRayPointer`（不用 SetCursorPos/SendInput）；ray 内点击用 `SendInput` 合成原生按键，`dwExtraInfo=0x50530054` 供 `WH_MOUSE_LL` 钩子识别并排除计数。
+- 自测：`PaperSpace.exe --touch-api-selftest`（无壳，起临时回环端口验证解析/队列/快照/路由）。
+
+完整接口字段、curl 示例、线程模型、与 `/entity/*` 的分工、已测/未测和真机手工清单见 [`docs/TOUCH_HTTP_API.md`](docs/TOUCH_HTTP_API.md)。第一步（Moonlight 注入位移进射线模式）见 [`docs/TOUCH_MODE.md`](docs/TOUCH_MODE.md)。
+
 ## 已知问题 / 待办（欢迎直接提 PR）
 
 1. **输入转发兼容性**：

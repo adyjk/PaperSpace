@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -74,6 +75,9 @@ constexpr float kHoverGrow      = 0.0f;     // 悬停不再放大：一碰边框
 constexpr float kBorderGrow     = 0.035f;   // 描边外扩
 constexpr float kMinCardScale   = 0.30f, kMaxCardScale = 6.0f;
 constexpr float kMinTanHalfX    = 0.28f, kMaxTanHalfX  = 0.90f;
+// /touch/* 射线模式合成鼠标事件的固定掩码：钩子用它识别“本程序自己发的事件”，
+// 不把这些事件当成 Moonlight/触摸注入位移，也不重复计数/误触退出。
+constexpr ULONG_PTR kTouchExtraInfo = static_cast<ULONG_PTR>(0x50530054);
 
 // 第三人称相机：在主体后上方跟随
 constexpr float kCamDist        = 0.90f;    // 相机在主体后方沿视线反方向 0.90 m
@@ -236,6 +240,29 @@ ULONGLONG          g_touchSourceLogTick = 0;      // 每帧位移来源日志限
 int                g_touchSourceLogSkipped = 0;
 uint32_t           g_prevTouchInjLmbDowns = 0;
 uint32_t           g_prevTouchInjLmbUps = 0;
+// 本程序 /touch/button 自己用 SendInput 发的左键事件（带 kTouchExtraInfo）：钩子不计数，
+// 但帧循环仍要把它们和 Moonlight 注入区分开，日志上不误报成 physical。
+std::atomic<uint32_t> g_touchSynthLmbDowns{0};
+std::atomic<uint32_t> g_touchSynthLmbUps{0};
+uint32_t           g_prevTouchSynthLmbDowns = 0;
+uint32_t           g_prevTouchSynthLmbUps = 0;
+// ---------------- /touch/* 命令队列（渲染线程独占，HTTP 线程只经 EntityBridge 队列入队） ----------------
+std::deque<TouchCommand> g_touchPending;       // 已从桥接队列取出、等待本帧/后续帧执行的命令
+bool               g_touchRayButtonPending = false;   // 射线按键：已设目标，等本帧 Pick/钉光标后发送
+TouchCommand       g_touchRayButton;
+bool               g_touchMoveActive = false;   // /touch/move 限时摇杆
+float              g_touchMoveForward = 0.0f, g_touchMoveRight = 0.0f, g_touchMoveUp = 0.0f;
+ULONGLONG          g_touchMoveUntil = 0;
+ULONGLONG          g_touchCmdMoveLogTick = 0;
+int                g_touchCmdMoveLogSkipped = 0;
+ULONGLONG          g_touchLookLogTick = 0;
+float              g_touchLookLogAccDx = 0.0f, g_touchLookLogAccDy = 0.0f;
+int                g_touchLookLogCount = 0;
+ULONGLONG          g_touchPointerLogTick = 0;
+int                g_touchPointerLogSkipped = 0;
+bool               g_touchHeldDown[3] = {false, false, false};   // /touch/button 合成的按下中左/右/中键
+bool TouchSendButton(TouchButton button, bool down);
+void TouchReleaseHeldButtons();
 bool               g_rayBlanked = false;       // 已用 SetSystemCursor 把系统光标全局换空白
 bool               g_rayHasHit = false;        // 上一帧射线是否落在目标卡片上
 HWND               g_rayLastFg = nullptr;      // 本帧之前记录的射线模式前台窗口（每次进入/退出重置，避免残留导致壳不再置顶）
@@ -2914,6 +2941,11 @@ void TouchResetRayState() {
     g_touchSourceLogSkipped = 0;
     g_prevTouchInjLmbDowns = 0;
     g_prevTouchInjLmbUps = 0;
+    g_touchSynthLmbDowns.store(0);
+    g_touchSynthLmbUps.store(0);
+    g_prevTouchSynthLmbDowns = 0;
+    g_prevTouchSynthLmbUps = 0;
+    g_touchHeldDown[0] = g_touchHeldDown[1] = g_touchHeldDown[2] = false;
 }
 
 // 程序自己把系统光标钉到目标位置后调用：以实际落点作为下一次注入位移的基线。
@@ -2935,6 +2967,18 @@ void TouchNotePinnedCursor() {
 // · 其余注入按键/滚轮/移动原样放行，落在钉住的坐标上。
 bool TouchHandleHookEvent(WPARAM wp, const MSLLHOOKSTRUCT* ms) {
     if (!ms) return false;
+    // /touch/button 的 SendInput 合成事件带固定 dwExtraInfo。它们只应被系统送到已钉住的
+    // 目标窗口（onCard 时）；这里不累计位移、不更新注入计数/日志，也不参与“空白退出”
+    // 判定（空白由渲染线程自己置 g_rayEsc）。返回 false 后仍会经过下面 RayMouseProc 的
+    // !g_rayOnCard 吞点击逻辑，所以不会漏给旧窗口。
+    if (ms->dwExtraInfo == kTouchExtraInfo) {
+        g_touchBaseX = ms->pt.x;
+        g_touchBaseY = ms->pt.y;
+        g_touchBaseValid = true;
+        if (wp == WM_LBUTTONDOWN) g_touchSynthLmbDowns.fetch_add(1);
+        else if (wp == WM_LBUTTONUP) g_touchSynthLmbUps.fetch_add(1);
+        return false;
+    }
     const DWORD kInjectedMask = LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED;
     const bool injected = (ms->flags & kInjectedMask) != 0;
     if (!injected) {
@@ -3125,8 +3169,9 @@ int RunTouchSelfTest() {
         m.flags = flags;
         return m;
     };
-    auto callMouse = [&](WPARAM wp, LONG x, LONG y, DWORD flags) {
+    auto callMouse = [&](WPARAM wp, LONG x, LONG y, DWORD flags, ULONG_PTR extra = 0) {
         MSLLHOOKSTRUCT m = makeMs(x, y, flags);
+        m.dwExtraInfo = extra;
         return RayMouseProc(HC_ACTION, wp, reinterpret_cast<LPARAM>(&m));
     };
     const LONG bx = 400, by = 400;
@@ -3154,11 +3199,29 @@ int RunTouchSelfTest() {
     const LRESULT physicalBlankDown = callMouse(WM_LBUTTONDOWN, bx, by, 0);
     const bool physicalExit = g_rayEsc.load();
     const bool physicalBlankPass = physicalBlankDown == 1 && !physicalExit;
-    const bool logicPass = moveLogicPass && injectedBlankPass && physicalBlankPass;
-    Logf(L"[touch] selftest logic %ls moves=(%ld,%ld) expect=(21,9) injectedBlankDown=%lld injectedBlankUp=%lld injectedExit=%d physicalBlankDown=%lld physicalExit=%d",
+    // /touch/button 的同步 SendInput 带 kTouchExtraInfo：空白处仍应被吞，但不得走“触摸注入
+    // 空白左键退出”分支；卡片上应原样放行；两种情况下都不计入 Moonlight 注入计数。
+    g_rayOnCard.store(false);
+    g_rayEsc.store(false);
+    const uint32_t injDownsBeforeOwn = g_touchInjectedLmbDowns.load();
+    const uint32_t synthDownsBeforeOwn = g_touchSynthLmbDowns.load();
+    const LRESULT ownBlankDown = callMouse(WM_LBUTTONDOWN, bx, by, LLMHF_INJECTED, kTouchExtraInfo);
+    const bool ownBlankPass = ownBlankDown == 1 && !g_rayEsc.load() &&
+                              g_touchInjectedLmbDowns.load() == injDownsBeforeOwn &&
+                              g_touchSynthLmbDowns.load() == synthDownsBeforeOwn + 1;
+    g_rayOnCard.store(true);
+    g_rayEsc.store(false);
+    const LRESULT ownCardDown = callMouse(WM_LBUTTONDOWN, bx, by, LLMHF_INJECTED, kTouchExtraInfo);
+    const bool ownCardPass = ownCardDown == 0 && !g_rayEsc.load() &&
+                             g_touchInjectedLmbDowns.load() == injDownsBeforeOwn &&
+                             g_touchSynthLmbDowns.load() == synthDownsBeforeOwn + 2;
+    const bool ownEventPass = ownBlankPass && ownCardPass;
+    const bool logicPass = moveLogicPass && injectedBlankPass && physicalBlankPass && ownEventPass;
+    Logf(L"[touch] selftest logic %ls moves=(%ld,%ld) expect=(21,9) injectedBlankDown=%lld injectedBlankUp=%lld injectedExit=%d physicalBlankDown=%lld physicalExit=%d ownBlankDown=%lld ownCardDown=%lld ownEvents=%ls",
          logicPass ? L"PASS" : L"FAIL", logicDx, logicDy, static_cast<long long>(injectedBlankDown),
          static_cast<long long>(injectedBlankUp), injectedExit ? 1 : 0, static_cast<long long>(physicalBlankDown),
-         physicalExit ? 1 : 0);
+         physicalExit ? 1 : 0, static_cast<long long>(ownBlankDown), static_cast<long long>(ownCardDown),
+         ownEventPass ? L"PASS" : L"FAIL");
 
     const bool pass = injectPass && logicPass;
     g_settings.touchMode = savedTouchMode;
@@ -3363,6 +3426,7 @@ void ExitRayPointer() {
     g_mode = InputMode::Scene;
     if (g_rayKbHook) { UnhookWindowsHookEx(g_rayKbHook); g_rayKbHook = nullptr; }
     if (g_rayMouseHook) { UnhookWindowsHookEx(g_rayMouseHook); g_rayMouseHook = nullptr; }
+    TouchReleaseHeldButtons();   // 手机按着键时退出（返回/ESC）：先补发 up，避免系统左键卡在按下态
     g_rayOnCard.store(false);
     RegisterRayRawInput(false);
     SetShellHitThrough(false);
@@ -3398,6 +3462,331 @@ void ExitRayPointer() {
     g_wheelAccum = 0;
     Logf(L"[ray] exitKey -> back to 3D crosshair (foreground -> shell ok=%d)", GetForegroundWindow() == g_shell ? 1 : 0);
     LogModeSwitch(L"ray_pointer", L"3D", L"esc_from_ray_pointer");
+}
+
+// ================= /touch/*：渲染线程执行（HTTP 线程只解析入队/读快照） =================
+const wchar_t* TouchButtonName(TouchButton b) {
+    switch (b) {
+    case TouchButton::Right:  return L"right";
+    case TouchButton::Middle: return L"middle";
+    case TouchButton::Wheel:  return L"wheel";
+    default:                  return L"left";
+    }
+}
+
+const wchar_t* TouchActionName(TouchAction a) {
+    switch (a) {
+    case TouchAction::Down:  return L"down";
+    case TouchAction::Up:    return L"up";
+    case TouchAction::Wheel: return L"wheel";
+    default:                 return L"click";
+    }
+}
+
+int TouchModeCode() {
+    switch (g_mode) {
+    case InputMode::RayPointer:  return 1;
+    case InputMode::Settings:    return 2;
+    case InputMode::CardPointer: return 1;   // 契约只有 scene/ray/settings；指针模式归到最接近的 ray
+    default:                     return 0;
+    }
+}
+
+const wchar_t* TouchModeNameW() {
+    switch (TouchModeCode()) {
+    case 1:  return L"ray";
+    case 2:  return L"settings";
+    default: return L"scene";
+    }
+}
+
+// 渲染线程每帧发布：/touch/state 的唯一数据来源。
+void PublishTouchState(const Player& pl, int w, int h) {
+    TouchState s;
+    s.mode = TouchModeCode();
+    s.yawDeg = pl.yaw / kDeg;
+    s.pitchDeg = pl.pitch / kDeg;
+    s.pos[0] = pl.pos.x;
+    s.pos[1] = pl.pos.y;
+    s.pos[2] = pl.pos.z;
+    s.w = w;
+    s.h = h;
+    s.rayOnCard = (g_mode == InputMode::RayPointer) && g_rayOnCard.load();
+    g_entityBridge.PublishTouch(s);
+}
+
+void TouchResetMove() {
+    g_touchMoveActive = false;
+    g_touchMoveForward = g_touchMoveRight = g_touchMoveUp = 0.0f;
+    g_touchMoveUntil = 0;
+}
+
+// /touch/look：与键盘/鼠标转头同一套灵敏度、pitch clamp、yaw 回绕；不碰 g_input/系统光标。
+void TouchApplyLook(Player& pl, const TouchCommand& c) {
+    if (g_mode != InputMode::Scene && g_mode != InputMode::RayPointer) return;
+    pl.yaw += c.dx * g_settings.mouseSensDeg * kDeg;
+    pl.pitch -= c.dy * g_settings.mouseSensDeg * kDeg;
+    pl.pitch = Clampf(pl.pitch, -kPitchLimit, kPitchLimit);
+    if (pl.yaw > 3.14159265f * 2.0f) pl.yaw -= 3.14159265f * 2.0f;
+    if (pl.yaw < -3.14159265f * 2.0f) pl.yaw += 3.14159265f * 2.0f;
+
+    g_touchLookLogAccDx += c.dx;
+    g_touchLookLogAccDy += c.dy;
+    ++g_touchLookLogCount;
+    const ULONGLONG now = GetTickCount64();
+    if (g_touchLookLogTick == 0 || now - g_touchLookLogTick >= 250) {   // 限频：最多约 4 条/秒
+        Logf(L"[touch] look dx=%.2f dy=%.2f mode=%ls yaw=%.2f pitch=%.2f (acc dx=%.2f dy=%.2f n=%d)",
+             c.dx, c.dy, TouchModeNameW(), pl.yaw / kDeg, pl.pitch / kDeg,
+             g_touchLookLogAccDx, g_touchLookLogAccDy, g_touchLookLogCount);
+        g_touchLookLogTick = now;
+        g_touchLookLogAccDx = g_touchLookLogAccDy = 0.0f;
+        g_touchLookLogCount = 0;
+    }
+}
+
+// /touch/move：限时模拟摇杆。只在 scene 模式生效，按现有 WASD 公式（不含 Shift 加速）。
+void TouchApplyMoveTick(Player& pl, float dt) {
+    if (!g_touchMoveActive) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now >= g_touchMoveUntil) {
+        Logf(L"[touch] move expire -> stop (mode=%ls pos=(%.3f,%.3f,%.3f))", TouchModeNameW(),
+             pl.pos.x, pl.pos.y, pl.pos.z);
+        TouchResetMove();
+        return;
+    }
+    if (g_mode != InputMode::Scene) return;   // settings/ray 忽略（计时照常走，到点清掉）
+    float mf = g_touchMoveForward, ms = g_touchMoveRight, mu = g_touchMoveUp;
+    if (mf == 0.0f && ms == 0.0f && mu == 0.0f) { TouchResetMove(); return; }
+    const float len = sqrtf(mf * mf + ms * ms);
+    if (len > 1.0f) { mf /= len; ms /= len; }   // 与键盘一致：水平分量超过单位圆才归一化
+    const float v = g_settings.moveSpeed * dt;  // 不受 Shift 影响
+    const float sy = sinf(pl.yaw), cy = cosf(pl.yaw);
+    pl.pos.x += (sy * mf + cy * ms) * v;
+    pl.pos.z += (cy * mf - sy * ms) * v;
+    pl.pos.y += mu * v;
+}
+
+// 射线模式：SendInput 只发按键/滚轮，不发坐标移动；光标已在帧循环里 SetCursorPos 钉好。
+bool TouchSendInputs(const INPUT* inputs, UINT count, const wchar_t* what) {
+    const UINT sent = SendInput(count, const_cast<INPUT*>(inputs), sizeof(INPUT));
+    if (sent != count) {
+        Logf(L"[touch] SendInput %ls failed sent=%u/%u err=%lu", what, sent, count, GetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool TouchSendButton(TouchButton button, bool down) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    int heldIdx = -1;
+    switch (button) {
+    case TouchButton::Left:   in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; heldIdx = 0; break;
+    case TouchButton::Right:  in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; heldIdx = 1; break;
+    case TouchButton::Middle: in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; heldIdx = 2; break;
+    default: return false;
+    }
+    in.mi.dwExtraInfo = kTouchExtraInfo;
+    const bool ok = TouchSendInputs(&in, 1, down ? L"button-down" : L"button-up");
+    if (ok && heldIdx >= 0) g_touchHeldDown[heldIdx] = down;
+    return ok;
+}
+
+// 射线退出（手机按着键时触发 ESC/返回/空白退出）时补发 up；调用前鼠标钩子必须已摘掉，
+// 否则 up 可能被“空白吞点击”拦截，系统按键会卡在按下态。
+void TouchReleaseHeldButtons() {
+    static const TouchButton kButtons[3] = {TouchButton::Left, TouchButton::Right, TouchButton::Middle};
+    for (int i = 0; i < 3; ++i) {
+        if (!g_touchHeldDown[i]) continue;
+        Logf(L"[touch] release held button=%ls on ray exit", TouchButtonName(kButtons[i]));
+        TouchSendButton(kButtons[i], false);
+    }
+}
+
+bool TouchSendClick(TouchButton button) {
+    INPUT ins[2]{};
+    int heldIdx = -1;
+    for (int i = 0; i < 2; ++i) {
+        ins[i].type = INPUT_MOUSE;
+        const bool down = (i == 0);
+        switch (button) {
+        case TouchButton::Left:   ins[i].mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; heldIdx = 0; break;
+        case TouchButton::Right:  ins[i].mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; heldIdx = 1; break;
+        case TouchButton::Middle: ins[i].mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; heldIdx = 2; break;
+        default: return false;
+        }
+        ins[i].mi.dwExtraInfo = kTouchExtraInfo;
+    }
+    const bool ok = TouchSendInputs(ins, 2, L"click");
+    if (ok && heldIdx >= 0) g_touchHeldDown[heldIdx] = false;   // click 自己成对 down+up
+    return ok;
+}
+
+bool TouchSendWheel(int notches) {
+    if (notches == 0) return true;
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    in.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(notches) * WHEEL_DELTA);   // 向上为正
+    in.mi.dwExtraInfo = kTouchExtraInfo;
+    return TouchSendInputs(&in, 1, L"wheel");
+}
+
+// 射线按键：调用点必须在本帧 Pick + SetCursorPos 钉光标 + g_rayOnCard 更新之后。
+void TouchExecutePendingRayButton(bool onCard, int hitIndex) {
+    if (!g_touchRayButtonPending) return;
+    const TouchCommand c = g_touchRayButton;
+    g_touchRayButtonPending = false;
+    if (g_mode != InputMode::RayPointer) {
+        // 极少数情况（本帧模式被别处改掉）：放回队首，下一帧按新模式的语义处理。
+        g_touchPending.push_front(c);
+        return;
+    }
+    if (!onCard) {
+        if (c.button == TouchButton::Left) {
+            // 空白处左键：绝不转发给任何窗口，等价 ESC（与触摸注入空白退出同一语义）。
+            g_rayEsc.store(true);
+            Logf(L"[touch] button blank button=%ls action=%ls -> exit ray (g_rayEsc, nothing forwarded)",
+                 TouchButtonName(c.button), TouchActionName(c.action));
+        } else {
+            Logf(L"[touch] button blank button=%ls action=%ls ignored (not left)",
+                 TouchButtonName(c.button), TouchActionName(c.action));
+        }
+        return;
+    }
+    int sent = 0;
+    bool ok = false;
+    if (c.button == TouchButton::Wheel) {
+        if (c.action == TouchAction::Wheel) {
+            ok = TouchSendWheel(c.notches);
+            sent = 1;
+        }
+    } else {
+        switch (c.action) {
+        case TouchAction::Down:  ok = TouchSendButton(c.button, true);  sent = 1; break;
+        case TouchAction::Up:    ok = TouchSendButton(c.button, false); sent = 1; break;
+        case TouchAction::Click: ok = TouchSendClick(c.button);         sent = 2; break;
+        default: break;
+        }
+    }
+    Logf(L"[touch] button hit=1 card=%d button=%ls action=%ls notches=%d sent=%d ok=%d cursor=(%d,%d) extra=0x%llX",
+         hitIndex, TouchButtonName(c.button), TouchActionName(c.action), c.notches, sent, ok ? 1 : 0,
+         g_rayPx, g_rayPy, static_cast<unsigned long long>(kTouchExtraInfo));
+}
+
+// scene 模式左键：按屏幕归一化点做一次与射线模式相同的相机投影 + SceneGraph::Pick；
+// 命中可抓卡片才 EnterRayPointer，并把虚拟光标放到手指点。绝不 SetCursorPos/SendInput。
+void TouchSceneButton(const Player& pl, const TouchCommand& c, float tanHalfX, int w, int h) {
+    if (c.button != TouchButton::Left || (c.action != TouchAction::Click && c.action != TouchAction::Down)) {
+        Logf(L"[touch] scene button ignored button=%ls action=%ls (only left click/down enters ray)",
+             TouchButtonName(c.button), TouchActionName(c.action));
+        return;
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    const Camera cam = MakeCamera(pl);
+    const float tanHalfY = tanHalfX * static_cast<float>(h) / static_cast<float>(w);
+    const float px = Clampf(c.x * static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1));
+    const float py = Clampf(c.y * static_cast<float>(h - 1), 0.0f, static_cast<float>(h - 1));
+    const float ndcx = 2.0f * px / static_cast<float>(w) - 1.0f;
+    const float ndcy = 1.0f - 2.0f * py / static_cast<float>(h);
+    const XMMATRIX invRot = XMMatrixRotationX(-cam.pitch) * XMMatrixRotationY(cam.yaw);
+    XMFLOAT3 rayDir{};
+    XMStoreFloat3(&rayDir, XMVector3Normalize(XMVector3TransformNormal(
+        XMVectorSet(ndcx * tanHalfX, ndcy * tanHalfY, 1.0f, 0.0f), invRot)));
+    const PickResult p = g_scene.Pick(cam.pos, rayDir);
+    Card* hit = g_scene.At(p.index);
+    if (hit && hit->capturable && p.index >= 0 && p.t > 0.0f && IsWindow(hit->hwnd)) {
+        Logf(L"[touch] scene button hit card=%d hwnd=%p at=(%.3f,%.3f) -> EnterRayPointer",
+             p.index, hit->hwnd, c.x, c.y);
+        EnterRayPointer(hit, cam, tanHalfX, w, h);
+        g_rayTargetX = g_rayPosX = px;
+        g_rayTargetY = g_rayPosY = py;
+        g_rayPx = static_cast<int>(lroundf(px));
+        g_rayPy = static_cast<int>(lroundf(py));
+        g_rayPx = std::clamp(g_rayPx, 0, w - 1);
+        g_rayPy = std::clamp(g_rayPy, 0, h - 1);
+    } else {
+        Logf(L"[touch] scene button miss at=(%.3f,%.3f) pick=%d t=%.3f -> ignored", c.x, c.y, p.index, p.t);
+    }
+}
+
+// 渲染线程每帧调用：先排空 HTTP 队列，再按到达顺序执行。射线按键会停在队首语义处，
+// 等本帧射线 Pick/钉光标完成后再发（同一帧或下一帧），保证后面的命令不乱序。
+void TouchDrainCommands(Player& pl, float tanHalfX, int w, int h) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (g_touchRayButtonPending) {
+        g_touchPending.push_front(g_touchRayButton);
+        g_touchRayButtonPending = false;
+    }
+    TouchCommand cmd;
+    while (g_entityBridge.PopTouchCommand(cmd)) g_touchPending.push_back(cmd);
+
+    while (!g_touchPending.empty()) {
+        const TouchCommand c = g_touchPending.front();
+        g_touchPending.pop_front();
+        switch (c.type) {
+        case TouchCommand::Type::Look:
+            TouchApplyLook(pl, c);
+            break;
+        case TouchCommand::Type::Move: {
+            g_touchMoveForward = c.forward;
+            g_touchMoveRight = c.right;
+            g_touchMoveUp = c.up;
+            if (c.ms <= 0 || (c.forward == 0.0f && c.right == 0.0f && c.up == 0.0f)) {
+                Logf(L"[touch] move stop (zero vector or ms=0) mode=%ls", TouchModeNameW());
+                TouchResetMove();
+            } else {
+                g_touchMoveActive = true;
+                g_touchMoveUntil = GetTickCount64() + static_cast<ULONGLONG>(c.ms);
+                const ULONGLONG now = GetTickCount64();
+                if (g_touchCmdMoveLogTick == 0 || now - g_touchCmdMoveLogTick >= 500) {   // 限频
+                    Logf(L"[touch] move forward=%.2f right=%.2f up=%.2f ms=%d mode=%ls skipped=%d pos=(%.3f,%.3f,%.3f)",
+                         c.forward, c.right, c.up, c.ms, TouchModeNameW(), g_touchCmdMoveLogSkipped,
+                         pl.pos.x, pl.pos.y, pl.pos.z);
+                    g_touchCmdMoveLogTick = now;
+                    g_touchCmdMoveLogSkipped = 0;
+                } else {
+                    ++g_touchCmdMoveLogSkipped;
+                }
+            }
+            break;
+        }
+        case TouchCommand::Type::Pointer:
+            if (g_mode == InputMode::RayPointer) {
+                g_rayTargetX = Clampf(c.x * static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1));
+                g_rayTargetY = Clampf(c.y * static_cast<float>(h - 1), 0.0f, static_cast<float>(h - 1));
+                const ULONGLONG now = GetTickCount64();
+                if (g_touchPointerLogTick == 0 || now - g_touchPointerLogTick >= 250) {   // 限频
+                    Logf(L"[touch] pointer xy=(%.3f,%.3f) -> target=(%.1f,%.1f) skipped=%d",
+                         c.x, c.y, g_rayTargetX, g_rayTargetY, g_touchPointerLogSkipped);
+                    g_touchPointerLogTick = now;
+                    g_touchPointerLogSkipped = 0;
+                } else {
+                    ++g_touchPointerLogSkipped;
+                }
+            }
+            break;
+        case TouchCommand::Type::Button:
+            if (g_mode == InputMode::Scene) {
+                TouchSceneButton(pl, c, tanHalfX, w, h);
+            } else if (g_mode == InputMode::RayPointer) {
+                g_rayTargetX = Clampf(c.x * static_cast<float>(w - 1), 0.0f, static_cast<float>(w - 1));
+                g_rayTargetY = Clampf(c.y * static_cast<float>(h - 1), 0.0f, static_cast<float>(h - 1));
+                g_touchRayButton = c;
+                g_touchRayButtonPending = true;
+                return;   // 等本帧射线逻辑 Pick/钉光标之后再发；后续命令下一帧再按序执行
+            }
+            break;
+        case TouchCommand::Type::Back:
+            if (g_mode == InputMode::RayPointer) {
+                Logf(L"[touch] back -> exit ray");
+                ExitRayPointer();
+            }
+            break;
+        }
+    }
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -5856,6 +6245,8 @@ bool InitConsole() {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 独立的触摸注入自测：不进壳初始化/单实例/渲染，只验证 WH_MOUSE_LL 注入增量，跑完立即返回。
     if (wcsstr(GetCommandLineW(), L"--touch-selftest")) return RunTouchSelfTest();
+    // 独立的 /touch/* 自测：不建壳、不读设置，起临时回环端口验证 JSON/队列/快照/HTTP 路由。
+    if (wcsstr(GetCommandLineW(), L"--touch-api-selftest")) return ps::RunTouchApiSelfTest();
     // dev 实例隔离 + 决策槽目标：端口 / 配置 profile / 目标全走命令行，代码里不写死任何一处。
     //   --bridge-port=8078              默认 8077；dev 实例换端口，避免和正在跑的那份撞
     //   --profile=dev                  settings_dev.ini，和主实例的 settings.ini 分开
@@ -6196,6 +6587,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     Logf(L"Shell up: %dx%d at (%d,%d). ESC=quit  Ctrl+Alt+Space=toggle  V=view  R=reset", w, h, rc.left, rc.top);
 
     Player pl;
+    PublishTouchState(pl, w, h);   // 首帧之前 /touch/state 就有合法的 scene 快照
     g_rubik.Init();
     float viewTanHalfX = kBaseTanHalfX;
 
@@ -6456,6 +6848,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             g_interactor.EndFrame(g_scene, dt);
             SyncEntityFromInteractor();
             PublishEntityState();
+            PublishTouchState(pl, w, h);   // 壳隐藏期间 /touch/state 仍返回真实快照
+            {
+                // 壳隐藏（桌面逻辑 / --desk / 自检）时没有可操作的卡片墙：排空并丢弃，避免恢复后执行陈旧手势。
+                TouchCommand stale;
+                int dropped = 0;
+                while (g_entityBridge.PopTouchCommand(stale)) ++dropped;
+                if (dropped > 0) Logf(L"[touch] dropped %d queued command(s) while shell hidden", dropped);
+            }
             if (const int mc = g_interactor.TakeClick(InputSource::Model); mc >= 0) {
                 Logf(L"[click] src=model card=%d (shell hidden; click logged only)", mc);
             }
@@ -6637,6 +7037,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             Logf(L"[view] -> %s (saved to settings)", g_firstPerson ? L"first-person" : L"third-person");
         }
         }   // end if (g_mode == InputMode::Scene)
+
+        // ---------------- /touch/*：排空 HTTP 命令队列（到达顺序），再推进限时摇杆 ----------------
+        TouchDrainCommands(pl, viewTanHalfX, w, h);
+        TouchApplyMoveTick(pl, dt);
 
         // ---------------- 设置页输入：系统箭头可见，鼠标点击分类/开关/按钮 ----------------
         if (g_mode == InputMode::Settings && !g_selfTest) {
@@ -6978,12 +7382,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                      pick.index, g_rayTarget);
                 g_rayHasHit = false;
             }
+            // /touch/button（射线模式）：目标已在本帧 Pick/钉光标前设好，这里拿到落点后发送。
+            // 空白左键只置 g_rayEsc（下一帧退出），任何按键都不会发给旧目标窗口。
+            TouchExecutePendingRayButton(onCard, pick.index);
             // 真实按键：虚拟光标落在卡片上时，空白光标正钉在该窗口的原生位置上，点击/滚轮原生送达；
             // 没落在任何卡片上时由 RayMouseProc 吞掉，避免漏给桌面上的旧窗口。
             const bool lb = KeyDown(VK_LBUTTON);
             const uint32_t injDownsNow = g_touchInjectedLmbDowns.load();
-            const bool injectedDownSinceFrame = injDownsNow != g_prevTouchInjLmbDowns;
+            const uint32_t synthDownsNow = g_touchSynthLmbDowns.load();
+            const bool injectedDownSinceFrame =
+                (injDownsNow != g_prevTouchInjLmbDowns) || (synthDownsNow != g_prevTouchSynthLmbDowns);
             g_prevTouchInjLmbDowns = injDownsNow;
+            g_prevTouchSynthLmbDowns = synthDownsNow;
+            const uint32_t injUpsNow = g_touchInjectedLmbUps.load();
+            const uint32_t synthUpsNow = g_touchSynthLmbUps.load();
+            const bool injectedUpSinceFrame =
+                (injUpsNow != g_prevTouchInjLmbUps) || (synthUpsNow != g_prevTouchSynthLmbUps);
+            g_prevTouchInjLmbUps = injUpsNow;
+            g_prevTouchSynthLmbUps = synthUpsNow;
             if (lb && !g_prevLButton) {
                 if (injectedDownSinceFrame) {
                     Logf(L"[touch] injected LMB down (native -> %p popup=%d onCard=%d)",
@@ -6996,9 +7412,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
             if (!lb && g_prevLButton) {
-                const uint32_t injUpsNow = g_touchInjectedLmbUps.load();
-                const bool injectedUpSinceFrame = injUpsNow != g_prevTouchInjLmbUps;
-                g_prevTouchInjLmbUps = injUpsNow;
                 if (injectedUpSinceFrame) Logf(L"[touch] injected LMB up");
                 else Logf(L"[ray] physical LMB up");
             }
@@ -7202,6 +7615,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
         }
         }   // end else (g_mode == InputMode::Scene)
+
+        // /touch/state 快照：模式/朝向/位置/客户区尺寸/射线是否落在卡片上，均以本帧最终状态为准。
+        PublishTouchState(pl, w, h);
 
         // 悬停动画已由 Interactor::EndFrame 统一结算（用户/模型各自 hoverBy，互不覆盖）。
 
@@ -7546,6 +7962,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 射线模式清理：还原系统光标/壳样式/键盘钩子/RawInput，避免异常退出留下空白光标
     if (g_rayKbHook) { UnhookWindowsHookEx(g_rayKbHook); g_rayKbHook = nullptr; }
     if (g_rayMouseHook) { UnhookWindowsHookEx(g_rayMouseHook); g_rayMouseHook = nullptr; }
+    TouchReleaseHeldButtons();   // 退出程序：补发 /touch/button 尚按着的 up
     g_rayOnCard.store(false);
     RegisterRayRawInput(false);
     if (g_mode == InputMode::RayPointer || g_rayBlanked) {
