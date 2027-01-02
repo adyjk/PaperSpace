@@ -46,6 +46,7 @@
 #include "renderer.h"
 #include "scene_graph.h"
 #include "screenshot.h"
+#include "touch_ws.h"
 #include "user_settings.h"
 #include "window_watcher.h"
 
@@ -309,6 +310,21 @@ struct ModelEntity {
 };
 ModelEntity   g_entity;
 EntityBridge  g_entityBridge;
+TouchWsBridge g_touchWs;                 // 手机手势语义 WebSocket（默认 127.0.0.1:8078/ws）
+uint16_t      g_wsPort = 8078;           // --ws-port=（dev 实例避开 8078 冲突）
+
+// 渲染线程持有的 WS 单指状态。WS 线程只入队；这里的 down/pressed/released 由每帧
+// TouchWsPollFrame() 按序推进，再喂给 Interactor::Submit 的 User 通道（不新增 InputSource）。
+struct TouchWsInputState {
+    uint64_t conn = 0;
+    uint32_t epoch = 0;
+    bool     down = false;
+    bool     pressed = false;
+    bool     released = false;
+    float    x = 0.5f;
+    float    y = 0.5f;
+};
+TouchWsInputState g_wsTouch;
 
 // 模型实体的操作意图：只描述“想指向/按住哪张卡”，真正的命中、hover、按下、拖动
 // 全部交给 Interactor 用同一条 Pick/状态机完成。
@@ -3711,9 +3727,111 @@ void TouchSceneButton(const Player& pl, const TouchCommand& c, float tanHalfX, i
     }
 }
 
+// ---------------- 手机 WS 语义触控（S1-04/S1-05） ----------------
+// 顺序：WS 线程只入队 → 渲染线程 TouchWsPollFrame() 每帧最多推进一个按下/抬起沿 →
+// 主循环把状态翻成 PointerSample{source=User} 交给 Interactor::Submit()。
+// 这里不调用 SceneGraph::Pick，不直接 EnterRayPointer，不碰任何 Windows 输入注入 API。
+void TouchWsCancelUserPointer(const wchar_t* why) {
+    if (!g_wsTouch.down) {
+        g_wsTouch.pressed = false;
+        g_wsTouch.released = false;
+        return;
+    }
+    // 断线/切模式/离开 Scene：取消触摸按住而不是模拟一次“松开”，否则会误触发单击。
+    g_interactor.ForceRelease(InputSource::User, g_scene);
+    (void)g_interactor.TakeClick(InputSource::User);   // 丢弃未消费的旧单击
+    g_wsTouch.down = false;
+    g_wsTouch.pressed = false;
+    g_wsTouch.released = false;
+    Logf(L"[touch-ws] cancel active touch pointer (%s)", why);
+}
+
+void TouchWsPollFrame() {
+    const uint32_t epoch = g_touchWs.Epoch();
+    const uint64_t conn = g_touchWs.ActiveConn();
+    if (epoch != g_wsTouch.epoch || conn != g_wsTouch.conn) {
+        TouchWsCancelUserPointer(L"epoch/conn changed");
+        g_wsTouch = TouchWsInputState{};
+        g_wsTouch.epoch = epoch;
+        g_wsTouch.conn = conn;
+    }
+
+    if (!g_touchWs.OwnsInput()) {
+        TouchWsCancelUserPointer(L"ownership lost");
+        TouchWsEvent stale;
+        while (g_touchWs.PopEvent(stale)) {}
+        g_wsTouch.pressed = false;
+        g_wsTouch.released = false;
+        return;
+    }
+
+    if (g_mode != InputMode::Scene) {
+        TouchWsCancelUserPointer(L"left scene");
+        TouchWsEvent stale;
+        while (g_touchWs.PopEvent(stale)) {}
+        g_wsTouch.pressed = false;
+        g_wsTouch.released = false;
+        return;
+    }
+
+    g_wsTouch.pressed = false;
+    g_wsTouch.released = false;
+    TouchWsEvent ev;
+    while (g_touchWs.PopEvent(ev)) {
+        if (ev.connId != conn || ev.epoch != epoch) continue;
+        if (ev.action == TouchWsAction::Move) {
+            g_wsTouch.x = ev.x;
+            g_wsTouch.y = ev.y;
+            continue;
+        }
+        if (ev.action == TouchWsAction::Down) {
+            if (!g_wsTouch.down) {
+                g_wsTouch.down = true;
+                g_wsTouch.x = ev.x;
+                g_wsTouch.y = ev.y;
+                g_wsTouch.pressed = true;
+                break;   // 本帧只推进一步沿；后面的 up/move 留到下一帧，避免同帧 down+up 被吞
+            }
+            continue;
+        }
+        if (ev.action == TouchWsAction::Up) {
+            if (g_wsTouch.down) {
+                g_wsTouch.down = false;
+                g_wsTouch.x = ev.x;
+                g_wsTouch.y = ev.y;
+                g_wsTouch.released = true;
+                break;
+            }
+            continue;
+        }
+    }
+}
+
+// 壳隐藏/桌面逻辑下没有可操作的卡片墙：清空 WS 队列并取消按下态，避免恢复后执行陈旧手势。
+void TouchWsDiscardPending(const wchar_t* why) {
+    TouchWsCancelUserPointer(why);
+    TouchWsEvent stale;
+    int dropped = 0;
+    while (g_touchWs.PopEvent(stale)) ++dropped;
+    g_wsTouch.pressed = false;
+    g_wsTouch.released = false;
+    if (dropped > 0) Logf(L"[touch-ws] dropped %d queued event(s) while shell hidden", dropped);
+}
+
 // 渲染线程每帧调用：先排空 HTTP 队列，再按到达顺序执行。射线按键会停在队首语义处，
 // 等本帧射线 Pick/钉光标完成后再发（同一帧或下一帧），保证后面的命令不乱序。
 void TouchDrainCommands(Player& pl, float tanHalfX, int w, int h) {
+    // 显式输入归属仲裁：WS 语义会话在线且处于 touch/auto 时，旧的 8077 /touch/* 不应再驱动用户状态。
+    // 已发出的 HTTP 按住按钮要补 up；队列里的旧命令全部丢弃。
+    if (g_touchWs.OwnsInput()) {
+        TouchCommand dropped;
+        while (g_entityBridge.PopTouchCommand(dropped)) {}
+        g_touchPending.clear();
+        g_touchRayButtonPending = false;
+        TouchReleaseHeldButtons();
+        TouchResetMove();
+        return;
+    }
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     if (g_touchRayButtonPending) {
@@ -6247,6 +6365,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--touch-selftest")) return RunTouchSelfTest();
     // 独立的 /touch/* 自测：不建壳、不读设置，起临时回环端口验证 JSON/队列/快照/HTTP 路由。
     if (wcsstr(GetCommandLineW(), L"--touch-api-selftest")) return ps::RunTouchApiSelfTest();
+    // 独立的 WebSocket 协议自测：只验证 SHA1/Base64/JSON 解析，不建壳、不联网。
+    if (wcsstr(GetCommandLineW(), L"--touch-ws-selftest")) return ps::RunTouchWsSelfTest() ? 0 : 1;
     // dev 实例隔离 + 决策槽目标：端口 / 配置 profile / 目标全走命令行，代码里不写死任何一处。
     //   --bridge-port=8078              默认 8077；dev 实例换端口，避免和正在跑的那份撞
     //   --profile=dev                  settings_dev.ini，和主实例的 settings.ini 分开
@@ -6271,6 +6391,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (!port.empty()) {
             const int p = _wtoi(port.c_str());
             if (p > 1024 && p < 65535) g_bridgePort = static_cast<uint16_t>(p);
+        }
+        const std::wstring wsPort = valueOf(L"--ws-port=");
+        if (!wsPort.empty()) {
+            const int p = _wtoi(wsPort.c_str());
+            if (p > 1024 && p < 65535) g_wsPort = static_cast<uint16_t>(p);
         }
         const std::wstring prof = valueOf(L"--profile=");
         if (!prof.empty()) _wputenv_s(L"PAPERSPACE_PROFILE", prof.c_str());
@@ -6571,6 +6696,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         // 真实场景观测端点：GET /debug/enum-trace 返回最近 200 条窗口枚举决策
         g_entityBridge.SetEnumTraceProvider([&watcher]() { return watcher.TraceJson(); });
     }
+    if (!g_touchWs.Start(g_wsPort)) {
+        Logf(L"[touch-ws] bridge start failed on 127.0.0.1:%u (continuing without WS touch)", g_wsPort);
+    } else {
+        Logf(L"[touch-ws] listening on ws://127.0.0.1:%u/ws (S1: single-finger down/move/up + mode)", g_touchWs.Port());
+    }
     if (g_selfTest) {
         // 自动验收模式：固定初始相机、忽略真实键鼠；实体本地青色，指向 0 号卡并移到它前方
         g_entity.owner = EntityOwner::Local;
@@ -6855,6 +6985,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 int dropped = 0;
                 while (g_entityBridge.PopTouchCommand(stale)) ++dropped;
                 if (dropped > 0) Logf(L"[touch] dropped %d queued command(s) while shell hidden", dropped);
+                TouchWsDiscardPending(L"shell hidden");
             }
             if (const int mc = g_interactor.TakeClick(InputSource::Model); mc >= 0) {
                 Logf(L"[click] src=model card=%d (shell hidden; click logged only)", mc);
@@ -7038,6 +7169,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         }   // end if (g_mode == InputMode::Scene)
 
+        // ---------------- 手机 WS 语义输入：推进按下/抬起沿（真正 Pick/单击由 Interactor 统一处理）----------------
+        TouchWsPollFrame();
         // ---------------- /touch/*：排空 HTTP 命令队列（到达顺序），再推进限时摇杆 ----------------
         TouchDrainCommands(pl, viewTanHalfX, w, h);
         TouchApplyMoveTick(pl, dt);
@@ -7106,17 +7239,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         const FrameContext frameCtx = MakeFrameContext(pl, cam, fwd3, viewTanHalfX, w, h);
         g_interactor.BeginFrame(frameCtx);
 
+        // S1-05：WS 触摸与鼠标共用同一条用户输入通道。WS 拥有输入时，只把归一化坐标换成
+        // 相机射线和 down 沿，后续 Pick/拖动/单击全部由 Interactor::Submit 统一判定。
+        const bool wsOwnsUser = g_touchWs.OwnsInput() && g_mode == InputMode::Scene && !g_selfTest;
         PointerSample userSample;
         userSample.source = InputSource::User;
         userSample.valid = (g_mode == InputMode::Scene);
         userSample.origin = cam.pos;
         userSample.dir = fwd3;
         const bool userLmb = (g_mode == InputMode::Scene) && !g_selfTest && KeyDown(VK_LBUTTON);
-        userSample.lmbDown = userLmb;
-        userSample.lmbPressed = userLmb && !g_prevLButton;
-        userSample.lmbReleased = !userLmb && g_prevLButton;
-        userSample.dxPixels = mdx;
-        userSample.dyPixels = mdy;
+        if (wsOwnsUser) {
+            const float ndcx = 2.0f * g_wsTouch.x - 1.0f;
+            const float ndcy = 1.0f - 2.0f * g_wsTouch.y;
+            const float tanHalfY = viewTanHalfX * static_cast<float>(h) / static_cast<float>(std::max(1, w));
+            const XMMATRIX invRot = XMMatrixRotationX(-cam.pitch) * XMMatrixRotationY(cam.yaw);
+            const XMVECTOR dirV = XMVector3Normalize(XMVector3TransformNormal(
+                XMVectorSet(ndcx * viewTanHalfX, ndcy * tanHalfY, 1.0f, 0.0f), invRot));
+            XMStoreFloat3(&userSample.dir, dirV);
+            userSample.lmbDown = g_wsTouch.down;
+            userSample.lmbPressed = g_wsTouch.pressed;
+            userSample.lmbReleased = g_wsTouch.released;
+            userSample.dxPixels = 0.0f;   // 0-1 只做点选；拖动在阶段2按 Interactor 口径再接
+            userSample.dyPixels = 0.0f;
+        } else {
+            userSample.lmbDown = userLmb;
+            userSample.lmbPressed = userLmb && !g_prevLButton;
+            userSample.lmbReleased = !userLmb && g_prevLButton;
+            userSample.dxPixels = mdx;
+            userSample.dyPixels = mdy;
+        }
         // 顺序即仲裁：用户先写，模型后写且被 CardClaim 闸门拒绝；两套状态互不覆盖。
         // 决策槽接在这一步之前：让位判定 → 产意图 → 推进当前动作，全部在同一渲染帧内完成（16ms 级）。
         if (g_agentEnabled && g_mode == InputMode::Scene) GuardTick(userLmb);
@@ -7980,6 +8131,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (g_settingsSrv) { g_settingsSrv->Release(); g_settingsSrv = nullptr; }
     g_input.Release();
     g_entityBridge.SetEnumTraceProvider(nullptr);   // 先摘掉回调，再停线程，避免访问已销毁的 watcher
+    g_touchWs.Stop();
     g_entityBridge.Stop();
     pool.Shutdown();
     g_renderer.Shutdown();

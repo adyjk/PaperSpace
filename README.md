@@ -91,6 +91,12 @@ PaperSpace 里除了用户自己的主体（鼠标/视角/相机/魔方）外，
 
 完整接口字段、curl 示例、线程模型、与 `/entity/*` 的分工、已测/未测和真机手工清单见 [`docs/TOUCH_HTTP_API.md`](docs/TOUCH_HTTP_API.md)。第一步（Moonlight 注入位移进射线模式）见 [`docs/TOUCH_MODE.md`](docs/TOUCH_MODE.md)。
 
+### 手机手势 WebSocket 桥（S1，`/ws`）
+
+在 8077 之外新增独立回环 WebSocket：`ws://127.0.0.1:8078/ws`（`--ws-port=` 可改）。手机端裸 Activity 采集单指 down/move/up 和 `mode` 后经 WS 发来；PC 端 WebSocket 线程只做解析/入队，渲染线程把事件翻译成 `PointerSample{source=User}` 喂给现有 `Interactor::Submit`（复用唯一 Pick、单击判定和 `TakeClick` 的 `--desk`/鼠标分支），不在触摸层自建 Pick、不直接调 `EnterRayPointer`、不碰 Windows 触摸注入 API。断线/切换 mode 会 `epoch++` 清队列并 `ForceRelease(User)`；WS 拥有输入时旧 8077 `/touch/*` 队列被显式丢弃并补发 hold 的 up。
+
+协议样例、S1-00 决策和已知限制见 [`docs/TOUCH_WS.md`](docs/TOUCH_WS.md)；USB 联调用 `adb reverse tcp:8078 tcp:8078`。自测：`PaperSpace.exe --touch-ws-selftest`。
+
 ## 已知问题 / 待办（欢迎直接提 PR）
 
 1. **输入转发兼容性**：

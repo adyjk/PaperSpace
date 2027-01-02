@@ -69,6 +69,7 @@ add_executable(PaperSpace WIN32
     src/interactor.cpp
     src/model_adapter.cpp
     src/entity_bridge.cpp
+    src/touch_ws.cpp
     src/screenshot.cpp
     src/user_settings.cpp
     src/app.manifest
